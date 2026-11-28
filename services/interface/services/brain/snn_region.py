@@ -1430,6 +1430,30 @@ class SNNRegion:
         input_neurons = self._encode_signal(signal)
         target_output = self._decision_to_output_neuron(correct_decision)
 
+        # ── 外部采信证据作为教师权重（双向非强制闭环的生效步）──
+        # apply_external_label 只登记了 evidence（不强制），此处训练时真正生效：
+        # SNN 已采信的外部标签 → 放大教师信号（eta 缩放）；未采信 → 常规。
+        # 同时把外部标签与正确决策对齐验证（采信的证据是否与教师一致）。
+        evidence_scale = 1.0
+        evidence_reconciled = 0
+        evidence_conflict = 0
+        try:
+            for n in self.snn.neurons:
+                if n.disclosed and n.disclosure_evidence > 0.0:
+                    # 该神经元是否参与当前目标输出路径？
+                    # 简化：用采信度缩放教师信号（证据越高，教师信号越强）。
+                    evidence_scale = max(evidence_scale, 1.0 + n.disclosure_evidence)
+                    # 外部标签与正确决策的一致性检查（标签是决策名的证据）
+                    if n.disclosure_label and n.disclosure_label in correct_decision:
+                        evidence_reconciled += 1
+                    elif n.disclosure_label:
+                        evidence_conflict += 1
+        except Exception:
+            evidence_scale = 1.0
+        self._stats["disclosure_evidence_scale"] = round(evidence_scale, 4)
+        self._stats["disclosure_reconciled"] = evidence_reconciled
+        self._stats["disclosure_conflict"] = evidence_conflict
+
         if target_output is None:
             # 新动作有新槽:动态注册输出槽(改变世界的新动作)
             target_output = self._ensure_dynamic_output_slot(correct_decision)
@@ -1513,6 +1537,8 @@ class SNNRegion:
         # 这样 hidden.last_fire_time < output.last_fire_time,STDP 才能生效
         strength = 2.0 + (signal.urgency / 100.0) * 3.0
         eta = 0.02  # 微学习步长
+        # 外部采信证据缩放教师信号（非强制：仅当 SNN 采信后才放大）
+        eta = eta * evidence_scale
         auto_create = False  # auto_create 会导致非选择性直连,LTD 实验结论:禁用
 
         if was_correct:
@@ -1967,6 +1993,66 @@ class SNNRegion:
         finally:
             snn.homeostatic_prune_batch = saved_batch
 
+    def _ruminate_modes(self, n: int = 3) -> Optional[dict]:
+        """反刍：从决策日志取最近 N 个关键模式回放。
+
+        关键模式 = 高置信度 + 高紧迫度的经验（值得反复巩固）。
+        从日志读 input_neurons 直接重放（避免重新编码触发开放集扩张）。
+        对应人脑睡眠期尖波涟漪（sharp-wave ripple）的再激活——内源重演，
+        不是外部刺激。
+
+        Returns:
+            {inputs, strength, replayed, top_modes} 或 None（无可用日志）
+        """
+        if not os.path.exists(self._decision_log_path):
+            return None
+        try:
+            entries = []
+            with open(self._decision_log_path, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        e = json.loads(line)
+                        entries.append(e)
+                    except json.JSONDecodeError:
+                        continue
+            if not entries:
+                return None
+            # 最近 N 条，按置信度×紧迫度排序（关键=值得巩固）
+            recent = entries[-30:]  # 窗口：最近 30 条
+            def _score(e):
+                conf = float(e.get("confidence", 0.0))
+                urg = float(e.get("urgency", 0.0))
+                return conf * (0.5 + urg / 100.0)
+            recent.sort(key=_score, reverse=True)
+            top = recent[:n]
+            if not top:
+                return None
+            # 用最高分模式的 input_neurons 回放（合并前 n 个的输入）
+            inputs = []
+            for e in top:
+                for nid in e.get("input_neurons", []):
+                    if nid not in inputs:
+                        inputs.append(nid)
+            # 内源弱脉冲（回放不强化，保持活性）
+            strength = 1.5
+            return {
+                "inputs": inputs[:20],  # 上限 20 输入神经元
+                "strength": strength,
+                "replayed": len(top),
+                "top_modes": [
+                    {"signal_type": e.get("signal_type"), "decision": e.get("decision"),
+                     "confidence": round(float(e.get("confidence", 0.0)), 4),
+                     "urgency": int(e.get("urgency", 0))}
+                    for e in top
+                ],
+            }
+        except Exception as exc:
+            logger.warning("ruminate failed: %s", str(exc))
+            return None
+
     def snn_iterate(self) -> dict:
         """独立 SNN 迭代：定期驱动一次前向传播（无外部反馈）。
 
@@ -1998,14 +2084,24 @@ class SNNRegion:
             snn.enable_hebbian = False
         snn.enable_structural_plasticity = False
         try:
-            # 内源脉冲：用固定感受神经元（sentience 202+）作弱输入，保持网络活性
-            # 不用 _encode_signal（避免 _ensure_dynamic_input_slot 动态注册新槽扩张网络）
-            # 内源信号不是新概念类型，不该触发开放集扩张——这是迭代周期的原则
-            last_ctx = self._stats.get("last_decision_context", {}) or {}
-            input_neurons = [_SENTIENCE_BASE]  # 固定感受神经元（threat），不扩张网络
-            strength = 1.5  # 内源弱脉冲
+            # 内源脉冲：优先反刍（回放最近关键模式），无日志则用固定感受神经元
+            # ── 反刍扩展（你 2026-11-29 02:43 指出的第 2 步）──
+            # 从决策日志取最近 N 个关键模式回放，代替单一固定脉冲：
+            #   - 关键模式 = 高置信度 + 高紧迫度（值得反复巩固的经验）
+            #   - 回放不是外部刺激，是内源重演（人脑睡眠期尖波涟漪/再激活对应）
+            #   - 不改权重（同推理语义），但保持网络活性 + 让路径持续放电
+            # 内源信号不是新概念类型，不该触发开放集扩张——用日志存好的 input_neurons
+            replay = self._ruminate_modes(n=3)
+            if replay:
+                inputs = replay["inputs"]
+                strength = replay["strength"]
+                rumination = replay
+            else:
+                inputs = [_SENTIENCE_BASE]  # 固定感受神经元（threat），不扩张网络
+                strength = 1.5  # 内源弱脉冲
+                rumination = {"replayed": 0, "top_modes": []}
             outputs, boundary_detected, window_fires = snn.step_with_learning(
-                input_neurons, strength,
+                inputs, strength,
             )
             active = [n.id for n in snn.neurons
                       if n.last_fire_time >= 0 and (snn.time - n.last_fire_time) <= 10]
@@ -2020,6 +2116,8 @@ class SNNRegion:
                 "exploration_rate": snn._exploration_rate,
                 # 内源自主生长强度(随 readiness 退火), 0=未启用/未成熟
                 "hebbian_autonomy": round(autonomy, 4),
+                # 反刍信息
+                "rumination": rumination,
             }
         except Exception as e:
             logger.warning("snn_iterate_error: %s", e)

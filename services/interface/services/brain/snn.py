@@ -154,6 +154,14 @@ class SNN:
         self.num_neurons = num_neurons
         self.neurons: list[Neuron] = [Neuron(id=i) for i in range(num_neurons)]
 
+        # ── 停留参数（视觉停留/闪存的时间常数）──
+        # decay 越高膜电位保持越久（刺激停止后残留信号越持久）；
+        # refractory 越长不应期越长（一次放电后需要更久才能再响应）。
+        # 这就是'视觉停留'：SNN 时间维度的持续性，不是结构层。
+        # 全局默认，新神经元/重置时使用；可全局调整（改变时间常数=停留时长）。
+        self.persistence_decay: float = 0.95   # 膜电位衰减率（1.0=永留，0.0=瞬灭）
+        self.persistence_refractory: int = 3    # 不应期步数（0=无不应期，N=停留N步）
+
         # 出边: source -> {target: Connection}
         self.out_edges: dict[int, dict[int, Connection]] = defaultdict(dict)
         # 入边: target -> {source: Connection}
@@ -263,6 +271,42 @@ class SNN:
         self._inhibitory_inputs.clear()
         # 清空激活历史
         self._fire_history.clear()
+
+    def set_persistence(self, decay: Optional[float] = None,
+                        refractory: Optional[int] = None) -> dict:
+        """全局调整停留时间常数（视觉停留/闪存）。
+
+        Args:
+            decay: 膜电位衰减率（0.0~1.0，1.0=永留，0.0=瞬灭）
+            refractory: 不应期步数（0=无不应期，N=停留N步）
+
+        改变的是全局默认 + 应用到现有神经元：
+        这就是'视觉停留'——刺激停止后膜电位保持几帧，
+        让 SNN 有时间窗口整合时序信息。
+        """
+        if decay is not None:
+            self.persistence_decay = max(0.0, min(1.0, float(decay)))
+        if refractory is not None:
+            self.persistence_refractory = max(0, int(refractory))
+        self.apply_persistence()
+        return {
+            "decay": self.persistence_decay,
+            "refractory": self.persistence_refractory,
+        }
+
+    def apply_persistence(self) -> dict:
+        """把全局停留参数应用到所有神经元。"""
+        applied = 0
+        for n in self.neurons:
+            if n.decay != self.persistence_decay:
+                n.decay = self.persistence_decay
+                applied += 1
+            if n.refractory != self.persistence_refractory:
+                n.refractory = self.persistence_refractory
+                applied += 1
+        return {"applied": applied,
+                "decay": self.persistence_decay,
+                "refractory": self.persistence_refractory}
 
     def inject_input(self, neuron_id: int, strength: float = 1.0):
         """注入外部输入到指定神经元(增益中性,不改变传播增益)"""
@@ -996,6 +1040,12 @@ class SNN:
         self.num_neurons = num_neurons
         self.neurons: list[Neuron] = [Neuron(id=i) for i in range(num_neurons)]
 
+        # ── 停留参数（视觉停留/闪存的时间常数）──
+        # 主类真正生效的 __init__（1039 覆盖 153）。
+        # decay 越高膜电位保持越久；refractory 越长不应期越长。
+        self.persistence_decay: float = 0.95
+        self.persistence_refractory: int = 3
+
         # 出边: source -> {target: Connection}
         self.out_edges: dict[int, dict[int, Connection]] = defaultdict(dict)
         # 入边: target -> {source: Connection}
@@ -1676,6 +1726,9 @@ class SNN:
             "weight_decay": self.weight_decay,
             "max_weight": self.max_weight,
             "history_window": self.history_window,
+            # 停留参数（视觉停留/闪存的时间常数）
+            "persistence_decay": self.persistence_decay,
+            "persistence_refractory": self.persistence_refractory,
             # 结构可塑性配置(持久化,生产网络文件保留)
             "enable_structural_plasticity": self.enable_structural_plasticity,
             "min_weight_for_keep": self.min_weight_for_keep,
@@ -1757,6 +1810,10 @@ class SNN:
         net.eta_minus = data.get("eta_minus", 0.005)
         net.weight_decay = data.get("weight_decay", 0.0)
         net.max_weight = data.get("max_weight", 5.0)
+        # 停留参数（向后兼容：旧文件无这些键用默认）
+        net.persistence_decay = float(data.get("persistence_decay", net.persistence_decay))
+        net.persistence_refractory = int(data.get("persistence_refractory", net.persistence_refractory))
+        net.apply_persistence()
         net.history_window = data.get("history_window", 20)
         # 结构可塑性配置(向后兼容:旧文件无这些键用默认)
         net.enable_structural_plasticity = data.get(
