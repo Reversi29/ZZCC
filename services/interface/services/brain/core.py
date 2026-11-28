@@ -94,6 +94,7 @@ class BrainCore:
         endogenous_min_interval: int = 600,    # 内源活动最小间隔（10 分钟）
         snn_iteration_interval: int = 60,      # 独立 SNN 迭代间隔（秒），0=禁用
         development_interval: int = 0,          # 发育循环间隔（秒），0=禁用（保守默认）
+        disclosure_interval: int = 300,         # 自决分享标记间隔（秒），0=禁用
     ):
         self.interval_seconds = max(1, interval_seconds)
         self.batch_limit = max(1, batch_limit)
@@ -108,6 +109,9 @@ class BrainCore:
         # 发育循环参数（用户 2026-11-26: 增殖分化骨架形成）
         self.development_interval = max(0, development_interval)
         self._last_development = 0.0
+        # 自决分享标记参数
+        self.disclosure_interval = max(0, disclosure_interval)
+        self._last_disclosure = 0.0
         self.thalamus = Thalamus()
         self.broker = MemoryBroker()
         self._task: Optional[asyncio.Task] = None
@@ -143,6 +147,7 @@ class BrainCore:
             "execute_actions": self.execute_actions,
             "thalamus": self.thalamus.stats(),
             "snn_iteration_interval": self.snn_iteration_interval,
+            "disclosure_interval": self.disclosure_interval,
         }
 
     def stats(self) -> dict:
@@ -300,6 +305,22 @@ class BrainCore:
             self._stats["signals_gated_out"] += gated_out
             if seen > 0:
                 self._stats["last_activity_ts"] = time.time()
+
+            # 自决分享标记：每 disclosure_interval 秒自动触发一次，
+            # SNN 自己决定哪些神经元值得向外部说，不依赖人工调用。
+            if self.disclosure_interval > 0 and seen > 0:
+                now = time.time()
+                if now - self._last_disclosure >= self.disclosure_interval:
+                    try:
+                        from services.brain.snn_region import snn_region as _snn
+                        if _snn is not None and hasattr(_snn, "disclose"):
+                            dres = _snn.disclose()
+                            self._stats["last_disclosure_at"] = _iso()
+                            self._stats["last_disclosure_count"] = len(dres.get("items", []))
+                    except Exception as _e:
+                        self._stats["last_disclosure_error"] = str(_e)
+                    self._last_disclosure = now
+
             return {
                 "ok": True,
                 "seen": seen,

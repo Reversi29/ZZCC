@@ -49,6 +49,13 @@ class Neuron:
     bias: float = 0.0                # 偏置
     is_firing: bool = False          # 当前步是否激活
     fire_count: int = 0              # 总激活次数
+    # ── 对外分享标记（双向非强制）──
+    # SNN 自决：满足判据（高EWC/高活跃度/桥接角色）才标记，不是外部猜。
+    # 外部指认只作证据（evidence），不强制改权重；SNN 按 readiness 决定采信度。
+    disclosed: bool = False
+    disclosure_reason: str = ""       # 为什么值得分享（high_ewc/high_activity/bridge）
+    disclosure_label: str = ""       # 人类可读语义（外部回填，SNN 决定采信与否）
+    disclosure_evidence: float = 0.0  # 外部证据分（0~1，决定是否采信）
 
     def reset_state(self):
         self.membrane = 0.0
@@ -1315,6 +1322,112 @@ class SNN:
             "annealing_enabled": self.hebbian_annealing,
         }
 
+    # ── 对外分享机制（双向非强制）──
+    # 一来一回可解释性闭环：移植（外部算法→神经回路）的对偶。
+    # SNN 自决标记值得分享的神经元，外部标签只作证据，采信度由 readiness 决定。
+    def _mark_disclosure(self, readiness_score: float = 0.0,
+                         bridge_nodes: Optional[set[int]] = None) -> Dict[str, Any]:
+        """SNN 自决标记值得向外分享的神经元。
+
+        判据（三个，满足任一即标记）：
+        1. high_ewc: EWC 固化重要性≥ewc_threshold（已固化知识=已经懂的事）
+        2. high_activity: fire_count 在活跃前 10%（反复放电=核心角色）
+        3. bridge: 中介中心性（桥接多个脑区的枢纽=跨模态整合点，外部传入）
+
+        标记是自决的：阈值不是写死，而是按 readiness 自适应——
+        SNN 越成熟（readiness 高）越挑剔（阈值高），越不成熟越开放。
+        成熟后不轻易对外分享杂音，保持"说该说的"。
+        """
+        score = max(0.0, min(1.0, float(readiness_score)))
+        # readiness 自适应阈值：不成熟（0.3）→放宽，成熟（0.9）→收紧
+        ewc_threshold = 0.5 + 0.5 * score       # 0.5 ~ 1.0
+        activity_threshold = 0.90 - 0.15 * score  # 前 10% ~ 前 25%
+
+        # 活跃度前 N%（按 fire_count 排序）
+        active_sorted = sorted(
+            (n for n in self.neurons if n.fire_count > 0),
+            key=lambda n: n.fire_count, reverse=True,
+        )
+        activity_cut = max(1, int(len(active_sorted) * activity_threshold))
+        top_active = {n.id for n in active_sorted[:activity_cut]}
+
+        marked = []
+        for n in self.neurons:
+            ewc_val = max(
+                (self._ewc_importance.get((s, n.id), 0.0)
+                 for s in self.in_edges.get(n.id, {})),
+                default=0.0,
+            )
+            reason = ""
+            if ewc_val >= ewc_threshold:
+                reason = "high_ewc"
+            elif n.id in top_active and n.fire_count >= 3:
+                reason = "high_activity"
+            elif bridge_nodes and n.id in bridge_nodes:
+                reason = "bridge"
+            if reason:
+                if not n.disclosed:
+                    n.disclosed = True
+                n.disclosure_reason = reason
+                marked.append({"id": n.id, "reason": reason,
+                               "ewc": round(ewc_val, 4),
+                               "fires": n.fire_count})
+        return {
+            "marked": marked,
+            "readiness": round(score, 4),
+            "ewc_threshold": round(ewc_threshold, 4),
+            "activity_threshold": round(activity_threshold, 4),
+        }
+
+    def get_disclosure(self) -> List[Dict[str, Any]]:
+        """读取当前被标记分享的神经元（供外部理解黑箱）。"""
+        out = []
+        for n in self.neurons:
+            if n.disclosed:
+                out.append({
+                    "id": n.id,
+                    "type": n.neuron_type.value,
+                    "reason": n.disclosure_reason,
+                    "label": n.disclosure_label,
+                    "evidence": n.disclosure_evidence,
+                    "fire_count": n.fire_count,
+                    "threshold": n.threshold,
+                })
+        return out
+
+    def apply_external_label(self, neuron_id: int, label: str,
+                             readiness_score: float = 0.0,
+                             confidence: float = 0.5) -> Dict[str, Any]:
+        """外部指认/修正（非强制）。
+
+        外部标签不直接改权重——只作证据（evidence），SNN 按 readiness 决定采信度：
+        - teacher_led（readiness<0.3）：外部是高价值证据，evidence 高（SNN 还在学）
+        - joint（0.3~0.6）：各半
+        - student_autonomous（0.6~0.8）：证据大减（SNN 已成形）
+        - fully_autonomous（>0.8）：仅参考（SNN 不听指挥）
+
+        evidence 累积到神经元，供 SNN 后续决定是否据此强化/弱化（由调用方读取后
+        经 train_from_feedback 真正生效）。本方法只登记证据，不擅自动权重——
+        这就是"非强制"：SNN 自行判断要不要采信。
+        """
+        if neuron_id < 0 or neuron_id >= len(self.neurons):
+            return {"ok": False, "error": "neuron not found"}
+        score = max(0.0, min(1.0, float(readiness_score)))
+        # readiness→采信权重：成熟度越高，外部证据越不被采信
+        trust = 1.0 - score          # 1.0（不成熟）→ 0.0（成熟）
+        conf = max(0.0, min(1.0, float(confidence)))
+        n = self.neurons[neuron_id]
+        n.disclosure_label = str(label)
+        n.disclosure_evidence = max(n.disclosure_evidence, trust * conf)
+        return {
+            "ok": True,
+            "neuron": neuron_id,
+            "label": n.disclosure_label,
+            "evidence": round(n.disclosure_evidence, 4),
+            "trust": round(trust, 4),
+            "accepted": n.disclosure_evidence >= 0.3,
+        }
+
     def _explore(self, active_neurons: list[int]) -> bool:
         """执行一次探索:随机扰动一条边,看决策是否翻转。
 
@@ -1540,6 +1653,10 @@ class SNN:
                 "refractory": n.refractory,
                 "fire_count": n.fire_count,
                 "last_fire_time": n.last_fire_time,
+                "disclosed": n.disclosed,
+                "disclosure_reason": n.disclosure_reason,
+                "disclosure_label": n.disclosure_label,
+                "disclosure_evidence": n.disclosure_evidence,
             })
         edges = []
         for src in self.out_edges:
@@ -1714,6 +1831,10 @@ class SNN:
                 n.refractory = nd.get("refractory", 3)
                 n.fire_count = nd.get("fire_count", 0)
                 n.last_fire_time = nd.get("last_fire_time", -999)
+                n.disclosed = nd.get("disclosed", False)
+                n.disclosure_reason = nd.get("disclosure_reason", "")
+                n.disclosure_label = nd.get("disclosure_label", "")
+                n.disclosure_evidence = float(nd.get("disclosure_evidence", 0.0))
             else:
                 n = Neuron(id=nid)
                 n.neuron_type = NeuronType(nd.get("type", "exc"))
@@ -1722,6 +1843,10 @@ class SNN:
                 n.refractory = nd.get("refractory", 3)
                 n.fire_count = nd.get("fire_count", 0)
                 n.last_fire_time = nd.get("last_fire_time", -999)
+                n.disclosed = nd.get("disclosed", False)
+                n.disclosure_reason = nd.get("disclosure_reason", "")
+                n.disclosure_label = nd.get("disclosure_label", "")
+                n.disclosure_evidence = float(nd.get("disclosure_evidence", 0.0))
                 net.neurons.append(n)
 
         for ed in data.get("edges", []):

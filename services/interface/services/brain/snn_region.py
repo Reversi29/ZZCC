@@ -2195,6 +2195,63 @@ class SNNRegion:
             },
         }
 
+    # ── 对外分享机制（双向非强制）──
+    # 一来一回可解释性闭环：移植（进）的对偶。
+    # SNN 自决标记值得分享的神经元；外部标签只作证据，采信度由 readiness 决定。
+    def disclose(self, readiness_score: Optional[float] = None) -> dict:
+        """触发 SNN 自决标记，返回分享清单。"""
+        score = readiness_score
+        if score is None:
+            score = self.readiness_score().get("score", 0.0)
+        bridge = self._compute_bridge_nodes()
+        self.snn._mark_disclosure(readiness_score=score, bridge_nodes=bridge)
+        return {"ok": True, "readiness": round(score, 4), "items": self.snn.get_disclosure()}
+
+    def _compute_bridge_nodes(self, max_nodes: int = 20) -> set:
+        """桥接角色：跨多个脑区出边的节点（中介中心性近似）。
+
+        用图论近似：节点出边指向的脑区数≥2 即视为桥（跨区整合枢纽）。
+        按连通量排序取前 max_nodes，避免全量中介中心性的 O(n²) 开销。
+        """
+        snn = self.snn
+        if not hasattr(snn, "out_edges"):
+            return set()
+        # 节点→出边目标脑区集合
+        node_regions = {}
+        for src in snn.out_edges:
+            regions = set()
+            for tgt in snn.out_edges[src]:
+                regions.add(self._region_of(tgt))
+            node_regions[src] = regions
+        # 出边指向≥2个不同脑区的节点=桥
+        bridges = [nid for nid, regs in node_regions.items() if len(regs) >= 2]
+        # 按出边量排序，取前 max_nodes
+        bridges.sort(key=lambda nid: len(snn.out_edges.get(nid, {})), reverse=True)
+        return set(bridges[:max_nodes])
+
+    def _region_of(self, nid: int) -> int:
+        """按 ID 区段划分脑区（与 ID 区规划一致）。"""
+        if nid < 40:
+            return 0  # 核心区
+        if nid < 200:
+            return 1  # 动态探索区
+        if nid < 220:
+            return 2  # 连续调制区
+        return 3  # 概念区
+
+    def disclosure_status(self) -> dict:
+        """只读分享状态（不重新标记）。"""
+        return {"ok": True, "items": self.snn.get_disclosure()}
+
+    def apply_label(self, neuron_id: int, label: str, confidence: float = 0.5) -> dict:
+        """外部指认/修正（非强制）：标签作证据，SNN 按 readiness 决定采信。"""
+        score = self.readiness_score().get("score", 0.0)
+        res = self.snn.apply_external_label(neuron_id, label,
+                                            readiness_score=score, confidence=confidence)
+        if res.get("ok"):
+            self.save()
+        return res
+
     def status(self) -> dict:
         """网络状态快照。"""
         # 丰度调控诊断(生产运维 2026-11-24):

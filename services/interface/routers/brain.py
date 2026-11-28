@@ -1111,6 +1111,46 @@ async def snn_save():
     return {"ok": ok}
 
 
+@router.post("/snn/disclose")
+async def snn_disclose():
+    """触发 SNN 自决标记值得分享的神经元（对黑箱的可解释读出）。
+
+    判据（满足任一即标记）：高 EWC 固化 / 高活跃度 / 桥接角色。
+    阈值随 readiness 自适应：SNN 越成熟越挑剔。
+    返回分享清单（含 reason/label/evidence/fire_count）。
+    """
+    res = snn_mod.snn_region.disclose()
+    return res
+
+
+@router.get("/snn/disclosure")
+async def snn_disclosure():
+    """只读分享状态（不重新标记）。"""
+    return snn_mod.snn_region.disclosure_status()
+
+
+@router.post("/snn/label")
+async def snn_label(payload: dict):
+    """外部指认/修正（非强制）。
+
+    标签只作证据（evidence），不直接改权重——SNN 按 readiness 决定采信度：
+    teacher_led（readiness 低）→ 高采信；autonomous（readiness 高）→ 仅参考。
+    采信后由 SNN 自行决定是否强化/弱化（后续经 train_from_feedback 生效）。
+
+    请求体：{"neuron_id": int, "label": str, "confidence": float(0~1, 默认0.5)}
+    """
+    nid = payload.get("neuron_id")
+    label = payload.get("label")
+    if nid is None or not isinstance(nid, int):
+        raise HTTPException(400, "neuron_id 必须为整数")
+    if not label or not isinstance(label, str):
+        raise HTTPException(400, "label 必须为非空字符串")
+    conf = float(payload.get("confidence", 0.5))
+    if not (0.0 <= conf <= 1.0):
+        raise HTTPException(400, "confidence 必须在 0~1 之间")
+    return snn_mod.snn_region.apply_label(nid, label, confidence=conf)
+
+
 @router.get("/graph")
 async def brain_graph(
     space: Optional[str] = Query(None, description="NebulaGraph space；默认使用 brain_semantic"),
