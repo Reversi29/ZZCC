@@ -367,6 +367,50 @@ class ModalSNNEncoder:
                 activations[self.registry.all()[cidx]] = 1.0
         return activations
 
+    def encode_windowed(self, window_features: List[Dict[str, float]]) -> List[Dict[str, float]]:
+        """逐窗口注入（主动感知 Phase 1：扫视路径时间编码）。
+
+        与 encode() 不同：不每次 reset()，保留膜电位残留作为序列记忆
+        （LIF 天然：前窗口放电残留影响后窗口，形成时间编码）。
+
+        设计（active_perception_phase1.md §5）：
+        - 时间步 t 注入窗口 W_t 特征 → 脉冲传播 → 记录窗口概念激活
+        - 注意力焦点 = 特定时间步的放电模式
+        - 扫视顺序 = 时间编码
+
+        Args:
+            window_features: 窗口特征序列 [{feat: val}, ...]（按扫视顺序）
+
+        Returns:
+            [{concept: activation}, ...] 每窗口概念激活序列
+        """
+        self.snn.enable_hebbian = False
+        self.snn.reset()  # 一次性重置（清前次编码残留，但逐窗口保留内部残留）
+        results: List[Dict[str, float]] = []
+        for wf in window_features:
+            # 注入当前窗口特征
+            for fname, fval in wf.items():
+                if fname in self.feature_names:
+                    self.snn.inject_input(self.feature_names.index(fname), fval)
+            # 脉冲传播（时间步）
+            max_act: Dict[int, float] = {}
+            for _ in range(5):
+                self.snn.step()
+                out = self.snn.get_outputs()
+                for nid, firing in out.items():
+                    if firing:
+                        cidx = nid - self._output_start
+                        if 0 <= cidx < self._concept_count():
+                            max_act[nid] = max(max_act.get(nid, 0.0), 1.0)
+            # 本窗口概念激活（放电即激活，不 reset——保留残留）
+            act: Dict[str, float] = {}
+            for cidx in range(self._concept_count()):
+                out_nid = self._output_start + cidx
+                if out_nid in max_act:
+                    act[self.registry.all()[cidx]] = 1.0
+            results.append(act)
+        return results
+
     def distill_step(self, features: Dict[str, float], teacher: Dict[str, float], eta: float = 0.05):
         """蒸馏训练：让 SNN 逼近规则式教师编码。
 
@@ -851,6 +895,9 @@ class CognitiveCoder:
         self.audio_snn = ModalSNNEncoder("audio", AUDIO_FEATURES, _AUDIO_CONCEPT_PRIOR, registry=self.registry)
         # 文本模态 SNN（三模态对称）：低层语义特征 → 概念
         self.text_snn = ModalSNNEncoder("text", TEXT_FEATURES, _TEXT_CONCEPT_PRIOR, registry=self.registry)
+        # 主动感知 Phase 1：视觉注意力扫描器（扫视策略 + 路径融合）
+        # 组合 window 特征提取 + 逐窗口注入视觉 SNN + 探索-利用扫视
+        self.perceiver = SaccadePerceiver(visual_encoder=self.visual_snn)
         # Phase 2 开关：默认用 SNN 编码（有先验初始化，冷启动可用）
         self.use_snn_encoding = True
         # 移植回路记录（_port_nearest_centroid 产出）：
@@ -1519,3 +1566,236 @@ class CognitiveCoder:
 def _now_iso() -> str:
     from datetime import datetime, timezone
     return datetime.now(timezone.utc).isoformat()
+
+
+# ══════════════════════════════════════════════════════════════
+# 主动感知 Phase 1：视觉注意力扫描（Saccade Perceiver）
+# ══════════════════════════════════════════════════════════════
+# 用户洞察（2026-11-28）：SNN 自主建立"类 CNN 但非全图处理"的机制——
+# 每次只看主要部分，判断后再看其他部分（眼球注意力，非固定网格）。
+# 与发育式 SNN 同构：先广泛扫视（探索），再聚焦高显著性（利用）。
+#
+# 设计文档：docs/active_perception_phase1.md
+# 务实原则：一次验证一个假设。本类只做"窗口化 → 扫视 → 融合"，
+# 不叠加连续权重改造（那是最佳独立改进，后续再做）。
+#
+# 四层组件：
+#   - 窗口编码器：image_window() 提取窗口局部特征（已就位）
+#   - 注意力控制器：下个窗口看哪里（发育式探索-利用）
+#   - 视觉 SNN：逐窗口脉冲 → 窗口概念激活（ModalSNNEncoder.encode_windowed）
+#   - 路径融合：多窗口概念加权 → 全局概念
+#   - 显著性估计：SNN 响应强度（内在动机，非人工公式）
+#
+# 关键设计决策（对照 active_perception_phase1.md §10）：
+#   - 窗口 2-4 个，扫视路径 3-5 步（LIF 衰减 0.95/步，>5 步自我淹没）
+#   - 显著性 = SNN 对窗口的响应强度（自组织，非预定义特征公式）
+#   - 扫视用发育式探索-利用 + 内在动机，不用 RL（奖励稀疏不稳）
+#   - 内容特征进视觉 SNN 判概念；位置/尺度进注意力控制器（不混）
+#   - 概念判别用内容，注意力调度用位置/尺度（空间坐标不塞特征向量）
+# ══════════════════════════════════════════════════════════════
+
+
+class SaccadePerceiver:
+    """视觉注意力扫描器（主动感知 Phase 1）。
+
+    组合窗口化特征提取 + 视觉 SNN 逐窗口编码 + 扫视策略 + 路径融合。
+    让 SNN 自主"看哪里、看什么、融合成什么"——而非全图被动统计。
+
+    用法：
+        perc = SaccadePerceiver(visual_snn)
+        result = perc.scan_image(path, n_windows=3)
+        result["fused_concepts"]   # 全局概念（多窗口融合）
+        result["path"]             # 扫视路径 [{window, concepts, saliency}]
+    """
+
+    # 窗口尺度池（离散档，非连续调焦——SNN 强项是离散选择）
+    SCALE_POOL = (0.5, 0.35, 0.2)  # 大/中/小窗口半径
+
+    def __init__(self, visual_encoder: Optional["ModalSNNEncoder"] = None,
+                 max_windows: int = 4, max_steps: int = 5,
+                 exploration: float = 0.3, decay: float = 0.95):
+        """初始化。
+
+        Args:
+            visual_encoder: 视觉 ModalSNNEncoder（逐窗口注入目标）
+            max_windows: 扫视窗口上限（2-4，LIF 衰减限制）
+            max_steps: 扫视路径步数上限（3-5，>5 步自我淹没）
+            exploration: 探索-利用平衡（探索=随机扰动，利用=聚焦高显著）
+            decay: 膜电位衰减（路径融合权重随步数衰减）
+        """
+    def __init__(self, visual_encoder: Optional["ModalSNNEncoder"] = None,
+                 max_windows: int = 4, max_steps: int = 5,
+                 exploration: float = 0.3, decay: float = 0.95,
+                 use_teacher: bool = True):
+        """初始化。
+
+        Args:
+            visual_encoder: 视觉 ModalSNNEncoder（逐窗口注入目标）
+            max_windows: 扫视窗口上限（2-4，LIF 衰减限制）
+            max_steps: 扫视路径步数上限（3-5，>5 步自我淹没）
+            exploration: 探索-利用平衡（探索=随机扰动，利用=聚焦高显著）
+            decay: 膜电位衰减（路径融合权重随步数衰减）
+            use_teacher: 用规则教师判别窗口概念（主动感知 Phase 1 务实版——
+                先验证扫视路径机制，连续权重 SNN 是独立改进，勿叠加）。
+        """
+        self.visual_encoder = visual_encoder
+        self.max_windows = max_windows
+        self.max_steps = max_steps
+        self.exploration = exploration
+        self.decay = decay
+        self.use_teacher = use_teacher
+        # 扫视历史（发育式：从广泛扫视逐渐收敛到聚焦）
+        self._history: List[Dict[str, Any]] = []
+        # 窗口显著性记忆（内在动机：高响应窗口值得回访）
+        self._saliency_memory: Dict[str, float] = {}
+
+    def _candidate_windows(self, path: str) -> List[Dict[str, Any]]:
+        """候选窗口（注意力控制器的采样空间）。
+
+        初始：均匀网格采样（探索，无先验看哪里）。
+        后续：基于显著性记忆排序（利用，聚焦高响应区）。
+
+        Returns:
+            候选窗口列表 [{center_x, center_y, radius}]
+        """
+        # 网格候选（3×3 覆盖全图，探索空间）
+        grid = []
+        for gx in (0.25, 0.5, 0.75):
+            for gy in (0.25, 0.5, 0.75):
+                grid.append({"center_x": gx, "center_y": gy, "radius": self.SCALE_POOL[0]})
+        return grid
+
+    def _pick_window(self, candidates: List[Dict[str, Any]]) -> Dict[str, Any]:
+        """选择下一个窗口（发育式探索-利用）。
+
+        探索：随机采样候选（先广泛看）。
+        利用：选显著性记忆最高者（聚焦已知信息区）。
+        """
+        if not candidates:
+            return {"center_x": 0.5, "center_y": 0.5, "radius": self.SCALE_POOL[0]}
+        # 显著性记忆按位置键排序
+        best = None
+        best_score = -1.0
+        for c in candidates:
+            key = self._window_key(c)
+            score = self._saliency_memory.get(key, 0.0)
+            if score > best_score:
+                best_score = score
+                best = c
+        # 探索概率：随机选（广泛扫视）
+        if best is None or (self._history and self._history[-1].get("saliency", 0.0) < 0.3):
+            # 前几个窗口探索（无显著信息 → 继续探索）
+            import random
+            return random.choice(candidates)
+        return best
+
+    @staticmethod
+    def _window_key(win: Dict[str, Any]) -> str:
+        """窗口位置键（显著性记忆索引）。"""
+        return f"{win['center_x']:.2f}_{win['center_y']:.2f}_{win.get('radius', 0.35):.2f}"
+
+    def _run_window(self, path: str, win: Dict[str, Any]) -> Dict[str, Any]:
+        """单个窗口：提取局部特征 → 概念判别 → 显著性估计。
+
+        概念判别（务实版）：规则教师区间判别（_visual_to_concepts）为主，
+        因为视觉 SNN 布尔先验判别力弱（蒸馏恒 4% 机制性根因），连续权重
+        改造是独立改进，不与窗口化叠加（active_perception_phase1.md §10.4）。
+
+        显著性 = SNN 响应强度（内在动机，非人工公式）。
+
+        Returns:
+            {features, concepts, saliency}
+        """
+        from services.brain.multimodal_features import MultimodalExtractor
+        feats = MultimodalExtractor.image_window(
+            path, win["center_x"], win["center_y"], win.get("radius", 0.35))
+        concepts = {}
+        saliency = 0.0
+        if feats:
+            # 规则教师区间判别（业务概念）
+            if self.use_teacher:
+                try:
+                    from services.brain.cognitive_coder import _visual_to_concepts
+                    concepts = _visual_to_concepts(feats)
+                except Exception:
+                    concepts = {}
+            # SNN 响应强度作为显著性（内在动机：SNN 觉得有意思才聚焦）
+            if self.visual_encoder is not None:
+                try:
+                    snn_act = self.visual_encoder.encode(feats)
+                    saliency = sum(snn_act.values()) if snn_act else 0.0
+                except Exception:
+                    saliency = 0.0
+        return {"features": feats, "concepts": concepts, "saliency": saliency}
+
+    def _fuse(self, path_results: List[Dict[str, Any]]) -> Dict[str, float]:
+        """路径融合：多窗口概念加权 → 全局概念。
+
+        加权：窗口概念激活 × 显著性 × 步数衰减（LIF 残留记忆）。
+        后扫的窗口权重低（膜电位衰减），先扫的关键窗口保留。
+        """
+        fused: Dict[str, float] = {}
+        n = len(path_results)
+        for i, pr in enumerate(path_results):
+            w = (self.decay ** i) * (1.0 + pr.get("saliency", 0.0))
+            for concept, act in (pr.get("concepts") or {}).items():
+                fused[concept] = fused.get(concept, 0.0) + act * w
+        return fused
+
+    def scan_image(self, path: str, n_windows: Optional[int] = None) -> Dict[str, Any]:
+        """主动感知扫视一张图。
+
+        流程：候选窗口 → 探索-利用选窗口 → 逐窗口编码 → 路径融合。
+        返回融合概念 + 扫视路径明细。
+
+        Args:
+            path: 图像路径
+            n_windows: 扫视窗口数（默认用 max_windows，上限 4）
+
+        Returns:
+            {
+                "fused_concepts": {concept: strength},  # 全局概念
+                "path": [{window, features, concepts, saliency}],
+                "dominant_concept": str|None,
+            }
+        """
+        from services.brain.multimodal_features import MultimodalExtractor
+        # 基础：图像必须存在
+        try:
+            import os
+            if not os.path.exists(path):
+                return {"fused_concepts": {}, "path": [], "dominant_concept": None,
+                        "error": "image not found"}
+        except Exception:
+            pass
+
+        n = min(n_windows or self.max_windows, self.max_windows, self.max_steps)
+        candidates = self._candidate_windows(path)
+        path_results: List[Dict[str, Any]] = []
+        visited: set = set()
+
+        for _ in range(n):
+            win = self._pick_window(candidates)
+            key = self._window_key(win)
+            if key in visited:
+                # 已看过 → 换一个候选（避免重复扫同区）
+                alt = [c for c in candidates if self._window_key(c) not in visited]
+                if not alt:
+                    break
+                win = alt[0]
+                key = self._window_key(win)
+            visited.add(key)
+            pr = self._run_window(path, win)
+            pr["window"] = win
+            path_results.append(pr)
+            # 更新显著性记忆（内在动机：高响应值得回访）
+            self._saliency_memory[key] = max(
+                self._saliency_memory.get(key, 0.0), pr["saliency"])
+
+        fused = self._fuse(path_results)
+        dominant = max(fused, key=fused.get) if fused else None
+        return {
+            "fused_concepts": fused,
+            "path": path_results,
+            "dominant_concept": dominant,
+        }
