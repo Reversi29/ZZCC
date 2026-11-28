@@ -518,17 +518,25 @@ class DevelopmentDriver:
 
         只剪正权重弱边（兴奋性冗余）；负权重抑制边（侧向抑制）
         是功能性的，不剪。
+
+        移植突触（provenance=ported:*）同样纳入修剪范围——移植内容不豁免：
+        被移植的结构若长期无用（权重低于 keep_weight），SNN 有权剪掉。
         """
         pruned = 0
         for src in list(self.snn.out_edges.keys()):
             for tgt in list(self.snn.out_edges[src].keys()):
-                # 只剪发育区连接（不动核心区）
-                if not (_DEV_START <= src <= _DEV_END and _DEV_START <= tgt <= _DEV_END):
-                    continue
                 conn = self.snn.out_edges[src][tgt]
+                in_dev = _DEV_START <= src <= _DEV_END and _DEV_START <= tgt <= _DEV_END
+                is_ported = str(getattr(conn, "provenance", "native")).startswith("ported:")
+                # 发育区连接 或 移植突触（移植不豁免修剪门控）
+                if not (in_dev or is_ported):
+                    continue
                 if 0 < conn.weight < self.p["keep_weight"]:
+                    prov = getattr(conn, "provenance", "native")
                     self.snn.disconnect(src, tgt)
                     pruned += 1
+                    if prov.startswith("ported:"):
+                        logger.info(f"development: pruned ported synapse ({src}->{tgt}, {prov})")
         if pruned:
             self._stats["pruned_edges"] += pruned
             logger.info(f"development: pruned {pruned} weak synapses (total {self._stats['pruned_edges']})")

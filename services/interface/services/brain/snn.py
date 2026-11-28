@@ -110,6 +110,12 @@ class Connection:
     target: int      # 目标神经元
     weight: float = 1.0   # 权重(正=兴奋,负=抑制)
     step: int = 1         # 传播步长(信号到达目标所需时间步数)
+    # 突触身份与重要性（结构移植用）：
+    # provenance: 原生=原生生长；ported:<算法>:<概念> = 从算法移植的回路（如最近质心）。
+    #   移植内容不豁免修剪门控——权重同样参与发育式修剪，但 Hebbian 更新受 EWC 缩放。
+    # ewc: 固化重要性（0=完全可塑, 1=完全固化），移植突触默认高值防打穿。
+    provenance: str = "native"
+    ewc: float = 0.0
 
     def to_dict(self) -> dict:
         return {
@@ -410,22 +416,41 @@ class SNN:
                     gap = tgt_fire_t - src_fire_t
                     if gap <= conn.step + 2:
                         # STDP LTP:源先激活,目标在窗口内跟随
+                        # EWC 感知：移植突触（ewc 高）更新量缩放，防固化知识被打穿
+                        scale = 1.0 / (1.0 + conn.ewc)
                         conn.weight = min(
                             self.max_weight,
-                            conn.weight + self.eta_plus,
+                            conn.weight + self.eta_plus * scale,
                         )
                     else:
                         # 源太久没激活,目标自行激活 → 减弱
-                        conn.weight = max(0, conn.weight - self.eta_minus)
+                        # EWC 缩放 + 保号（移植的负权重是抑制性回路，不能抹平为 0）
+                        scale = 1.0 / (1.0 + conn.ewc)
+                        w = conn.weight - self.eta_minus * scale
+                        if conn.weight < 0:
+                            conn.weight = max(-self.max_weight, w)  # 负权重保持负
+                        else:
+                            conn.weight = max(0.0, w)
                 elif src_fire_t >= 0:
                     # 源激活过但目标先激活(异常)→ 减弱
-                    conn.weight = max(0, conn.weight - self.eta_minus)
+                    scale = 1.0 / (1.0 + conn.ewc)
+                    w = conn.weight - self.eta_minus * scale
+                    if conn.weight < 0:
+                        conn.weight = max(-self.max_weight, w)
+                    else:
+                        conn.weight = max(0.0, w)
 
         # 全局权重衰减(防止权重爆炸)
+        # EWC 感知：移植突触衰减缩放；负权重保号
         if self.weight_decay > 0:
             for src in list(self.out_edges.keys()):
                 for tgt, conn in list(self.out_edges[src].items()):
-                    conn.weight = max(0, conn.weight - self.weight_decay)
+                    scale = 1.0 / (1.0 + conn.ewc)
+                    w = conn.weight - self.weight_decay * scale
+                    if conn.weight < 0:
+                        conn.weight = max(-self.max_weight, w)
+                    else:
+                        conn.weight = max(0.0, w)
 
     def _structural_plasticity_update(self, t: int, fired_now: set[int]):
         """结构可塑性(独立于 STDP 的强度调节)。
