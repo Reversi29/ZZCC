@@ -394,6 +394,19 @@ class SNNRegion:
         # 概念槽注册器（开放集概念 → 概念输入神经元）
         self.concept_registry = ConceptRegistry(_registry_path)
 
+        # ── A6: 基线预注册核心概念（概念区 220-232 补齐）──
+        # 此前概念通道是信号驱动注册（_ensure_concept_channel 首次激活才建），
+        # 基线网络概念区可能缺失（222-232 无神经元），语义→决策链断裂。
+        # 预注册核心概念确保概念区从网络创建起就存在，不依赖首次信号。
+        # 放在 _stats 初始化之后（_ensure_concept_channel 引用 _stats）。
+        # 幂等：已注册返回现有 ID，已建神经元跳过，不会重复建。
+        for _c in ("danger", "approval", "urgency", "query",
+                   "escalation", "novelty", "rejection", "familiarity"):
+            try:
+                self._ensure_concept_channel(_c)
+            except Exception as _e:
+                logger.warning("snn_region: baseline concept '%s' failed: %s", _c, _e)
+
         # ── 多 SNN 容错健康状态（P2）──────────────
         # 连续无有效决策计数。SNN 可能不抛异常但持续返回
         # result=None（输出未达阈值 / _decode_output 无输出）——
@@ -1913,10 +1926,15 @@ class SNNRegion:
         """
         import time
         snn = self.snn
+        # 概念区(>= concept_freeze_start)冻结，不算可演化动态区。
+        # A6 预注册核心概念后概念区边增多，不能污染动态区演化统计。
+        dyn_cap = getattr(snn, "concept_freeze_start", 220)
         dyn_edges = 0
         dyn_steps = []
         for src, conns in snn.out_edges.items():
             for tgt, conn in conns.items():
+                if src >= dyn_cap or tgt >= dyn_cap:
+                    continue  # 概念区冻结
                 if src >= 40 or tgt >= 40:
                     dyn_edges += 1
                     dyn_steps.append(conn.step)
