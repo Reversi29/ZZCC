@@ -36,7 +36,7 @@ import os
 import time
 from typing import Any, Dict, List, Optional
 
-from models.brain import Action, CognitionResult, NeuralSignal
+from models.brain import Action, CognitionResult, NeuralSignal, _now_iso
 from services.brain.snn import SNN, NeuronType
 from services.brain.neuro_registry import (
     InputRegistry, OutputRegistry, ConceptRegistry,
@@ -77,6 +77,38 @@ _SIGNAL_TO_NEURON = {
 }
 
 # ── 输出神经元 ID → 决策类型映射 ──────────────────────────────
+
+# 能力边界声明表（开放集识别：SNN 自述"不负责"的情形）
+# 类型 → 无金额时的边界理由。这些不是网络故障，是**语义死区**：
+# 先验通路依赖金额分桶神经元 12/13/14，无金额即通路动态不放电。
+# 声明式（可解释、可审查）而非推断式——推断式判据会误报：
+# 死区 inputs=[1] 静态照样可达 {32,34,35}，通路存在≠能力存在。
+_SCOPE_DEAD_ZONES: Dict[str, str] = {
+    "expense": "通路依赖金额分桶神经元 12/13/14，无金额即无判别依据",
+    "invoice": "费用类归并到 expense 槽，同 expense",
+    "payment": "费用类归并到 expense 槽，同 expense",
+    "reimbursement": "费用类归并到 expense 槽，同 expense",
+    "expense_approval": "费用类归并到 expense 槽，同 expense",
+    "approval_pending": "通路依赖金额分桶神经元 12/13/14，无金额即无判别依据",
+    "purchase_order": "采购归并到 approval_pending 槽，同 approval_pending",
+}
+
+
+def _payload_has_amount(payload: Optional[Dict[str, Any]]) -> bool:
+    """payload 是否携带可分桶的金额。"""
+    amount_neuron, _ = _payload_features(payload or {})
+    return amount_neuron is not None
+
+
+def _in_declared_dead_zone(sig_type: str, payload: Optional[Dict[str, Any]]) -> bool:
+    """信号是否落入已声明的语义死区（先验类型 + 缺金额）。
+
+    这是 SNN 对自身能力边界的显式声明：声明"这类信号缺关键特征时我不负责"，
+    而非把无决策当故障累积。对外表现为 out_of_scope，由 rule/LLM 脑区承接。
+    """
+    key = (sig_type or "").lower()
+    return key in _SCOPE_DEAD_ZONES and not _payload_has_amount(payload)
+
 _OUTPUT_DECISION = {
     32: "auto_approve",
     33: "reject",
@@ -376,6 +408,9 @@ class SNNRegion:
         self._HEALTH_DEGRADE_AFTER = 5
         self._HEALTH_RECOVER_AFTER = 2
         self._consecutive_healthy = 0
+        # 能力边界清单（开放集识别）：{type_lower: {type, known_type, count, first_seen, last_seen}}
+        # 与 _consecutive_no_decision 分开计：声明“不负责”不是故障，不参与降级循环。
+        self._out_of_scope: Dict[str, Dict[str, Any]] = {}
 
     def _register_signal_type(self, sig_type: str) -> int:
         """注册信号类型到动态输入槽(新类型有新槽,不挤占旧槽)。
@@ -1105,12 +1140,35 @@ class SNNRegion:
                         "steps_run": self.snn.time,
                         "boundary_detected": boundary_detected,
                         "exploration_rate": self._stats["exploration_rate"],
-                        "health": self._health_status,
+                        "health": self.health(),
                     },
                     elapsed_ms=elapsed,
                 )
 
-            # 未产生有效结果——隐形故障，计入健康追踪
+            # 未产生有效结果——区分“能力边界”与“真故障”（开放集识别）
+            # 1) 声明式死区（先验类型 + 缺关键特征）：SNN 显式声明不负责，
+            #    不计入降级循环，避免“越生疏越无权尝试”的负反馈死锁。
+            # 2) 动态槽类型：归纳给了机会仍未学会 → out_of_scope。
+            # 3) 其余：真故障，照旧计入健康追踪。
+            sig_key = (signal.type or "").lower()
+            is_known_type = sig_key in _SIGNAL_TO_NEURON
+            in_dead_zone = _in_declared_dead_zone(signal.type, signal.payload)
+            if in_dead_zone or (not is_known_type):
+                self._record_out_of_scope(signal.type or "<empty>", is_known_type)
+                return RegionResult(
+                    region="snn", ok=True, result=None,
+                    context={
+                        "input_neurons": input_neurons,
+                        "reason": "SNN 输出未达阈值",
+                        "scope": "declared_dead_zone" if in_dead_zone else "out_of_scope",
+                        "signal_type_known": is_known_type,
+                        "stats": self.snn.stats(),
+                        "exploration_rate": self._stats["exploration_rate"],
+                        "health": self.health(),
+                    },
+                    elapsed_ms=elapsed,
+                )
+
             self._record_no_decision("SNN 输出未达阈值")
             return RegionResult(
                 region="snn", ok=True, result=None,
@@ -1119,7 +1177,7 @@ class SNNRegion:
                     "reason": "SNN 输出未达阈值",
                     "stats": self.snn.stats(),
                     "exploration_rate": self._stats["exploration_rate"],
-                    "health": self._health_status,
+                    "health": self.health(),
                 },
                 elapsed_ms=elapsed,
             )
@@ -1132,6 +1190,40 @@ class SNNRegion:
             )
 
     # ── 多 SNN 容错健康追踪（P2）────────────────────
+
+    def _record_out_of_scope(self, sig_type: str, known_type: bool):
+        """记录一次能力边界事件（开放集识别：SNN 声明“我不负责”）。
+
+        与 _record_no_decision 的本质区别：这不是故障，是 SNN 对自身能力边界的
+        诚实声明。两类：
+        - known_type=True ：类型在 _SIGNAL_TO_NEURON 先验表，但本次无决策
+          → 有先验却未学会（真该关注，但**不计入**降级循环：先验通路恒可达，
+            死区是动态不放电而非通路缺失，不该污染健康计数）
+        - known_type=False：类型仅进动态槽，归纳给了机会仍未学会 → out_of_scope
+
+        两者均**不递增** _consecutive_no_decision：把“不认识”当故障会触发
+        coordinator 降权/跳过，造成“越生疏越无权尝试”的负反馈死锁
+        （实测：连续 5 个无金额请求即 unhealthy，SNN 被整个踢出候选池）。
+        改为累计 out_of_scope 清单，供外部（rule/LLM/运维）接管并作为发育信号。
+        """
+        self._stats["out_of_scope_calls"] = self._stats.get("out_of_scope_calls", 0) + 1
+        key = (sig_type or "<empty>").lower()
+        scope = self._out_of_scope.get(key)
+        if scope is None:
+            scope = {"type": key, "known_type": known_type,
+                     "count": 0, "first_seen": _now_iso()}
+            self._out_of_scope[key] = scope
+        scope["count"] += 1
+        scope["last_seen"] = _now_iso()
+        # 保持清单精简：按累计次数倒序，只留前 50 种
+        if len(self._out_of_scope) > 50:
+            ranked = sorted(self._out_of_scope.items(),
+                            key=lambda kv: kv[1]["count"], reverse=True)
+            self._out_of_scope = dict(ranked[:50])
+        logger.info(
+            "snn: out_of_scope signal_type=%r (known_type=%s, total=%d) — "
+            "declared out of scope, not counted as failure",
+            key, known_type, scope["count"])
 
     def _record_no_decision(self, reason: str):
         """记录一次无有效决策（隐形故障）。
@@ -1175,6 +1267,13 @@ class SNNRegion:
             "reason": self._health_reason,
             "consecutive_no_decision": self._consecutive_no_decision,
             "consecutive_healthy": self._consecutive_healthy,
+            "out_of_scope_calls": self._stats.get("out_of_scope_calls", 0),
+            # 能力边界清单（供 /snn/status、运维与 rule/LLM 兜底消费）
+            "out_of_scope": [
+                {"type": v["type"], "known_type": v["known_type"], "count": v["count"]}
+                for v in sorted(self._out_of_scope.values(),
+                               key=lambda x: x["count"], reverse=True)
+            ],
             "since": self._last_health_reset,
         }
 

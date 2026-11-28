@@ -278,10 +278,21 @@ class RegionCoordinator:
         # 收集有效候选
         candidates: List[tuple] = []  # (region_name, CognitionResult, weight)
         enrichment_context: Dict[str, Any] = {}
+        # SNN 能力边界声明（开放集识别）：收集所有脑区的 out_of_scope，
+        # 作为“为何由我兜底”的显式依据，而非静默跳过。
+        snn_scope: List[Dict[str, Any]] = []
 
         for r in results:
             if not r.ok:
                 continue
+            # 能力边界声明先于 result 判空：SNN 声明不负责时 result 为 None，
+            # 若不提前采集，会被下面的 `continue` 静默丢弃，外部永远收不到反馈。
+            if r.region == "snn" and r.context.get("scope"):
+                snn_scope.append({
+                    "scope": r.context["scope"],
+                    "signal_type": (signal.type or "").lower(),
+                    "signal_type_known": r.context.get("signal_type_known"),
+                })
             if r.region in self._shadow_regions:
                 enrichment_context[r.region] = {
                     "shadow": True,
@@ -337,7 +348,9 @@ class RegionCoordinator:
                 actions=[],
                 risks=[],
                 memory_updates={"coordinator": {"results": [r.to_dict() for r in results],
-                                                "enrichment": enrichment_context}},
+                                                "enrichment": enrichment_context},
+                    **({"snn_scope": {"out_of_scope": snn_scope}} if snn_scope else {}),
+                },
             )
 
         # 按加权置信度排序
@@ -463,6 +476,10 @@ class RegionCoordinator:
             "top_region": top_region,
             "top_weight": top_weight,
         }
+        # 能力边界反馈（开放集识别）：SNN 声明“这类信号我不负责”的显式理由。
+        # 非空即表明当前决策由 rule/LLM 兜底，且兜底原因可审查。
+        if snn_scope:
+            merged_memory["snn_scope"] = {"out_of_scope": snn_scope}
 
         # 合并 actions（去重）
         all_actions: List[Action] = []
