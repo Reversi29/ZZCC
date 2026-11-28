@@ -25,6 +25,10 @@ from typing import Any, Dict, List, Optional
 # 模态轴常量与推断（与感知层解耦，避免循环依赖：models.brain 不 import perception）
 from models.brain import MODALITIES, MODALITY_TIMESTEP, infer_modality
 
+# 流模态：走逐帧感知；静态/事件：走抽帧。
+# 三流（text/audio/video）是时间序列，静态字符串/图像是流的切片（单帧）。
+_STREAM_MODALITIES = {"text_stream", "audio_stream", "video_stream"}
+
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
@@ -389,6 +393,32 @@ class Perception:
         text_result.modality = m
         text_result.timestep = MODALITY_TIMESTEP.get(m, 1.0)
 
+        # ── 统一入口：流 vs 抽帧分派（你 2026-11-29 02:43 的第 4 步）──
+        # 流模态（text/audio/video）→ 逐帧感知（每帧一个时间切片，帧间保留时序）
+        # 静态/事件模态 → 抽帧（单时间切片一次性感知）
+        # 这就是'字符串/图像=流的时间切片'：静态是流的切片，走抽帧分支。
+        if m in _STREAM_MODALITIES:
+            frames = self._split_frames(payload, m)
+            frame_results = []
+            for i, frame in enumerate(frames):
+                fr = self.text_channel.perceive(frame)
+                fr.modality = m
+                fr.timestep = MODALITY_TIMESTEP.get(m, 1.0)
+                frame_results.append(fr)
+            # 帧级结果聚合：取最后帧为主，叠加帧数/时域特征
+            if frame_results:
+                last = frame_results[-1]
+                last.features["frame_count"] = float(len(frame_results))
+                last.features["stream_depth"] = float(len(frame_results))
+                # 合并所有帧特征（聚合时序信息，供 SNN 时域窗口）
+                agg = {}
+                for fr in frame_results:
+                    for k, v in fr.features.items():
+                        if isinstance(v, (int, float)):
+                            agg[k] = agg.get(k, 0.0) + v
+                last.features["stream_aggregate"] = agg
+                text_result = last
+
         # 时序感知（有历史时）
         if signal_history:
             temporal_result = self.temporal_channel.perceive(signal_history)
@@ -397,3 +427,30 @@ class Perception:
             text_result.channels.extend(temporal_result.channels)
 
         return text_result
+
+    @staticmethod
+    def _split_frames(payload: Dict[str, Any], modality: str) -> List[str]:
+        """按模态把 payload 拆成帧序列（流的时间切片）。
+
+        各模态帧定义：
+        - text_stream: 按空白/标点分块（每块一帧）
+        - audio_stream: payload 若有 frames/segments 用它们，否则单帧
+        - video_stream: payload 若有 frames 用它们，否则单帧
+        - structured_event: 单帧（抽帧分支不会走到这，兜底）
+
+        静态字符串/图像 = 流的切片（单帧），走抽帧分支。
+        """
+        # 显式帧列表
+        for key in ("frames", "segments", "stream"):
+            if isinstance(payload.get(key), list):
+                return [str(x) for x in payload[key]]
+        if modality == "text_stream":
+            raw = str(payload.get("text", "") or payload.get("question", "") or "")
+            # 按句子/短语分块（逗号/句号/换行）
+            import re as _re
+            parts = [p.strip() for p in _re.split(r'[，。；\n,.!?]', raw) if p.strip()]
+            return parts or [raw]
+        # 其他流/事件：单帧
+        raw = " ".join(str(payload.get(k, "")) for k in
+                        ("text", "question", "message", "description", "title"))
+        return [raw.strip()] or [""]

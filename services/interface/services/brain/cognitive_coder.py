@@ -699,15 +699,16 @@ def _visual_to_concepts_adaptive(visual_features: Dict[str, float],
     means = means or _VISUAL_ADAPTIVE_MEANS
     stds = stds or _VISUAL_ADAPTIVE_STDS
 
-    # 有效性门控：输入特征必须落在参考范围（mean±3std）内，
+    # 有效性门控：输入特征必须落在参考范围（mean±5σ）内，
     # 否则回退规则教师。测试传部分特征（如 {dark:0.9,red:0.8} 模拟暗红危险色）
     # 的 dark=0.9 远超参考（增强核心 dark 0.04-0.31），z-score 后偏离大、strength 低，
     # 不适合自适应判别（参考是完整业务图标特征范围）。
+    # A5 改进：3σ→5σ 放宽（真实 FA 特征分布广，3σ 过严误杀大量合法输入）。
     for feat in ("bright", "edge", "dark"):
         raw = visual_features.get(feat, 0.0)
         m = means.get(feat, 0.0)
         s = stds.get(feat, 1.0)
-        if s != 0 and abs(raw - m) > 3 * s:
+        if s != 0 and abs(raw - m) > 5 * s:
             return {}  # 超出参考范围：回退规则教师
 
     # 归一化输入（z-score）
@@ -871,37 +872,66 @@ class CognitiveCoder:
         self._visual_centroids: Dict[str, Dict[str, float]] = dict(_VISUAL_ADAPTIVE_CENTROIDS)
         self._visual_means: Dict[str, float] = dict(_VISUAL_ADAPTIVE_MEANS)
         self._visual_stds: Dict[str, float] = dict(_VISUAL_ADAPTIVE_STDS)
+        # A5 增量 EMA 参数：新样本权重（小=平滑抗抖，不过拟合）
+        self._visual_ref_ema_alpha: float = 0.15
+        self._visual_ref_updates: int = 0
+        self._visual_ref_min_conf: float = 0.6  # 置信门控：低于此不更新参考
         self._load_pending_samples()
 
-    def update_visual_reference(self, features: Dict[str, float], label: str) -> None:
-        """动态更新视觉自适应参考：积累样本，达阈值后重算质心+归一化系数。
+    def update_visual_reference(self, features: Dict[str, float], label: str,
+                                confidence: float = 0.5) -> None:
+        """动态更新视觉自适应参考：增量 EMA（指数滑动平均）+ 置信门控。
 
-        让判别适应当前场景分布（而非固定增强集核心）。
-        标签可来自教师信号（_labeled_teacher）或训练反馈。
+        改进（A5）：
+        - 原实现是'达阈值才重算+清空缓冲'，小样本质心抖动、过拟合。
+        - 增量 EMA 每个样本到达就平滑更新，无缓冲无清空。
+        - 置信门控：只有判别置信度≥阈值才更新——噪声样本不污染参考。
+          这是关键：FA 本质不可分（kNN 49% 上限），单样本盲目更新会
+          把质心拉向噪声，反而降判别（上次实测动态参考下降的根因）。
+        - 置信越高越该采信（标签可靠的样本才值得改参考）。
 
         Args:
             features: 视觉特征 {bright, edge, dark, round, ...}
             label: 概念标签（如 "danger"）
+            confidence: 置信度 0~1（低于阈值不更新，防噪声污染）
         """
         if not features or not label:
             return
-        # 只积累业务概念（自适应只管业务判别）
         if label not in ("danger", "approval", "query", "urgency"):
             return
-        buf = self._visual_ref_samples.setdefault(label, [])
-        buf.append(dict(features))
-        # 达阈值且所有业务概念都有样本：重算
-        if all(len(self._visual_ref_samples.get(c, [])) >= self._visual_ref_threshold
-               for c in ("danger", "approval", "query", "urgency")):
-            self._recompute_visual_reference()
-            # 重算后清空缓冲（避免无限增长）
-            self._visual_ref_samples.clear()
+        if confidence < self._visual_ref_min_conf:
+            return  # 置信门控：低置信样本不更新参考
+        alpha = self._visual_ref_ema_alpha
+        # 置信缩放：高置信→更大 alpha（更敢采信），低置信→小步长
+        alpha = alpha * (0.5 + confidence)
+        cen = self._visual_centroids.setdefault(label, {})
+        for f in _VISUAL_ADAPTIVE_FEATS:
+            v = float(features.get(f, 0.0))
+            if f in cen:
+                cen[f] = (1 - alpha) * cen[f] + alpha * v
+            else:
+                cen[f] = v
+        all_cents = [c for c in self._visual_centroids.values() if c]
+        if all_cents:
+            for f in _VISUAL_ADAPTIVE_FEATS:
+                vals = [c.get(f, 0.0) for c in all_cents]
+                m = sum(vals) / len(vals)
+                if f in self._visual_means:
+                    self._visual_means[f] = (1 - alpha) * self._visual_means[f] + alpha * m
+                else:
+                    self._visual_means[f] = m
+                var = sum((v - m) ** 2 for v in vals) / len(vals)
+                s = max(0.05, var ** 0.5)
+                if f in self._visual_stds:
+                    self._visual_stds[f] = (1 - alpha) * self._visual_stds[f] + alpha * s
+                else:
+                    self._visual_stds[f] = s
+        self._visual_ref_updates = getattr(self, "_visual_ref_updates", 0) + 1
 
     def _recompute_visual_reference(self) -> None:
-        """从缓冲样本重算自适应参考（质心 + 归一化系数）。"""
+        """旧实现保留（兼容）：从缓冲样本全量重算。"""
         import statistics
         feats = list(_VISUAL_ADAPTIVE_FEATS)
-        # 合并所有样本算 mean/std
         all_pts = []
         for label, samples in self._visual_ref_samples.items():
             for s in samples:
@@ -914,7 +944,6 @@ class CognitiveCoder:
             vals = [p[i] for p in all_pts]
             means[f] = statistics.mean(vals)
             stds[f] = statistics.stdev(vals) if len(vals) > 1 else 1.0
-        # 每概念质心（特征原始空间）
         cents = {}
         for label, samples in self._visual_ref_samples.items():
             pts = [[s.get(f, 0.0) for f in feats] for s in samples]
