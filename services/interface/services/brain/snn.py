@@ -121,6 +121,8 @@ class Connection:
         return {
             "source": self.source, "target": self.target,
             "weight": self.weight, "step": self.step,
+            "provenance": self.provenance,
+            "ewc": self.ewc,
         }
 
 
@@ -191,7 +193,8 @@ class SNN:
         n.threshold = 99999  # 使其永不激活
         return True
 
-    def connect(self, source: int, target: int, weight: float = 1.0, step: int = 1) -> bool:
+    def connect(self, source: int, target: int, weight: float = 1.0, step: int = 1,
+                provenance: str = "native", ewc: float = 0.0) -> bool:
         """添加或修改连接"""
         if source < 0 or source >= self.num_neurons:
             return False
@@ -199,7 +202,8 @@ class SNN:
             return False
         if source == target:
             return False
-        conn = Connection(source=source, target=target, weight=weight, step=step)
+        conn = Connection(source=source, target=target, weight=weight, step=step,
+                          provenance=provenance, ewc=ewc)
         self.out_edges[source][target] = conn
         self.in_edges[target][source] = conn
         return True
@@ -1543,6 +1547,8 @@ class SNN:
                 edges.append({
                     "source": src, "target": tgt,
                     "weight": conn.weight, "step": conn.step,
+                    "provenance": conn.provenance,
+                    "ewc": conn.ewc,
                 })
         return {
             "topology_version": self.TOPOLOGY_VERSION,
@@ -1721,8 +1727,11 @@ class SNN:
         for ed in data.get("edges", []):
             # 向后兼容：旧文件用 delay 键，新文件用 step 键
             _step = ed.get("step", ed.get("delay", 1))
+            _prov = ed.get("provenance", "native")
+            _ewc = float(ed.get("ewc", 0.0))
             net.connect(ed["source"], ed["target"],
-                       weight=ed["weight"], step=_step)
+                       weight=ed["weight"], step=_step,
+                       provenance=_prov, ewc=_ewc)
         # 恢复 EWC 重要性（此前未持久化，重启/恢复即清零）
         if "ewc_importance" in data:
             net.load_ewc_importance(data.get("ewc_importance", {}))
