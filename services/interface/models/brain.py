@@ -40,11 +40,63 @@ class Action:
         }
 
 
+# ── 模态轴（正交于语义轴 type）─────────────────────
+# 感知通道类型。与语义类型正交：模态决定“怎么感知”，语义决定“是什么事”。
+MODALITY_TEXT = "text_stream"            # 文本流：token 序列，时间步=token 或句窗
+MODALITY_AUDIO = "audio_stream"          # 音频流：音频窗，时间步=帧窗
+MODALITY_VIDEO = "video_stream"          # 视频流：帧序列，时间步=帧
+MODALITY_EVENT = "structured_event"      # 结构化事件（默认，与现有行为一致）
+
+MODALITIES = (MODALITY_TEXT, MODALITY_AUDIO, MODALITY_VIDEO, MODALITY_EVENT)
+
+# 各模态默认时间步跨度（秒）。三流帧映射 SNN step 时使用。
+# 视频帧率最高（step 密），文本最疏（step 稀），与神经系统的感官时频一致。
+MODALITY_TIMESTEP = {
+    MODALITY_VIDEO: 0.1,      # 10 fps 帧率
+    MODALITY_AUDIO: 0.03,     # ~33ms 音频窗
+    MODALITY_TEXT: 0.5,       # 半秒句窗
+    MODALITY_EVENT: 1.0,      # 事件驱动，非流式
+}
+
+
+def infer_modality(payload: Optional[Dict[str, Any]] = None,
+                   context: Optional[Dict[str, Any]] = None) -> str:
+    """从 payload/context 推断信号模态。
+
+    优先级：context["modality"]（显式声明）> payload 类型特征 > 默认结构化事件。
+    模态轴供感知层调度时间步，不干扰语义决策（模态缺失即回退结构化事件）。
+    """
+    explicit = (context or {}).get("modality")
+    if explicit in MODALITIES:
+        return explicit
+    p = payload or {}
+    if p.get("frames") or p.get("frame") or p.get("video") or p.get("image"):
+        return MODALITY_VIDEO
+    if p.get("audio") or p.get("audio_url") or p.get("speech") or p.get("wav"):
+        return MODALITY_AUDIO
+    # 纯文本：只有自然语言字段、无业务金额/审批语义时归文本流
+    if p.get("text") or p.get("question") or p.get("message"):
+        return MODALITY_TEXT
+    return MODALITY_EVENT
+
+
 # ── 感知信号 ──
 @dataclass
 class NeuralSignal:
-    """感知层输入信号——类脑系统的统一输入单元。"""
-    type: str                              # approval_pending / threshold_breach / plugin_event / user_request / cron_alert / external_event
+    """感知层输入信号——类脑系统的统一输入单元。
+
+    正交双轴：
+    - **语义轴** `type`：业务事件语义（expense / approval_pending / ...）
+    - **模态轴** `modality`：感知通道类型（text_stream / audio_stream / video_stream / structured_event）
+
+    两轴正交而非压平：
+    - 同一语义可多模态（报销 = 文本流 / 语音流 / 视频流，语义均 expense）
+    - 同一模态可多语义（文本流可承载 query / chitchat / user_request）
+    - 三流帧（视频帧 / 音频窗 / 文本 token）天然映射 SNN 时间步 step，
+      模态轴供感知层做时间步调度与跨模态对齐
+    """
+    type: str                              # 语义轴：approval_pending / threshold_breach / plugin_event / ...
+    modality: str = "structured_event"     # 模态轴：text_stream / audio_stream / video_stream / structured_event
     payload: Dict[str, Any] = field(default_factory=dict)
     source: str = "manual"                 # api_call / event_bus / webhook / cron / manual
     urgency: int = 50                      # 0-100，影响注意力分配
@@ -57,6 +109,7 @@ class NeuralSignal:
         return {
             "id": self.id,
             "type": self.type,
+            "modality": self.modality,
             "payload": self.payload,
             "source": self.source,
             "urgency": self.urgency,

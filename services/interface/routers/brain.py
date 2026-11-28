@@ -27,7 +27,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 
-from models.brain import Action, CognitionResult, NeuralSignal
+from models.brain import Action, CognitionResult, NeuralSignal, infer_modality
 # (Brain AI 端点不需要用户鉴权，是全局系统服务)
 from services.brain import (
     action_executor as ae,
@@ -357,6 +357,7 @@ async def ask(
     if request.signal:
         signal = NeuralSignal(
             type=request.signal.get("type", "user_request"),
+            modality=request.signal.get("modality", "structured_event"),
             payload=request.signal.get("payload", {}),
             source="api_call",
             urgency=request.signal.get("urgency", 50),
@@ -396,6 +397,7 @@ async def ask(
             inferred_urgency = max(inferred_urgency, 80)
         signal = NeuralSignal(
             type=sig_type,
+            modality=infer_modality(payload, request.context),
             payload=payload,
             source="api_call",
             urgency=inferred_urgency,

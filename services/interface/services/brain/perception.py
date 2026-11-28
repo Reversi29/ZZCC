@@ -22,6 +22,9 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
+# 模态轴常量与推断（与感知层解耦，避免循环依赖：models.brain 不 import perception）
+from models.brain import MODALITIES, MODALITY_TIMESTEP, infer_modality
+
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
@@ -87,6 +90,11 @@ class PerceptionResult:
     text_length: int = 0
     token_count: int = 0
     perceived_at: str = field(default_factory=_now_iso)
+    # 模态轴：三流帧映射 SNN 时间步时用的步长（秒）。
+    # 视频帧最密（step 多）、文本最疏（step 少），与感官时频一致。
+    # 默认 None 表示未指定流式时间步（结构化事件）。
+    timestep: Optional[float] = None
+    modality: str = "structured_event"
 
     def to_flat_vector(self) -> List[float]:
         """展平为向量，供 SNN 输入。"""
@@ -107,6 +115,8 @@ class PerceptionResult:
             "text_length": self.text_length,
             "token_count": self.token_count,
             "perceived_at": self.perceived_at,
+            "modality": self.modality,
+            "timestep": self.timestep,
         }
 
 
@@ -328,7 +338,8 @@ class Perception:
         self.text_channel = TextPerceptionChannel()
         self.temporal_channel = TemporalPerceptionChannel()
 
-    def perceive(self, payload: Dict[str, Any], signal_history: Optional[List[Dict]] = None) -> PerceptionResult:
+    def perceive(self, payload: Dict[str, Any], signal_history: Optional[List[Dict]] = None,
+                 modality: Optional[str] = None) -> PerceptionResult:
         """从 payload 感知。
 
         Args:
@@ -368,6 +379,15 @@ class Perception:
 
         # 文本感知
         text_result = self.text_channel.perceive(raw_text)
+
+        # 模态轴：三流帧映射 SNN 时间步。
+        # 显式传入优先，其次从 payload 推断，默认结构化事件。
+        # 视频帧最密（step 多）、文本最疏（step 少），与感官时频一致。
+        m = modality
+        if m not in MODALITIES:
+            m = infer_modality(payload)
+        text_result.modality = m
+        text_result.timestep = MODALITY_TIMESTEP.get(m, 1.0)
 
         # 时序感知（有历史时）
         if signal_history:
