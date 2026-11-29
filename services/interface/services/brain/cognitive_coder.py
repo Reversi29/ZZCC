@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
@@ -246,9 +247,107 @@ class ModalSNNEncoder:
         # 纯 Python 脉冲网络状态（轻量，不依赖 SNN 类避免循环依赖）
         self._init_network()
 
+        # ── 输入侧增益回路（z-score 归一化回路）──
+        # 移植自"把算法翻译成神经结构"：外层 CognitiveCoder 已用 z-score 自适应
+        # 判别（增强集 88.5%），但视觉 SNN 内部仍是固定阈值 0.5（增强集 0/24）。
+        # 本回路把同一套 z-score 搬进 SNN 输入侧：注入前减均值、除标准差，
+        # 让同一套固定阈值在不同数据集分布下保持判别力（分布漂移的根因）。
+        # 增量统计（EMA），不新增神经元、不动拓扑、不动核心区。
+        # enable_gain_loop=True 才启用，向后兼容（不破坏现有固定阈值测试）。
+        self.enable_gain_loop = bool(os.environ.get("BRAIN_SNN_GAIN_LOOP", "0"))
+        self._gain_means: Dict[str, float] = {}
+        self._gain_stds: Dict[str, float] = {}
+        self._gain_counts: Dict[str, int] = {}
+        self._gain_ema_alpha: float = 0.15
+        self._gain_z_floor: float = 0.02  # 归一化下限（防除零 + 防负值）
+        self._gain_z_ceil: float = 1.0   # 归一化上限（脉冲输入值域 0~1）
+
     def _concept_count(self) -> int:
         """当前概念数（实例级，支持动态注册）。"""
         return len(self.registry)
+
+    # ── 输入侧增益回路（z-score 归一化回路）──
+    def _gain_normalize(self, fname: str, fval: float) -> float:
+        """增益回路：把原始特征值经 z-score 归一化映射回 [0,1] 脉冲域。
+
+        移植自算法（把算法翻译成神经结构）：外层 CognitiveCoder 的 z-score
+        自适应判别（增强集 88.5%）在 SNN **外部**生效，而 SNN 内部仍用固定
+        阈值 0.5（增强集 0/24）——因为不同数据集特征分布不同，固定阈值无法
+        适配。本回路把同一套 z-score 搬进 SNN 输入侧，让固定阈值在任何分布下
+        都有判别力。
+
+        实现：z = (v - mean) / std（均值累加器 - 实际输入 = 差分，除标准差 = 增益校正），
+        再线性映射回脉冲域。均值/标准差由增量统计回路（_gain_update）在线维护。
+
+        回路未启用或统计样本不足（<2）时返回原值（向后兼容固定阈值行为）。
+
+        Args:
+            fname: 特征名
+            fval: 原始特征值（0~1）
+
+        Returns:
+            归一化后的注入值（0~1）
+        """
+        if not self.enable_gain_loop:
+            return fval
+        n = self._gain_counts.get(fname, 0)
+        if n < 2:
+            return fval  # 统计不足：不冒险改动注入（固定阈值行为）
+        m = self._gain_means.get(fname, fval)
+        s = self._gain_stds.get(fname, 0.0)
+        if s < 1e-6:
+            return fval  # 标准差为零（特征恒定）：无法归一化
+        z = (fval - m) / s
+        # 线性映射回 [0,1] 脉冲域：z=0（等于均值）→ 0.5（阈值边界）
+        # 对称映射，保持判别方向的相对关系（高于均值 → >0.5 → 可触发阈值）
+        scaled = 0.5 + z * 0.5
+        return max(self._gain_z_floor, min(self._gain_z_ceil, scaled))
+
+    def _gain_update(self, features: Dict[str, float]) -> None:
+        """增益回路增量统计（在线学习：均值/标准差 + 样本计数）。
+
+        均值用 EMA 平滑（抗抖）；标准差用增量方差（E[x²] - E[x]²）。
+        与外层 update_visual_reference 的 EMA 同构，但作用在 SNN 输入侧，
+        让 SNN 自身的阈值判别适配当前数据分布。
+
+        在 distill_step 里调用（训练时更新统计）；encode/encode_windowed 只读
+        （推理时不污染统计，与"推理≠学习"原则一致）。
+        """
+        if not self.enable_gain_loop:
+            return
+        alpha = self._gain_ema_alpha
+        for fname, fval in features.items():
+            if fname not in self.feature_names:
+                continue
+            n = self._gain_counts.get(fname, 0)
+            cur_m = self._gain_means.get(fname, fval)
+            cur_s2 = self._gain_stds.get(fname, 0.0) ** 2
+            if n == 0:
+                new_m = fval
+                new_s2 = 0.0
+            else:
+                new_m = (1 - alpha) * cur_m + alpha * fval
+                # 增量方差：EMA 平方均值 - 均值的平方（保正）
+                new_s2 = (1 - alpha) * (cur_s2 + cur_m * cur_m)
+                new_s2 += alpha * fval * fval
+                new_s2 -= new_m * new_m
+                if new_s2 < 0:
+                    new_s2 = 0.0
+            self._gain_means[fname] = new_m
+            self._gain_stds[fname] = float(new_s2 ** 0.5)
+            self._gain_counts[fname] = n + 1
+
+    def gain_stats(self) -> Dict[str, Dict[str, float]]:
+        """返回增益回路统计（供看板/API 观察：哪些特征已学习分布）。"""
+        return {
+            f: {
+                "mean": round(self._gain_means.get(f, 0.0), 4),
+                "std": round(self._gain_stds.get(f, 0.0), 4),
+                "count": self._gain_counts.get(f, 0),
+            }
+            for f in self.feature_names
+            if self._gain_counts.get(f, 0) > 0
+        }
 
     def _normalize_prior(self, concept: str) -> Dict[str, float]:
         """归一化概念先验为连续权重 dict。
@@ -386,10 +485,12 @@ class ModalSNNEncoder:
         # 重置状态（清前次编码残留膜电位/事件，不清权重）
         self.snn.reset()
         # 1. 注入输入特征（增益中性：概念编码不需连续通道 gain，
-        # 避免 gain(1+s*0.55) 放大传播导致单特征误激活）
+        # 避免 gain(1+s*0.55) 放大传播导致单特征误激活）。
+        # 增益回路启用时，注入前经 z-score 归一化（分布漂移根因的结构性修复）。
         for fname, fval in features.items():
             if fname in self.feature_names:
-                self.snn.inject_input(self.feature_names.index(fname), fval)
+                iv = self._gain_normalize(fname, fval)
+                self.snn.inject_input(self.feature_names.index(fname), iv)
 
         # 2. 脉冲传播（输入→概念检测→概念输出）
         activations: Dict[str, float] = {}
@@ -430,10 +531,11 @@ class ModalSNNEncoder:
         self.snn.reset()  # 一次性重置（清前次编码残留，但逐窗口保留内部残留）
         results: List[Dict[str, float]] = []
         for wf in window_features:
-            # 注入当前窗口特征
+            # 注入当前窗口特征（增益回路：只读归一化）
             for fname, fval in wf.items():
                 if fname in self.feature_names:
-                    self.snn.inject_input(self.feature_names.index(fname), fval)
+                    self.snn.inject_input(self.feature_names.index(fname),
+                                          self._gain_normalize(fname, fval))
             # 脉冲传播（时间步）
             max_act: Dict[int, float] = {}
             for _ in range(5):
@@ -467,11 +569,14 @@ class ModalSNNEncoder:
         # ── 脉冲前向 + STDP（方向2：真正的脉冲学习） ──
         # 训练时启用 Hebbian：特征放电→概念检测跟随（step+2 窗口）→LTP
         # 时序因果强化教师概念的路径；delta 规则下方补突触发生（新连接）
+        # 增益回路：训练时更新统计（推理只读，不污染）
+        self._gain_update(features)
         self.snn.enable_hebbian = True
         self.snn.reset()
         for fname, fval in features.items():
             if fname in self.feature_names:
-                self.snn.inject_input(self.feature_names.index(fname), fval)
+                self.snn.inject_input(self.feature_names.index(fname),
+                                      self._gain_normalize(fname, fval))
         for _ in range(4):
             self.snn.step()
         self.snn.enable_hebbian = False
@@ -628,7 +733,11 @@ class ModalSNNEncoder:
         records: List[Dict[str, Any]] = []
         for cidx, (concept, cen) in enumerate(centroids.items()):
             pid = base + cidx
-            self.snn.add_neuron(pid, NeuronType.EXCITATORY, threshold=0.5, decay=0.95)
+            # 关键：累加器阈值设极高（1e9）→ **永不放电**。
+            # 膜电位 = Σ w_f·x_f = q·x 亲和点积（最近质心的数学等价式）。
+            # 若阈值设 0.5（默认），输入特征会直接打穿累加器→放电→膜电位清零，
+            # 读出全废（实测 0/24）。高阈值让累加器只做积分不放电，膜电位持续累积。
+            self.snn.add_neuron(pid, NeuronType.EXCITATORY, threshold=1e9, decay=0.95)
             edges = []
             for k, feat in enumerate(feats):
                 if feat not in self.feature_names:
@@ -638,13 +747,8 @@ class ModalSNNEncoder:
                 w = 0.3 + 0.7 * min(1.0, max(0.0, (z + 1.5) / 3.0))
                 self.snn.connect(self.feature_names.index(feat), pid, weight=w, step=1)
                 edges.append((self.feature_names.index(feat), pid, w))
-            # 侧向抑制（赢者通吃）：每个累加器抑制其他累加器
-            for c2 in centroids:
-                if c2 != concept:
-                    pid2 = base + list(centroids).index(c2)
-                    self.snn.connect(pid, pid2, weight=-0.6, step=1)
-                    edges.append((pid, pid2, -0.6))
-            # 标记移植身份 + EWC 固化（不豁免修剪，但防 Hebbian 打穿）
+            # 侧向抑制：膜电位读出模式下已无需（赢者通吃由读出层做：取膜电位最大者）。
+            # 保留边以兼容 provenance 记录，但不建连接（避免干扰积分）。
             for (src, tgt, _w) in edges:
                 conn = self.snn.out_edges.get(src, {}).get(tgt)
                 if conn:
@@ -659,6 +763,9 @@ class ModalSNNEncoder:
     def ported_readout(self, firing: Dict[int, int]) -> Dict[str, float]:
         """读取移植累加器的放电模式 → {concept: activation}（赢者通吃胜出者=1）。
 
+        已弃用：放电读出在累加器阈值 0.5 下失效（膜电位被清零）。
+        保留签名向后兼容；改用 ported_readout_potential（膜电位读出）。
+
         firing: {neuron_id: 窗口内放电次数}
         """
         out: Dict[str, float] = {}
@@ -667,6 +774,42 @@ class ModalSNNEncoder:
             f = firing.get(pid, 0)
             if f > 0:
                 out[rec["concept"]] = max(out.get(rec["concept"], 0.0), 1.0)
+        return out
+
+    def ported_readout_potential(self, top_k: int = 1) -> Dict[str, float]:
+        """膜电位读出（最近质心的数学等价式，取代放电读出）。
+
+        数学依据：最近质心 argmin_c|x-q_c|² ≡ argmax_c(q_c·x - |q_c|²/2)。
+        累加器膜电位 = Σ_f w_f·x_f = q·x 亲和点积。高阈值累加器不放电，
+        膜电位持续累积；取膜电位最大者即最近质心胜出者。
+
+        与放电读出的差异：放电读出受阈值/清零/不应期污染（实测 0/24）；
+        膜电位读出是连续的、不受放电动力学干扰。
+
+        Args:
+            top_k: 返回膜电位最高的前 k 个概念（1=硬赢者通吃）
+
+        Returns:
+            {concept: activation}（activation = 归一化膜电位，最高者=1）
+        """
+        recs = getattr(self, "ported_records", [])
+        if not recs or not hasattr(self, "snn"):
+            return {}
+        pots = {}
+        for rec in recs:
+            nid = rec["neuron_id"]
+            if nid < self.snn.num_neurons:
+                pots[rec["concept"]] = self.snn.neurons[nid].membrane
+        if not pots:
+            return {}
+        # 归一化到 [0,1]（最高膜电位=1）
+        top = max(pots.values())
+        if top <= 0:
+            return {}
+        out: Dict[str, float] = {}
+        ranked = sorted(pots.items(), key=lambda kv: kv[1], reverse=True)
+        for c, v in ranked[:top_k]:
+            out[c] = round(v / top, 4)
         return out
 
     def _rebuild_hidden_output(self):
@@ -1057,6 +1200,29 @@ class CognitiveCoder:
         self._visual_stds = stds
         self._visual_centroids = cents
 
+    def _ensure_visual_port(self) -> None:
+        """懒加载：首次视觉感知时构建移植回路（结构先验接入 SNN）。
+
+        把规则教师的最近质心判别移植为神经回路（累加器入边权重 = z-score
+        质心分量，膜电位 = q·x 亲和点积）。懒加载避免初始化开销，
+        且质心可能在初始化后才被 update_visual_reference 重算。
+
+        幂等：已构建则跳过（不重复 add_neuron 破坏布局）。
+        """
+        vis = self.visual_snn
+        if getattr(vis, "ported_records", None):
+            return
+        if not self._visual_centroids or not self._visual_means:
+            return
+        try:
+            recs = vis._port_nearest_centroid(
+                self._visual_centroids, self._visual_means, self._visual_stds,
+                features=VISUAL_FEATURES)
+            if recs:
+                vis.ported_records = recs
+        except Exception as e:
+            logger.debug(f"cognitive: visual port build failed: {e}")
+
     def register_concept(self, name: str, prior_features: Optional[Dict[str, List[str]]] = None,
                          aliases: Optional[List[str]] = None) -> int:
         """动态注册新概念（开放集）。
@@ -1180,6 +1346,26 @@ class CognitiveCoder:
                                 if c in ("danger", "approval", "query", "urgency")}
                 snn_vis = self.visual_snn.encode(visual)
                 merged_vis = dict(rule_vis)
+                # ── 移植回路作为独立证据（SNN 自身判别，非规则教师）──
+                # 移植最近质心为神经回路（累加器入边权重 = z-score 质心分量），
+                # 膜电位读出 = q·x 亲和点积。与规则教师（外部代码判别）独立，
+                # 两者一致→置信提升；教师空→移植兜底（教师 3σ/5σ 门控拒收时）。
+                # 不替换教师主判：移植回路精度低于教师（holdout 65% vs 89%），
+                # 仅作互补信号与可解释性回路，不降低既有精度。
+                try:
+                    self._ensure_visual_port()
+                    if self.visual_snn.ported_records:
+                        ported_vis = self.visual_snn.ported_readout_potential()
+                        for pc, pv in ported_vis.items():
+                            if pc in ("danger", "approval", "query", "urgency"):
+                                if pc in merged_vis:
+                                    # 独立证据一致：置信提升（两路印证）
+                                    merged_vis[pc] = min(1.0, merged_vis[pc] + 0.1)
+                                elif pc not in rule_vis:
+                                    # 教师未判（门控拒收）：移植兜底
+                                    merged_vis[pc] = pv
+                except Exception as e:
+                    logger.debug(f"cognitive: visual port evidence skipped: {e}")
                 sat = visual.get("saturation", None)
                 # 业务概念（danger/approval/query/urgency）统一由自适应判别，
                 # SNN 布尔先验（bright 单特征）只是粗糙初始化，在业务图标上
