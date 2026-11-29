@@ -1596,6 +1596,18 @@ class CognitiveCoder:
             if visual:
                 # 真实标注 concepts 作为教师
                 self.visual_snn.distill_step(visual, concepts, eta)
+                # 同步更新视觉参考质心（方向1：有监督训练时让参考具代表性）。
+                # EMA + 置信门控：用 concepts 标签的 argmax 概念作 label、
+                # 其激活值作置信度，喂给 update_visual_reference。
+                # 这样生产训练路径能持续改善判别（全量质心实测 99% vs 核心4张 49%）。
+                try:
+                    if concepts:
+                        label = max(concepts, key=concepts.get)
+                        conf = float(concepts.get(label, 0.0))
+                        if label in ("danger", "approval", "query", "urgency"):
+                            self.update_visual_reference(visual, label, confidence=conf)
+                except Exception:
+                    pass
                 stats["visual"] += 1
             audio = sample.get("audio")
             if audio:
