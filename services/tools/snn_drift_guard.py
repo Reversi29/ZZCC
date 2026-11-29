@@ -48,8 +48,11 @@ DRIFT_SNAPSHOT = f"{DATA_DIR}/snn_network_drifted_%s.json"
 # 余量必须宽到覆盖正常运行态波动，只拦截真正失控（40→232 那类 +480%）。
 # 实测正常运行波动约 +15 神经元，余量 40 留足缓冲。
 NEURON_GROWTH_TOLERANCE = 40   # 相对基线的允许膨胀余量
-# training_count 累积阈值——超过则真实流量已大量改写权重
-MAX_TRAINING = 20
+# training_count 预检阈值——真实流量正常累积（记忆：真实流量 6h 涨 20+，
+# 阈值 20 偏紧导致误报频繁）。放宽到 60 作为**预检**信号，
+# 超过后跑 eval 二次确认，eval 退化才判致命（用户洞察：漂移后 eval
+# 是否退化比纯计数更合理）。
+MAX_TRAINING = 60
 # 惩罚/加强比阈值——惩罚显著超过加强说明权重被持续压低
 # 1.3 而非 1.5：真实漂移现场是 penalized 269 / strengthened 201 = 1.34，
 # 用 1.5 会让它漏报，只能靠 training_count 单独捕获
@@ -95,6 +98,21 @@ class DriftReport:
         self.penalized = None
         self.issues = []      # 致命：触发恢复
         self.warnings = []   # 非致命：仅报告，不触发恢复
+        self._eval_fails = []  # eval 确认失败详情（预检超阈时）
+
+    def _confirm_eval(self):
+        """eval 二次确认：预检超阈时跑权威 eval，确认功能是否退化。
+
+        用户洞察（2026-11-23）：漂移后 eval 是否退化比纯计数更合理。
+        返回 (ok_count, fails)。正常情况不调用（零成本），
+        仅预检信号（training_count 超阈）存在时才确认。
+        """
+        try:
+            return _eval_prod()
+        except Exception as e:
+            # eval 无法运行：保守视为退化（避免漏报真正漂移）
+            self.warnings.append(f"eval 确认失败（保守视为退化）: {e}")
+            return 0, []
 
     def baseline_neurons(self):
         """从基线快照读基线拓扑，作为膨胀判定的相对基准。"""
@@ -156,8 +174,12 @@ class DriftReport:
                 f"(基线 {base} + 余量 {NEURON_GROWTH_TOLERANCE}，"
                 f"开放集设计行为，不触发恢复)")
 
-        # 漂移源 2：权重训练累积
-        # stats 文件可能未随网络重置，这里只作为参考指标，不作为唯一判据
+        # 漂移源 2：训练累积（预检 + eval 二次确认）
+        # 原实现：training_count > MAX_TRAINING 即致命。但真实流量正常
+        # 累积（6h 涨 20+），阈值 20 偏紧导致误报频繁。
+        # 用户洞察（2026-11-23）："漂移后 eval 是否退化比纯计数更合理"。
+        # 改为：预检超阈 → 跑 eval 二次确认 → eval 退化（<12）才致命；
+        # eval 正常则降级为警告（计数高但功能未退化，不恢复）。
         stats_raw = read_file(f"{DATA_DIR}/snn_network_stats.json")
         if stats_raw:
             try:
@@ -166,9 +188,17 @@ class DriftReport:
                 self.strengthened = stats.get("edges_strengthened", 0)
                 self.penalized = stats.get("edges_penalized", 0)
                 if self.training_count > MAX_TRAINING:
-                    self.issues.append(
-                        f"训练累积：training_count={self.training_count} "
-                        f"> {MAX_TRAINING}")
+                    # 预检超阈：跑 eval 确认功能是否退化
+                    ok, fails = self._confirm_eval()
+                    if ok < 12:
+                        self.issues.append(
+                            f"训练累积：training_count={self.training_count} "
+                            f"> {MAX_TRAINING}，且 eval {ok}/12 退化")
+                        self._eval_fails = fails
+                    else:
+                        self.warnings.append(
+                            f"训练累积：training_count={self.training_count} "
+                            f"> {MAX_TRAINING} 但 eval {ok}/12 未退化，不恢复")
                 if self.strengthened > 0 and \
                         self.penalized / self.strengthened > PENALIZE_RATIO:
                     self.issues.append(
@@ -206,6 +236,14 @@ class DriftReport:
             lines += [f"    ✗ {i}" for i in self.issues]
         else:
             lines.append("  ✓ 无致命漂移")
+        if self._eval_fails:
+            lines.append("  eval 确认失败（退化细节）:")
+            for f in self._eval_fails[:4]:
+                lines.append(
+                    f"    ✗ #{f.get('index', '?')} "
+                    f"{f.get('type', '?')}/{f.get('urgency', '?')} "
+                    f"expect={f.get('expected', '?')} "
+                    f"got={f.get('got', '?')}")
         if self.warnings:
             lines.append("  提示:")
             lines += [f"    ⚠ {w}" for w in self.warnings]
