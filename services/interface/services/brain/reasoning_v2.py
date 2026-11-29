@@ -81,6 +81,27 @@ class ReasoningEngineV2:
         audio_feat = payload.get("audio")
         if not isinstance(audio_feat, dict):
             audio_feat = None
+
+        # Phase 2 多感官并行：感知层产物（perception.features 里的
+        # visual_*/audio_* 前缀特征）接入认知编码层。
+        # 感知层帧级感知器（_perceive_modal_frame）已把视频帧→visual_*、
+        # 音频帧→audio_* 前缀特征合并进 perception.features。这里还原为
+        # 无前缀 dict 传给 encode()，让视觉/音频 SNN 并行编码，实现多感官并行。
+        # 显式 payload 传入优先（视觉/音频字段），否则用感知层提取的。
+        pfeats = perception.features or {}
+        if visual_feat is None:
+            visual_feat = {k[len("visual_"):]: float(v)
+                           for k, v in pfeats.items()
+                           if isinstance(k, str) and k.startswith("visual_") and isinstance(v, (int, float))}
+            if not visual_feat:
+                visual_feat = None
+        if audio_feat is None:
+            audio_feat = {k[len("audio_"):]: float(v)
+                          for k, v in pfeats.items()
+                          if isinstance(k, str) and k.startswith("audio_") and isinstance(v, (int, float))}
+            if not audio_feat:
+                audio_feat = None
+
         concept_vector = self.cognitive_coder.encode(
             text=raw_text,
             visual=visual_feat,
