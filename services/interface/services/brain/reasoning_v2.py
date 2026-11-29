@@ -102,11 +102,27 @@ class ReasoningEngineV2:
             if not audio_feat:
                 audio_feat = None
 
+        # Phase 3 跨感官串行绑定：从感知层提取各模态时序。
+        # 感知层 perceive() 已设置 modality/timestep（视频 0.1s/音频 0.03s/
+        # 文本 0.5s/事件 1.0s），这里还原为 {modality: timestep} 传给 encode，
+        # 让对齐层做时序绑定（先激活模态引导）。
+        timesteps: Dict[str, float] = {}
+        try:
+            p_dict = perception.to_dict()
+            if isinstance(p_dict, dict):
+                p_mod = p_dict.get("modality")
+                p_ts = p_dict.get("timestep")
+                if p_mod and p_ts:
+                    timesteps[p_mod] = float(p_ts)
+        except Exception:
+            timesteps = {}
+
         concept_vector = self.cognitive_coder.encode(
             text=raw_text,
             visual=visual_feat,
             audio=audio_feat,
             payload=payload,
+            timesteps=timesteps,
         )
         self._stats["concept_calls"] += 1
         concept_input = self.cognitive_coder.to_sentience_input(concept_vector)

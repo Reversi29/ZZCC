@@ -130,12 +130,16 @@ class ConceptVector:
     concepts: Dict[str, float] = field(default_factory=dict)
     modality_sources: Dict[str, List[str]] = field(default_factory=dict)  # 概念 → 贡献模态
     aligned_at: str = ""
+    # Phase 3 跨感官串行绑定：模态激活顺序（先激活=引导）。
+    # {"text": 0.5, "visual": 0.1} timestep 小=先激活（视频帧最密）。
+    activation_order: Dict[str, float] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "concepts": {k: round(v, 3) for k, v in self.concepts.items()},
             "modality_sources": self.modality_sources,
             "aligned_at": self.aligned_at,
+            "activation_order": self.activation_order,
         }
 
     def to_vector(self) -> List[float]:
@@ -1367,6 +1371,7 @@ class CognitiveCoder:
         visual: Optional[Dict[str, float]] = None,
         audio: Optional[Dict[str, float]] = None,
         payload: Optional[Dict[str, Any]] = None,
+        timesteps: Optional[Dict[str, float]] = None,
     ) -> ConceptVector:
         """多模态输入 → 统一概念向量。
 
@@ -1375,12 +1380,16 @@ class CognitiveCoder:
             visual: 视觉特征 {red, green, blue, round, square, ...}
             audio: 音频特征 {loudness, pitch, rhythm, ...}
             payload: 原始信号 payload（含结构化字段）
+            timesteps: 各模态激活时序（Phase 3 跨感官串行绑定）。
+                小 timestep=先激活（视频帧最密 0.1s，文本 0.5s，事件 1.0s）。
+                先激活模态作为"引导"（通感绑定）：同概念跨模态时先激活者权重高。
 
         Returns:
             ConceptVector（统一概念表征）
         """
         self._stats["encode_calls"] += 1
         payload = payload or {}
+        timesteps = timesteps or {}
 
         # ── 1. 各模态独立编码 ──
         modal_concepts: Dict[str, Dict[str, float]] = {}
@@ -1501,8 +1510,21 @@ class CognitiveCoder:
         # ── 2. 对齐层融合（协同推理：多模态交叉验证） ──
         unified: Dict[str, float] = {}
         sources: Dict[str, List[str]] = {}
+        # Phase 3 跨感官串行绑定：时序权重。
+        # 先激活模态（timestep 小）作为"引导"：同概念跨模态时先激活者贡献更高
+        # （通感绑定——视觉先看到红色，再听到警报，绑定为 danger 时视觉主导）。
+        # 无 timesteps 时退化为静态并行（全部权重 1.0，不引导）。
+        ts = timesteps or {}
         for modality, concepts in modal_concepts.items():
-            w = self.modality_weights.get(modality, 1.0)
+            # 时序引导系数：先激活（ts 小）→ 高系数；无 ts → 中性 1.0
+            t_guide = 1.0
+            if ts:
+                t_val = ts.get(modality)
+                if t_val is not None and t_val > 0:
+                    # 归一化：最小 ts=1.0（最先行），最大 ts 衰减到 0.7
+                    t_min = min(ts.values()) if ts else 1.0
+                    t_guide = max(0.7, 1.0 - 0.3 * (t_val / t_min - 1) / 3)
+            w = self.modality_weights.get(modality, 1.0) * t_guide
             for concept, strength in concepts.items():
                 contrib = strength * w
                 if concept not in unified:
@@ -1533,6 +1555,7 @@ class CognitiveCoder:
             concepts=unified,
             modality_sources=sources,
             aligned_at=datetime.now(timezone.utc).isoformat(),
+            activation_order=dict(ts),
         )
 
     def distill(self, samples: List[Dict[str, Any]], eta: float = 0.05) -> Dict[str, int]:
