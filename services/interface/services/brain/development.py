@@ -83,6 +83,13 @@ _DEFAULT_PARAMS = {
     "step_max": 8,
     # v2: 输出链打通参数
     "ensure_output_chain": True,   # 确保输出区→核心输出/概念区连通
+    # SOM 自组织映射（Kohonen 竞争学习，事前组织）
+    "som_enabled": True,           # 分化期用 SOM 组织拓扑
+    "som_lr": 0.05,                # 学习率（更新步长）
+    "som_neighborhood": 2,         # 邻域半径（拓扑距离内更新）
+    "som_sigma": 1.0,              # 邻域衰减 sigma（高斯核）
+    "som_epochs": 3,               # 每轮 SOM 迭代次数
+    "som_min_neurons": 8,          # 至少这么多神经元才启用 SOM
 }
 
 
@@ -463,7 +470,119 @@ class DevelopmentDriver:
         clusters = self._cluster_by_activity(dev_neurons)
         self._stats["clusters"] = [list(c) for c in clusters]
         self._set_stage("differentiated")
-        return {"clusters": [list(c) for c in clusters], "count": len(clusters)}
+        # SOM 自组织映射（Kohonen 竞争学习）：分化期组织拓扑
+        # 让相邻神经元响应相似输入（拓扑保持映射），非事后分簇。
+        som_updated = self.som_organize(dev_neurons)
+        return {"clusters": [list(c) for c in clusters], "count": len(clusters),
+                "som_updated": som_updated}
+
+    def som_organize(self, dev_neurons: Optional[List[int]] = None) -> int:
+        """SOM 自组织映射（Kohonen 竞争学习），事前组织拓扑。
+
+        用发育区神经元的**输入边权重向量**作为感受野（receptive field），
+        竞争学习组织这些向量：
+
+            1. 随机采样一个输入向量（来自某神经元的输入边权重）
+            2. 找最近神经元（赢者，欧氏距离最小）
+            3. 更新赢家 + 拓扑邻域内的神经元：
+               w_new = w + lr * h(nb, win) * (input - w)
+
+        高斯邻域 h(nb, win) = exp(-d²/(2σ²))，d 是拓扑距离（BFS 跳数）。
+        效果：拓扑相邻的神经元权重靠拢 → 响应相似输入（拓扑保持映射）。
+        这是 SOM 与"事后分簇"的本质区别：分簇是分析已有结构，
+        SOM 是**组织**结构让映射有序。
+
+        安全：只动发育区（40-199）突触权重，不动核心区、不新增神经元。
+        只更新已存在的发育区连接（不添加新边），保证不破坏 12/12。
+
+        Args:
+            dev_neurons: 发育区神经元列表（默认用已增殖）
+
+        Returns:
+            被更新的神经元数
+        """
+        if not self.p.get("som_enabled", True):
+            return 0
+        if dev_neurons is None:
+            dev_neurons = [
+                i for i in range(_DEV_START, _DEV_END + 1)
+                if i in self._proliferated_ids
+            ]
+        if len(dev_neurons) < self.p.get("som_min_neurons", 8):
+            return 0  # 神经元太少，SOM 无意义
+        # 每个神经元的输入权重向量（感受野）
+        vectors = {}
+        for nid in dev_neurons:
+            in_w = [c.weight for c in self.snn.in_edges.get(nid, {}).values()]
+            if in_w:
+                vectors[nid] = in_w
+        if len(vectors) < 3:
+            return 0  # 太少有输入边的神经元
+        # 拓扑距离（BFS 跳数）
+        topo = self._bfs_distances(dev_neurons)
+        # 拓扑邻居（半径内）
+        lr = self.p.get("som_lr", 0.05)
+        sigma = self.p.get("som_sigma", 1.0)
+        nb_radius = self.p.get("som_neighborhood", 2)
+        epochs = self.p.get("som_epochs", 3)
+        updated = 0
+        for _ in range(epochs):
+            # 随机采样一个输入向量
+            src_id = random.choice(list(vectors.keys()))
+            input_vec = vectors[src_id]
+            # 找赢家：欧氏距离最小的神经元
+            winner = self._som_winner(input_vec, vectors, topo)
+            if winner is None:
+                continue
+            # 更新赢家 + 拓扑邻域
+            for nid in dev_neurons:
+                if nid not in vectors:
+                    continue
+                d = topo.get((winner, nid), nb_radius + 1)
+                if d > nb_radius:
+                    continue
+                h = math.exp(-(d * d) / (2 * sigma * sigma))
+                vec = vectors[nid]
+                # 更新每个权重分量（只更新已有连接）
+                for idx, c in enumerate(self.snn.in_edges.get(nid, {}).values()):
+                    if idx < len(input_vec):
+                        new_w = c.weight + lr * h * (input_vec[idx] - c.weight)
+                        c.weight = max(-1.0, min(3.0, new_w))
+                updated += 1
+        if updated:
+            self._stats["som_updates"] = self._stats.get("som_updates", 0) + updated
+        return updated
+
+    def _som_winner(self, input_vec: List[float], vectors: Dict[int, List[float]],
+                    topo: Dict) -> Optional[int]:
+        """SOM 赢家：欧氏距离最小的神经元（忽略拓扑）。"""
+        best = None
+        best_d = float("inf")
+        for nid, vec in vectors.items():
+            d = sum((a - b) ** 2 for a, b in zip(vec, input_vec)) ** 0.5
+            if d < best_d:
+                best_d = d
+                best = nid
+        return best
+
+    def _bfs_distances(self, nodes: List[int]) -> Dict[Tuple[int, int], int]:
+        """拓扑 BFS 距离矩阵（节点间最短跳数）。"""
+        node_set = set(nodes)
+        dist = {}
+        for src in nodes:
+            if src not in node_set:
+                continue
+            visited = {src}
+            queue = [(src, 0)]
+            while queue:
+                cur, d = queue.pop(0)
+                if (src, cur) not in dist:
+                    dist[(src, cur)] = d
+                for tgt in self.snn.out_edges.get(cur, {}):
+                    if tgt in node_set and tgt not in visited:
+                        visited.add(tgt)
+                        queue.append((tgt, d + 1))
+        return dist
 
     def _cluster_by_activity(self, dev_neurons: List[int]) -> List[List[int]]:
         """拓扑 BFS 分簇 + 活跃度加权。
