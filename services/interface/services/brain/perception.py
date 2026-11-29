@@ -16,6 +16,7 @@
 """
 from __future__ import annotations
 
+import os
 import re
 import time
 from dataclasses import dataclass, field
@@ -401,9 +402,11 @@ class Perception:
             frames = self._split_frames(payload, m)
             frame_results = []
             for i, frame in enumerate(frames):
-                fr = self.text_channel.perceive(frame)
-                fr.modality = m
-                fr.timestep = MODALITY_TIMESTEP.get(m, 1.0)
+                # ── 模态帧感知：video→视觉特征、audio→音频特征、text→文本通道 ──
+                # 这是流处理的核心：每帧按模态提取对应特征，而非全走文本通道。
+                # 视频帧=图像路径→image()（视觉 10 维）；音频帧=音频路径→audio()（3 维）；
+                # 文本帧=字符串→文本通道（现状）。帧数据形态由 _extract_modal_features 探测。
+                fr = self._perceive_modal_frame(frame, m)
                 frame_results.append(fr)
             # 帧级结果聚合：取最后帧为主，叠加帧数/时域特征
             if frame_results:
@@ -427,6 +430,40 @@ class Perception:
             text_result.channels.extend(temporal_result.channels)
 
         return text_result
+
+    def _perceive_modal_frame(self, frame: str, modality: str) -> PerceptionResult:
+        """按模态感知单个帧：video→视觉特征、audio→音频特征、text→文本通道。
+
+        流处理的核心：每帧不是一律走文本通道，而是按模态提取对应感知特征。
+        帧数据形态探测：
+        - 帧是存在路径（图像/音频文件）→ 提取模态特征（image/audio）
+        - 帧是 URL 或普通字符串 → 回退文本通道（现状）
+
+        特征带模态前缀合并（visual_*/audio_*），供 SNN 模态编码器使用。
+        """
+        fr = self.text_channel.perceive(frame)
+        fr.modality = modality
+        fr.timestep = MODALITY_TIMESTEP.get(modality, 1.0)
+
+        # 模态特征提取：帧是路径才可能提取（image/audio 都需要路径参数）
+        if modality in ("video_stream", "audio_stream"):
+            path = frame.strip()
+            # 本地文件存在 → 提取
+            if path and (path.startswith("/") or path.startswith("./")) and os.path.exists(path):
+                try:
+                    from services.brain.multimodal_features import MultimodalExtractor
+                    if modality == "video_stream":
+                        feats = MultimodalExtractor.image(path)
+                        prefix = "visual"
+                    else:
+                        feats = MultimodalExtractor.audio(path)
+                        prefix = "audio"
+                    # 合并进帧特征（带前缀，避免与文本通道冲突）
+                    for k, v in feats.items():
+                        fr.features[f"{prefix}_{k}"] = float(v)
+                except Exception:
+                    pass  # 特征提取失败不影响文本感知
+        return fr
 
     @staticmethod
     def _split_frames(payload: Dict[str, Any], modality: str) -> List[str]:
