@@ -222,10 +222,19 @@ class ModalSNNEncoder:
     """
 
     def __init__(self, modality: str, feature_names: List[str], concept_prior: Dict[str, List[str]],
-                 registry: Optional[ConceptRegistry] = None):
+                 registry: Optional[ConceptRegistry] = None,
+                 prior_weights: Optional[Dict[str, Dict[str, float]]] = None):
         self.modality = modality
         self.feature_names = list(feature_names)
         self.concept_prior = concept_prior
+        # 连续权重先验（方向二：布尔先验 → 连续权重，机制性根因）。
+        # prior_weights[concept][feat] = 权重。None 时回退布尔逻辑
+        # （单特征 1.5 / 多特征 0.9），向后兼容现有调用与测试。
+        self.prior_weights = prior_weights or {}
+        # 连续权重模式：显式传 prior_weights 才启用动态阈值（概念检测层阈值=
+        # 权重和×比例）。布尔模式（默认）保持阈值 1.0 向后兼容。
+        self._use_continuous_weights = bool(prior_weights)
+        self._continuous_threshold_ratio = 0.7
         self.registry = registry or ConceptRegistry()
         self.num_features = len(self.feature_names)
         # 神经元布局：0..num_features-1 输入，num_features..num_features+len(registry)-1 概念检测，+len 输出
@@ -240,6 +249,26 @@ class ModalSNNEncoder:
     def _concept_count(self) -> int:
         """当前概念数（实例级，支持动态注册）。"""
         return len(self.registry)
+
+    def _normalize_prior(self, concept: str) -> Dict[str, float]:
+        """归一化概念先验为连续权重 dict。
+
+        方向二：布尔先验 → 连续权重。
+        - prior_weights[concept] 显式给出 → 直接用（连续权重，表达连续阈值/贡献度）
+        - 否则回退布尔逻辑：单特征 1.5 / 多特征 0.9（向后兼容）
+
+        Returns:
+            {feat: weight}，空 dict 表示无先验（突触发生兜底）
+        """
+        # 显式连续权重优先
+        if concept in self.prior_weights and self.prior_weights[concept]:
+            return dict(self.prior_weights[concept])
+        # 回退布尔逻辑
+        feats = self.concept_prior.get(concept, [])
+        if not feats:
+            return {}
+        w = 1.5 if len(feats) <= 1 else 0.9
+        return {f: w for f in feats}
 
     def register_feature(self, name: str) -> int:
         """动态注册新感知特征（开放集）。
@@ -290,20 +319,33 @@ class ModalSNNEncoder:
         # 输入层：特征神经元
         for i in range(self.num_features):
             self.snn.add_neuron(i, NeuronType.INPUT, threshold=0.5)
-        # 概念检测层（阈值 1.0：AND 门，靠连接权重区分单/多特征）
+        # 概念检测层：布尔模式阈值 1.0（AND 门）；连续权重模式阈值=权重和×比例
+        # （方向二：连续权重让概念对特征组合敏感，权重和越高越易触发）。
+        # 布尔模式向后兼容（现有测试依赖 threshold=1.0）；连续权重模式
+        # 用权重和动态阈值，避免单特征高权重（如 bright:1.4）在任何输入触发。
         for i in range(self._hidden_start, self._output_start):
-            self.snn.add_neuron(i, NeuronType.EXCITATORY, threshold=1.0)
+            if self._use_continuous_weights:
+                # 概念索引：i - _hidden_start
+                cidx = i - self._hidden_start
+                if 0 <= cidx < len(self.registry.all()):
+                    concept = self.registry.all()[cidx]
+                    wsum = sum(self._normalize_prior(concept).values())
+                    thr = max(0.8, wsum * self._continuous_threshold_ratio)
+                else:
+                    thr = 1.0
+                self.snn.add_neuron(i, NeuronType.EXCITATORY, threshold=thr)
+            else:
+                self.snn.add_neuron(i, NeuronType.EXCITATORY, threshold=1.0)
         # 概念输出层
         for i in range(self._output_start, total):
             self.snn.add_neuron(i, NeuronType.OUTPUT, threshold=0.3)
 
-        # 先验连接：特征 → 概念检测（权重适应先验特征数）
-        # 单特征概念（如 novelty=[bright]）：权重 1.5，单特征放电
-        # 多特征概念（如 apple=[red,green,round]）：权重 0.9，需≥2 特征放电（AND）
+        # 先验连接：特征 → 概念检测（连续权重，方向二）。
+        # 布尔逻辑（单特征 1.5 / 多特征 0.9）由 _normalize_prior 归一化，
+        # prior_weights 显式给定则用连续权重（表达连续阈值/贡献度）。
         for cidx, concept in enumerate(self.registry.all()):
-            feats = self.concept_prior.get(concept, [])
-            w = 1.5 if len(feats) <= 1 else 0.9
-            for feat in feats:
+            wmap = self._normalize_prior(concept)
+            for feat, w in wmap.items():
                 if feat in self.feature_names:
                     fidx = self.feature_names.index(feat)
                     self.snn.connect(fidx, self._hidden_start + cidx, weight=w)
@@ -441,27 +483,28 @@ class ModalSNNEncoder:
             hid = self._hidden_start + cidx
             if t_val > 0.3:
                 # 教师激活：加强该概念的特征连接
-                feats = self.concept_prior.get(concept, [])
+                feats = self._normalize_prior(concept)
                 # 无先验特征 → 突触发生：用输入高幅值特征建立连接
                 if not feats:
-                    feats = [f for f, v in features.items() if v > 0.5]
+                    feats = {f: 1.0 for f, v in features.items() if v > 0.5}
                 else:
                     # 先验特征全不放电（如 bright 未传入=0.0）时回退高幅值兜底，
                     # 否则先验会挡住突触发生导致概念学不到（test_approve_feedback
                     # 传 {red:0.9,round:0.9} 无 bright，改前无先验走兜底能学，
                     # 改后 approval 先验 ["bright"] 挡死）。
-                    active = [f for f in feats if f in self.feature_names and features.get(f, 0.0) > 0.5]
+                    active = {f for f in feats if f in self.feature_names and features.get(f, 0.0) > 0.5}
                     if not active:
-                        active = [f for f, v in features.items() if v > 0.5]
-                    feats = active if active else feats
-                for feat in feats:
+                        active = {f for f, v in features.items() if v > 0.5}
+                    if active:
+                        feats = {f: feats.get(f, 1.0) for f in active}
+                for feat, w in feats.items():
                     if feat in self.feature_names:
                         fidx = self.feature_names.index(feat)
                         cur = self._get_weight(fidx, hid)
-                        self._set_weight(fidx, hid, min(3.0, cur + eta))
+                        self._set_weight(fidx, hid, min(3.0, cur + eta * max(0.5, w)))
             else:
                 # 教师未激活：削弱该概念连接（如果过高）
-                feats = self.concept_prior.get(concept, [])
+                feats = self._normalize_prior(concept)
                 for feat in feats:
                     if feat in self.feature_names:
                         fidx = self.feature_names.index(feat)
@@ -488,7 +531,7 @@ class ModalSNNEncoder:
             if nidx is None:
                 continue
             nhid = self._hidden_start + nidx
-            for feat in self.concept_prior.get(name, []):
+            for feat in self._normalize_prior(name):
                 if feat in self.feature_names:
                     fidx = self.feature_names.index(feat)
                     cur = self._get_weight(fidx, nhid)
@@ -515,18 +558,33 @@ class ModalSNNEncoder:
         # 扩展神经元容量（完整 SNN：add_neuron）
         new_num_neurons = self._output_start + len(self.registry)
         if new_num_neurons > self.num_neurons:
-            # 新增概念检测神经元（阈值 1.0：AND 门）
+            # 新增概念检测神经元：连续权重模式用动态阈值，否则 AND 门阈值 1.0
             for i in range(self.num_neurons, new_num_neurons):
                 if i >= self._hidden_start and i < self._output_start:
-                    self.snn.add_neuron(i, NeuronType.EXCITATORY, threshold=1.0)
+                    if self._use_continuous_weights:
+                        cidx = i - self._hidden_start
+                        if 0 <= cidx < len(self.registry.all()):
+                            cn = self.registry.all()[cidx]
+                            wsum = sum(self._normalize_prior(cn).values())
+                            thr = max(0.8, wsum * self._continuous_threshold_ratio)
+                        else:
+                            thr = 1.0
+                        self.snn.add_neuron(i, NeuronType.EXCITATORY, threshold=thr)
+                    else:
+                        self.snn.add_neuron(i, NeuronType.EXCITATORY, threshold=1.0)
                 else:
                     self.snn.add_neuron(i, NeuronType.OUTPUT, threshold=0.3)
             self.num_neurons = new_num_neurons
 
-        # 建立先验连接（权重适配先验特征数：单特征 1.5，多特征 0.9）
+        # 建立先验连接（连续权重：prior_weights 优先，否则布尔逻辑归一化）
         if prior_features:
-            w = 1.5 if len(prior_features) <= 1 else 0.9
-            for feat in prior_features:
+            # 显式连续权重或布尔逻辑（单特征 1.5 / 多特征 0.9）
+            if name in self.prior_weights and self.prior_weights[name]:
+                wmap = dict(self.prior_weights[name])
+            else:
+                w = 1.5 if len(prior_features) <= 1 else 0.9
+                wmap = {f: w for f in prior_features}
+            for feat, w in wmap.items():
                 if feat in self.feature_names:
                     fidx = self.feature_names.index(feat)
                     self._set_weight(fidx, self._hidden_start + cidx, w)
