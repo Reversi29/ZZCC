@@ -1185,7 +1185,8 @@ class CognitiveCoder:
         self.text_snn = ModalSNNEncoder("text", TEXT_FEATURES, _TEXT_CONCEPT_PRIOR, registry=self.registry)
         # 主动感知 Phase 1：视觉注意力扫描器（扫视策略 + 路径融合）
         # 组合 window 特征提取 + 逐窗口注入视觉 SNN + 探索-利用扫视
-        self.perceiver = SaccadePerceiver(visual_encoder=self.visual_snn)
+        self.perceiver = SaccadePerceiver(visual_encoder=self.visual_snn,
+                                         audio_encoder=self.audio_snn)
         # Phase 2 开关：默认用 SNN 编码（有先验初始化，冷启动可用）
         self.use_snn_encoding = True
         # 移植回路记录（_port_nearest_centroid 产出）：
@@ -1957,6 +1958,30 @@ def _now_iso() -> str:
 # ══════════════════════════════════════════════════════════════
 
 
+def _simple_text_concepts(text: str) -> Dict[str, float]:
+    """简单文本概念提取（Phase 4 跨感官调度兜底）。
+
+    SaccadePerceiver 不持有 CognitiveCoder 实例，无法调用实例方法
+    _text_to_concepts_registry。这里做轻量关键词规则概念提取，
+    让 scan_multi 能对文本做跨模态绑定。
+    """
+    concepts: Dict[str, float] = {}
+    t = (text or "").lower()
+    # 危险：危险/紧急/红色/警报
+    if any(k in t for k in ("危险", "紧急", "警报", "红色", "danger", "urgent")):
+        concepts["danger"] = max(concepts.get("danger", 0.0), 0.7)
+    # 审批：审批/批准/通过/approve
+    if any(k in t for k in ("审批", "批准", "通过", "approve", "同意")):
+        concepts["approval"] = max(concepts.get("approval", 0.0), 0.7)
+    # 查询：查询/搜索/查/query/search
+    if any(k in t for k in ("查询", "搜索", "查", "query", "search")):
+        concepts["query"] = max(concepts.get("query", 0.0), 0.6)
+    # 紧急：立即/马上/now/立刻
+    if any(k in t for k in ("立即", "马上", "立刻", "now", "asap")):
+        concepts["urgency"] = max(concepts.get("urgency", 0.0), 0.6)
+    return concepts
+
+
 class SaccadePerceiver:
     """视觉注意力扫描器（主动感知 Phase 1）。
 
@@ -1988,7 +2013,8 @@ class SaccadePerceiver:
     def __init__(self, visual_encoder: Optional["ModalSNNEncoder"] = None,
                  max_windows: int = 4, max_steps: int = 5,
                  exploration: float = 0.3, decay: float = 0.95,
-                 use_teacher: bool = True):
+                 use_teacher: bool = True,
+                 audio_encoder: Optional["ModalSNNEncoder"] = None):
         """初始化。
 
         Args:
@@ -1999,8 +2025,10 @@ class SaccadePerceiver:
             decay: 膜电位衰减（路径融合权重随步数衰减）
             use_teacher: 用规则教师判别窗口概念（主动感知 Phase 1 务实版——
                 先验证扫视路径机制，连续权重 SNN 是独立改进，勿叠加）。
+            audio_encoder: 音频 ModalSNNEncoder（Phase 4 并串混合用）
         """
         self.visual_encoder = visual_encoder
+        self.audio_encoder = audio_encoder
         self.max_windows = max_windows
         self.max_steps = max_steps
         self.exploration = exploration
@@ -2159,5 +2187,109 @@ class SaccadePerceiver:
         return {
             "fused_concepts": fused,
             "path": path_results,
+            "dominant_concept": dominant,
+        }
+
+    def scan_multi(self, image_path: Optional[str] = None,
+                   text: str = "", audio_path: Optional[str] = None,
+                   schedule: Optional[List[str]] = None) -> Dict[str, Any]:
+        """Phase 4 并串混合：多感官并行接收 + 注意力串行聚焦。
+
+        并行接收（Phase 2 基础）：视觉/文本/音频各模态独立编码。
+        串行聚焦（Phase 4 新增）：注意力控制器按 schedule 逐感官调度，
+        先激活感官（调度前）作为"引导"，后激活感官被跨模态绑定增强。
+        通感基础：视觉看到 + 文本描述 + 音频听到 → 绑定同一概念。
+
+        Args:
+            image_path: 视觉图像路径（可选）
+            text: 文本输入（可选）
+            audio_path: 音频文件路径（可选）
+            schedule: 注意力调度顺序（默认 [visual, text, audio]，
+                先激活者引导；仅列出实际提供的模态）
+
+        Returns:
+            {
+                "fused_concepts": {concept: strength},  # 跨模态融合概念
+                "modal_results": {modality: {concepts, source}},
+                "attention_order": [modality...],  # 串行聚焦顺序
+                "dominant_concept": str|None,
+            }
+        """
+        from services.brain.multimodal_features import MultimodalExtractor
+        modal_results: Dict[str, Dict[str, Any]] = {}
+
+        # ── 并行接收：各模态独立感知/编码 ──
+        if image_path:
+            try:
+                img_feats = MultimodalExtractor.image(image_path)
+                if img_feats and self.visual_encoder is not None:
+                    # 视觉：规则教师判别 + SNN 编码
+                    from services.brain.cognitive_coder import _visual_to_concepts
+                    concepts = _visual_to_concepts(img_feats)
+                    snn_act = self.visual_encoder.encode(img_feats)
+                    for c, v in snn_act.items():
+                        if c not in concepts:
+                            concepts[c] = v
+                    modal_results["visual"] = {"concepts": concepts, "source": img_feats}
+            except Exception as e:
+                modal_results["visual"] = {"concepts": {}, "source": None, "error": str(e)}
+
+        if text:
+            # 文本：规则式概念提取（_text_to_concepts_registry 是实例方法）
+            try:
+                from services.brain.cognitive_coder import CognitiveCoder
+                # SaccadePerceiver 不持有 CognitiveCoder，用模块级概念提取兜底
+                # 或直接对文本做简单规则概念提取（危险/紧急/审批等关键词）
+                concepts = _simple_text_concepts(text)
+                modal_results["text"] = {"concepts": concepts, "source": text}
+            except Exception:
+                modal_results["text"] = {"concepts": {}, "source": text}
+
+        if audio_path:
+            try:
+                aud_feats = MultimodalExtractor.audio(audio_path)
+                if aud_feats and self.audio_encoder is not None:
+                    concepts = self.audio_encoder.encode(aud_feats)
+                    modal_results["audio"] = {"concepts": concepts, "source": aud_feats}
+            except Exception as e:
+                modal_results["audio"] = {"concepts": {}, "source": None, "error": str(e)}
+
+        if not modal_results:
+            return {"fused_concepts": {}, "modal_results": {}, "attention_order": [],
+                    "dominant_concept": None}
+
+        # ── 注意力串行调度：确定聚焦顺序 ──
+        # 默认：视觉→文本→音频（视觉最主导），仅含实际提供的模态
+        if schedule is None:
+            schedule = [m for m in ("visual", "text", "audio") if m in modal_results]
+        else:
+            schedule = [m for m in schedule if m in modal_results]
+
+        # ── 跨模态绑定融合（Phase 3 时序绑定）──
+        # 先调度（schedule 前）作为引导，后激活被跨模态共识增强。
+        fused: Dict[str, float] = {}
+        sources: Dict[str, List[str]] = {}
+        for idx, mod in enumerate(schedule):
+            # 时序引导：先调度权重高（0.9 + 0.1*衰减），后调度被共识增强
+            t_guide = 1.0 - 0.1 * idx / max(1, len(schedule) - 1)
+            for concept, act in (modal_results[mod].get("concepts") or {}).items():
+                contrib = act * t_guide
+                if concept not in fused:
+                    sources[concept] = []
+                    fused[concept] = contrib
+                elif contrib > fused[concept]:
+                    fused[concept] = contrib
+                sources[concept].append(mod)
+        # 跨模态共识：同概念多模态 → +10%*（n-1）
+        for concept in fused:
+            n = len(sources.get(concept, []))
+            if n > 1:
+                fused[concept] = min(1.0, fused[concept] * (1 + 0.1 * (n - 1)))
+
+        dominant = max(fused, key=fused.get) if fused else None
+        return {
+            "fused_concepts": fused,
+            "modal_results": modal_results,
+            "attention_order": schedule,
             "dominant_concept": dominant,
         }
