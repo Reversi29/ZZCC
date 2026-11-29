@@ -254,13 +254,90 @@ class ModalSNNEncoder:
         # 让同一套固定阈值在不同数据集分布下保持判别力（分布漂移的根因）。
         # 增量统计（EMA），不新增神经元、不动拓扑、不动核心区。
         # enable_gain_loop=True 才启用，向后兼容（不破坏现有固定阈值测试）。
-        self.enable_gain_loop = bool(os.environ.get("BRAIN_SNN_GAIN_LOOP", "0"))
+        # 注意：bool("0")==True（非空字符串），必须用 =="1" 判断，否则默认 "0" 误启。
+        self.enable_gain_loop = os.environ.get("BRAIN_SNN_GAIN_LOOP", "0") == "1"
         self._gain_means: Dict[str, float] = {}
         self._gain_stds: Dict[str, float] = {}
         self._gain_counts: Dict[str, int] = {}
         self._gain_ema_alpha: float = 0.15
         self._gain_z_floor: float = 0.02  # 归一化下限（防除零 + 防负值）
         self._gain_z_ceil: float = 1.0   # 归一化上限（脉冲输入值域 0~1）
+
+        # ── 预测编码（Predictive Coding）回路 ──
+        # 核心：预测层用当前上下文预测下一特征（EMA 预测器），
+        # 误差层 = 实际 - 预测（预测误差）。预测误差驱动注意力：
+        #   可预测输入（误差≈0）→ 弱响应（习惯化）
+        #   新奇输入（误差大）→ 强响应（注意力/好奇心）
+        # 这是"预测误差驱动注意力"的神经基础（Rao & Ballard 1999）。
+        # 与增益回路同构：增量统计、不新增神经元、不动拓扑。
+        # enable_predictive_coding=True 才启用，向后兼容。
+        # 注意：bool("0")==True（非空字符串），必须用 =="1" 判断，否则默认 "0" 误启。
+        self.enable_predictive_coding = os.environ.get("BRAIN_SNN_PREDICTIVE", "0") == "1"
+        self._pred_means: Dict[str, float] = {}   # 预测层：特征 EMA 预测值
+        self._pred_alpha: float = 0.25            # 预测器 EMA 速率（预测下一值）
+        self._pred_gain: float = 1.0              # 误差注入增益（预测误差放大倍数）
+        self._pred_floor: float = 0.02            # 归一化下限
+        self._pred_ceil: float = 1.0              # 归一化上限
+        self._pred_count: Dict[str, int] = {}     # 每特征预测计数（冷启动保护）
+        self._pred_min_count: int = 3             # 冷启动后预测才生效（前 3 次无预测）
+
+    def _predictive_error(self, fname: str, fval: float) -> float:
+        """预测编码：计算特征预测误差，映射回 [0,1] 注入域。
+
+        预测误差 = 实际值 - 预测值（EMA 预测器预测下一特征值）。
+        误差大（新奇）→ 注入接近 1（强响应）；误差小（可预测）→ 注入接近
+        下限（弱响应，习惯化）。这正是预测误差驱动注意力：
+
+            可预测（err≈0）→ 弱响应：系统已习惯，无需额外注意
+            新奇（err大）→ 强响应：需分配注意力/好奇心
+
+        Args:
+            fname: 特征名
+            fval: 实际特征值
+
+        Returns:
+            注入值（0~1，误差越大越强）
+        """
+        if not self.enable_predictive_coding:
+            return fval
+        n = self._pred_count.get(fname, 0)
+        if n < self._pred_min_count:
+            return fval  # 冷启动：无预测值，注入实际值（不惩罚首次遇到）
+        pred = self._pred_means.get(fname, fval)
+        err = abs(fval - pred)
+        # 误差增益：err∈[0,1] 映射到注入域。误差大→接近1（强响应）。
+        scaled = self._pred_floor + err * self._pred_gain
+        return max(self._pred_floor, min(self._pred_ceil, scaled))
+
+    def _predictive_update(self, features: Dict[str, float]) -> None:
+        """预测层增量更新（EMA 预测下一值）。
+
+        在 distill_step（训练）时更新，encode/encode_windowed 推理时只读
+        （与"推理≠学习"原则一致）。
+        """
+        if not self.enable_predictive_coding:
+            return
+        alpha = self._pred_alpha
+        for fname, fval in features.items():
+            if fname not in self.feature_names:
+                continue
+            n = self._pred_count.get(fname, 0)
+            cur = self._pred_means.get(fname, fval)
+            if n == 0:
+                new = fval
+            else:
+                new = (1 - alpha) * cur + alpha * fval
+            self._pred_means[fname] = new
+            self._pred_count[fname] = n + 1
+
+    def predictive_stats(self) -> Dict[str, Dict[str, float]]:
+        """预测层统计（供看板/API：哪些特征已建立预测）。"""
+        return {
+            f: {"pred": round(self._pred_means.get(f, 0.0), 4),
+                "count": self._pred_count.get(f, 0)}
+            for f in self.feature_names
+            if self._pred_count.get(f, 0) > 0
+        }
 
     def _concept_count(self) -> int:
         """当前概念数（实例级，支持动态注册）。"""
@@ -487,9 +564,11 @@ class ModalSNNEncoder:
         # 1. 注入输入特征（增益中性：概念编码不需连续通道 gain，
         # 避免 gain(1+s*0.55) 放大传播导致单特征误激活）。
         # 增益回路启用时，注入前经 z-score 归一化（分布漂移根因的结构性修复）。
+        # 预测编码启用时，注入经预测误差调制（可预测→弱、新奇→强）。
         for fname, fval in features.items():
             if fname in self.feature_names:
                 iv = self._gain_normalize(fname, fval)
+                iv = self._predictive_error(fname, iv)
                 self.snn.inject_input(self.feature_names.index(fname), iv)
 
         # 2. 脉冲传播（输入→概念检测→概念输出）
@@ -531,11 +610,12 @@ class ModalSNNEncoder:
         self.snn.reset()  # 一次性重置（清前次编码残留，但逐窗口保留内部残留）
         results: List[Dict[str, float]] = []
         for wf in window_features:
-            # 注入当前窗口特征（增益回路：只读归一化）
+            # 注入当前窗口特征（增益回路：只读归一化；预测编码：误差调制）
             for fname, fval in wf.items():
                 if fname in self.feature_names:
-                    self.snn.inject_input(self.feature_names.index(fname),
-                                          self._gain_normalize(fname, fval))
+                    iv = self._gain_normalize(fname, fval)
+                    iv = self._predictive_error(fname, iv)
+                    self.snn.inject_input(self.feature_names.index(fname), iv)
             # 脉冲传播（时间步）
             max_act: Dict[int, float] = {}
             for _ in range(5):
@@ -571,12 +651,15 @@ class ModalSNNEncoder:
         # 时序因果强化教师概念的路径；delta 规则下方补突触发生（新连接）
         # 增益回路：训练时更新统计（推理只读，不污染）
         self._gain_update(features)
+        # 预测编码：训练时更新预测器（推理只读）
+        self._predictive_update(features)
         self.snn.enable_hebbian = True
         self.snn.reset()
         for fname, fval in features.items():
             if fname in self.feature_names:
-                self.snn.inject_input(self.feature_names.index(fname),
-                                      self._gain_normalize(fname, fval))
+                iv = self._gain_normalize(fname, fval)
+                iv = self._predictive_error(fname, iv)
+                self.snn.inject_input(self.feature_names.index(fname), iv)
         for _ in range(4):
             self.snn.step()
         self.snn.enable_hebbian = False
