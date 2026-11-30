@@ -2193,6 +2193,37 @@ class SNNRegion:
             snn.eta_plus = saved_eta_plus
             snn.eta_minus = saved_eta_minus
 
+    def _proliferation_pressure(self) -> float:
+        """增殖压力 0~1：SNN 对自身神经元容量的内部需求评估。
+
+        压力来源（开放集识别信号，代表"SNN 认识到自己不认识/不够用"）：
+        1. out_of_scope 累计 — 声明过"这类信号我不负责"（反复遇到边界）
+        2. boundary_detected — 能力逼近信号（网络接近其判别边界）
+        3. 陌生类型占比 — 大量类型被拒收说明认知容量饱和
+
+        返回 0~1，>0.5 视为"神经元不够用"，触发压力感知增殖。
+
+        注意：只读评估，不改任何状态。压力高不代表故障，而是
+        SNN 的"成长需求"信号（类比小孩说"我要学更多"）。
+        """
+        s = self._stats
+        # 1) 能力边界清单累计（_out_of_scope 是 dict，取长度）
+        n_scope = len(self._out_of_scope)
+        scope_p = min(1.0, n_scope / 10.0)  # 10 个边界类型 → 满压
+
+        # 2) 边界检测累计（能力逼近，取 min 到 1）
+        n_boundary = s.get("boundary_detected_count", 0)
+        boundary_p = min(1.0, n_boundary / 20.0)  # 20 次边界逼近 → 满压
+
+        # 3) 陌生类型占比（_out_of_scope 里 known_type=False 的比例）
+        unknown = sum(1 for v in self._out_of_scope.values() if not v.get("known_type", True))
+        n_total = len(self._out_of_scope)
+        unknown_p = (unknown / n_total) if n_total else 0.0
+
+        # 加权：边界清单为主（反复不认识是主信号），边界逼近次之，陌生占比第三
+        pressure = 0.5 * scope_p + 0.3 * boundary_p + 0.2 * unknown_p
+        return max(0.0, min(1.0, pressure))
+
     def development_tick(self) -> dict:
         """发育循环：增殖→突触探索→自发分簇→修剪（发育式结构形成）。
 
@@ -2209,10 +2240,13 @@ class SNNRegion:
         安全：只在动态区(40-199)生长，核心区(0-39)完全不动。
         """
         try:
-            result = self.dev_driver.run_development_cycle(time=self.snn.time)
+            pressure = self._proliferation_pressure()
+            result = self.dev_driver.run_development_cycle(
+                time=self.snn.time, pressure=pressure)
             self._stats["development_ticks"] = self._stats.get("development_ticks", 0) + 1
+            self._stats["proliferation_pressure"] = round(pressure, 4)
             self._auto_save()
-            return {"ok": True, **result}
+            return {"ok": True, "pressure": round(pressure, 4), **result}
         except Exception as exc:
             logger.warning("development_tick_error: %s", exc)
             return {"ok": False, "error": str(exc)}

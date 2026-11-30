@@ -55,11 +55,18 @@ _DEV_END = 199
 # 功能链目标：核心输出神经元（决策输出 32-37）与概念区起点
 _CORE_OUTPUTS = (32, 33, 34, 35, 36, 37)   # 决策输出层
 _CONCEPT_START = 220                        # 概念区起点
+# 压力感知增殖扩展区（40-199 满后，向 240+ 增殖，避开专用槽 200-239）
+# 专用槽：200/201 连续、202-207 感受、210-215 连续中继、216-221 感受中继、
+#         220+ 概念输入、230+ 概念中继。增殖扩展区从 240 起，不冲突。
+_EXTENSION_START = 240
+_EXTENSION_CAP = 200                        # 扩展区容量（240-439）
 
 # 发育参数（默认保守，不突然改变行为）
 _DEFAULT_PARAMS = {
     "proliferate_size": 20,        # 每轮增殖神经元数
-    "max_proliferate": 200,        # 增殖上限（动态区容量）
+    "max_proliferate": 200,        # 基础增殖上限（动态区容量，压力可突破）
+    "pressure_boost_max": 100,     # 压力感知增殖最大额外神经元（基础+压力×boost）
+    "pressure_boost_rate": 0.6,    # 压力→额外增殖的转换率（压力>0.5 才启用）
     # v2: 探索边权重提升到 0.35-0.55（> keep_weight=0.20），骨架稳固，停止空转
     "explore_weight_min": 0.35,    # 探索连接初始权重下限
     "explore_weight_max": 0.55,    # 探索连接初始权重上限
@@ -125,18 +132,65 @@ class DevelopmentDriver:
         self._proliferated_ids: Set[int] = set()
 
     # ── Stage 1: 增殖期 ──────────────────────────────────
-    def proliferate(self, n: Optional[int] = None, time: int = 0) -> int:
+    def _effective_max_proliferate(self, pressure: float = 0.0) -> int:
+        """压力感知增殖上限。
+
+        基础上限 max_proliferate，当内部压力超过阈值时突破上限：
+            extra = pressure_boost_max × clamp((pressure - 0.5) / 0.5, 0, 1) × rate
+        即压力 0.5~1.0 线性映射到 0~boost_max，再由 rate 缩放。
+        压力=1.0 时上限 = max_proliferate + boost_max。
+
+        Args:
+            pressure: 内部增殖压力 0~1（0=无压力，1=满压力）
+
+        Returns:
+            有效增殖上限（≥ 基础 max_proliferate）
+        """
+        base = self.p.get("max_proliferate", 200)
+        boost_max = self.p.get("pressure_boost_max", 100)
+        rate = self.p.get("pressure_boost_rate", 0.6)
+        if pressure <= 0.5:
+            return base
+        # 压力 0.5~1.0 映射到 0~1，再 × boost_max × rate
+        p_norm = max(0.0, min(1.0, (pressure - 0.5) / 0.5))
+        extra = int(boost_max * p_norm * rate)
+        return base + extra
+
+    def proliferate(self, n: Optional[int] = None, time: int = 0,
+                    pressure: float = 0.0) -> int:
         """增殖未分化神经元（动态区扩容）。
 
         只创建神经元，不接线（增殖后进入探索期）。
         用显式已增殖集合跟踪（不依赖 neuron_type，避免 add_neuron
         填充中间神经元的默认 EXCITATORY 污染计数）。
+
+        Args:
+            n: 增殖数量（默认 proliferate_size）
+            time: 时间步
+            pressure: 内部增殖压力 0~1，用于突破基础上限（自主扩建）
         """
         n = n or self.p["proliferate_size"]
         created = 0
+        # 有效上限：压力感知（基础 max_proliferate，压力>0.5 突破）
+        effective_max = self._effective_max_proliferate(pressure)
+        # 已增殖数不超上限（防止调用方直接调用突破）
+        remaining = max(0, effective_max - self._stats["proliferated"])
+        if remaining <= 0:
+            return 0
+        n = min(n, remaining)
         # 找动态区空闲槽（40-199 未增殖）
         candidates = [i for i in range(_DEV_START, _DEV_END + 1)
                       if i not in self._proliferated_ids]
+        # 压力感知突破：40-199 满后，向扩展区(240+)增殖，避开专用槽(200-239)
+        # 专用槽：200/201 连续、202-207 感受、210-215 连续中继、
+        #         216-221 感受中继、220+ 概念输入、230+ 概念中继
+        if not candidates and pressure > 0.5:
+            ext_start = _EXTENSION_START  # 240 起
+            ext = ext_start
+            while len(candidates) < n and ext < ext_start + _EXTENSION_CAP:
+                if ext not in self._proliferated_ids:
+                    candidates.append(ext)
+                ext += 1
         # 随机取 n 个（不按顺序，避免 ID 聚类偏置）
         random.shuffle(candidates)
         for nid in candidates[:n]:
@@ -713,15 +767,20 @@ class DevelopmentDriver:
             "params": self.p,
         }
 
-    def run_development_cycle(self, time: int = 0) -> Dict:
+    def run_development_cycle(self, time: int = 0, pressure: float = 0.0) -> Dict:
         """完整发育循环（增殖→探索→分化→修剪），幂等渐进。
 
         供 Brain Core tick 或手动调用。
         收敛机制：达到 max_dev_edges 后转为修剪最弱边（防 667 边暴涨）。
+
+        Args:
+            time: 时间步
+            pressure: 内部增殖压力 0~1，超过 0.5 时自主突破基础上限增殖
         """
-        # 增殖（若动态区未满）
-        if self._stats["proliferated"] < self.p["max_proliferate"]:
-            self.proliferate(time=time)
+        # 增殖（若动态区未满；压力感知：SNN 觉得神经元不够时自主突破上限）
+        effective_max = self._effective_max_proliferate(pressure)
+        if self._stats["proliferated"] < effective_max:
+            self.proliferate(time=time, pressure=pressure)
         # 突触探索（边数上限内）
         self.explore_synapses(time=time)
         # 分化（周期刷新）
