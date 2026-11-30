@@ -27,6 +27,17 @@ function chatFetch(path, opts = {}) {
     ...opts,
   }).then(async r => {
     const j = await r.json().catch(() => ({}));
+    // 401 自动重试一次：重新 start 刷新 token（token 过期/失效场景）
+    if (r.status === 401 && !opts._retried) {
+      try {
+        const res = await chatPost('/chat/snn/start', { auto_create: true });
+        if (res && res.data) {
+          chatState.botToken = res.data.admin_access_token || '';
+          chatState.room = res.data.room || chatState.room;
+        }
+      } catch (e) { /* 忽略重试失败 */ }
+      return chatFetch(path, { ...opts, _retried: true });
+    }
     if (!r.ok) throw new Error(j.detail || `API ${r.status}: ${path}`);
     return j;
   });
@@ -153,6 +164,17 @@ async function sendText() {
 }
 
 async function sendMessage(payload) {
+  // 防御：token 未就绪时先重新获取（避免静默 401）
+  if (!chatState.botToken || !chatState.room) {
+    try {
+      const res = await chatPost('/chat/snn/start', { auto_create: true });
+      chatState.room = res.data.room;
+      chatState.botToken = res.data.admin_access_token || '';
+    } catch (e) {
+      alert('聊天初始化失败: ' + e.message);
+      throw e;
+    }
+  }
   const roomId = chatState.room.room_id;
   try {
     const res = await chatPost(`/chat/rooms/${roomId}/messages`, payload);
