@@ -236,6 +236,10 @@ class ReasoningEngine:
             return Intent.SYSTEM
         if sig_type in ("query", "knowledge", "search", "lookup"):
             return Intent.QUERY
+        # chat 对话：SNN 聊天专用。走对话 prompt（LLM 语义回复，decision=chat，
+        # chat_reply action），不走业务规则（废弃金额/审批决策）。
+        if sig_type in ("chat", "dialogue", "conversation"):
+            return Intent.CHITCHAT
         # 业务信号类型直接归为 BUSINESS（无论 payload 文本长度）
         # threshold_breach 是业务风险告警（阈值/供应商/金额违规），归 BUSINESS
         # 让 SNN 能参与风险审批决策（v8 拓扑含 threshold_breach 神经元）

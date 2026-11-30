@@ -1077,37 +1077,14 @@ async def snn_reply(
     except Exception as exc:
         raise HTTPException(500, f"brain service unavailable: {exc}")
 
-    # 构造信号（复用 brain._infer_signal_type 语义）
-    import re as _re
-    try:
-        from routers.brain import _infer_signal_type
-    except Exception:
-        def _infer_signal_type(q):
-            return "user_request"
-    sig_type = _infer_signal_type(req.question)
-    amount = None
-    m = _re.search(r'(\d[\d,]*(?:\.\d+)?)\s*(元|万元|块|¥|￥|amount)?', req.question)
-    if m:
-        try:
-            val = float(m.group(1).replace(',', ''))
-            if m.group(2) in ("万元",):
-                val *= 10000
-            amount = val
-        except ValueError:
-            amount = None
+    # 构造信号：废弃金额决策。SNN 聊天是语义对话，不做审批/报销决策。
+    # 不用 brain._infer_signal_type（会把"帮我审批500元报销"分成 approval_pending），
+    # 不注入金额（避免触发 auto_approve/escalate 金额决策）。
+    # 类型固定 chat → _classify_signal 归为 CHITCHAT → LLM 对话 prompt
+    # （decision=chat, chat_reply, reason=回复文本），不走业务规则。
+    sig_type = "chat"
     payload = {"question": req.question, "text": req.question}
-    if amount is not None:
-        payload["amount"] = amount
-    inferred_urgency = 50
-    if amount is not None:
-        if amount >= 100000:
-            inferred_urgency = 90
-        elif amount >= 10000:
-            inferred_urgency = 70
-        elif amount <= 1000:
-            inferred_urgency = 30
-    if any(k in req.question.lower() for k in ("风险", "异常", "超限", "违规", "供应商")):
-        inferred_urgency = max(inferred_urgency, 80)
+    inferred_urgency = 30
 
     signal = NeuralSignal(
         type=sig_type,
@@ -1140,13 +1117,19 @@ async def snn_reply(
         _log.warning("snn_reply inference failed: %s", exc)
         cognition = None
 
-    # 生成 bot 回复文本
+    # 生成 bot 回复文本：语义回复优先（废弃金额决策）。
+    # cognition.reasoning 是 LLM/规则层生成的自然语言语义回复；
+    # 决策（auto_approve/escalate）只是辅助信息，不再作为主回复文本。
     if cognition is not None:
-        reply_text = cognition.reasoning or cognition.decision or "已收到"
-        # 决策优先作回复（带置信度）
         decision = cognition.decision
         conf = cognition.confidence
-        reply_text = f"{decision} (confidence={conf:.2f})" if decision else (cognition.reasoning or "已收到")
+        reasoning = cognition.reasoning or ""
+        if reasoning and not reasoning.startswith(decision or "\x00"):
+            reply_text = reasoning
+        elif decision:
+            reply_text = f"{decision} (confidence={conf:.2f})" if conf else decision
+        else:
+            reply_text = reasoning or "已收到"
     else:
         decision = None
         conf = 0.0

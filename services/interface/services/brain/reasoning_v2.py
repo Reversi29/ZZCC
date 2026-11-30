@@ -146,6 +146,22 @@ class ReasoningEngineV2:
         enhanced_context["concepts"] = concept_vector.to_dict()
         enhanced_context["concept_vector"] = concept_vector.to_vector()
 
+        # 意图分类：v2 直接调 coordinator.run 不走 v1.reason()，
+        # 需显式把 signal.type 映射为 intent 放入 context，否则 llm_region
+        # 读 context.get("intent", "business") 默认 business → 业务决策 prompt。
+        # chat 类型 → chitchat（对话语义回复，废弃金额/审批决策）。
+        try:
+            _intent_obj = self.base._classify_signal(signal)
+            enhanced_context["intent"] = getattr(_intent_obj, "value", "business")
+        except Exception:
+            _st = (signal.type or "").lower()
+            if _st in ("chat", "dialogue", "conversation"):
+                enhanced_context["intent"] = "chitchat"
+            elif _st in ("query", "knowledge", "search"):
+                enhanced_context["intent"] = "query"
+            else:
+                enhanced_context["intent"] = "business"
+
         # ── 5. 感受驱动预算（若感受显著则用 v2 预算，否则回退 v1 意图预算） ──
         plan = None
         if self._has_significant_sentiment(sentiments):
