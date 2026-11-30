@@ -89,6 +89,20 @@ function drawSnn(container, status, graph, decisions) {
       </div>
     </div>
 
+    <!-- 实时流面板（SSE：逐帧放电 + 共享神经元，流输出） -->
+    <div class="panel">
+      <div class="panel-title">
+        <span>实时神经活动流</span>
+        <div style="display:flex;align-items:center;gap:10px">
+          <span id="sse-status" class="tag tag-yellow">连接中...</span>
+          <button class="btn btn-sm" id="sse-pause-btn" onclick="toggleLiveStream()">暂停</button>
+        </div>
+      </div>
+      <div class="panel-body" id="live-stream-body">
+        <div class="loading">正在连接 SSE 流...</div>
+      </div>
+    </div>
+
     <!-- 发育状态面板（增殖→突触探索→自发分簇，用户 2026-11-26） -->
     <div class="panel">
       <div class="panel-title">
@@ -179,6 +193,9 @@ function drawSnn(container, status, graph, decisions) {
   drawTopology(graph);
   // 绘制决策趋势
   drawDecisionChart(decs);
+
+  // 启动 SSE 实时流（活动帧 + 共享神经元）
+  initLiveStream();
 
   // 首次加载后自动定位到拓扑面板（按钮/明细表可见）
   // scrollIntoView 比手动计算 scrollTo 更可靠（浏览器自行处理滚动容器）
@@ -523,6 +540,107 @@ async function runDevTick() {
   } finally {
     if (btn) { btn.disabled = false; btn.textContent = '触发发育'; }
   }
+}
+
+// ── SSE 实时流（流输出：逐帧放电 + 共享神经元）──
+let liveStream = null;       // EventSource 实例
+let liveStreamPaused = false;
+let liveStreamFrameCount = 0;
+
+function initLiveStream() {
+  const body = document.getElementById('live-stream-body');
+  const statusEl = document.getElementById('sse-status');
+  if (!body) return;
+  // 清理旧连接
+  if (liveStream) {
+    liveStream.close();
+    liveStream = null;
+  }
+  liveStreamPaused = false;
+  const pauseBtn = document.getElementById('sse-pause-btn');
+  if (pauseBtn) { pauseBtn.textContent = '暂停'; pauseBtn.classList.remove('btn-danger'); }
+  body.innerHTML = '<div class="loading">正在连接 SSE 流...</div>';
+
+  try {
+    const es = new EventSource('/api/v1/brain/snn/stream?interval=1.0');
+    liveStream = es;
+    es.onopen = () => {
+      if (statusEl) { statusEl.textContent = '已连接'; statusEl.className = 'tag tag-green'; }
+    };
+    es.onerror = () => {
+      if (statusEl) { statusEl.textContent = '重连中...'; statusEl.className = 'tag tag-yellow'; }
+    };
+    es.onmessage = (ev) => {
+      if (liveStreamPaused) return;
+      try {
+        const data = JSON.parse(ev.data);
+        liveStreamFrameCount++;
+        renderLiveStream(body, data);
+      } catch (e) { /* 忽略坏帧 */ }
+    };
+  } catch (e) {
+    body.innerHTML = `<div class="error-box">SSE 连接失败：${e.message}</div>`;
+    if (statusEl) { statusEl.textContent = '失败'; statusEl.className = 'tag tag-red'; }
+  }
+}
+
+function toggleLiveStream() {
+  const btn = document.getElementById('sse-pause-btn');
+  liveStreamPaused = !liveStreamPaused;
+  if (btn) {
+    btn.textContent = liveStreamPaused ? '继续' : '暂停';
+    btn.classList.toggle('btn-danger', liveStreamPaused);
+  }
+  const statusEl = document.getElementById('sse-status');
+  if (statusEl) {
+    statusEl.textContent = liveStreamPaused ? '已暂停' : '已连接';
+    statusEl.className = 'tag ' + (liveStreamPaused ? 'tag-yellow' : 'tag-green');
+  }
+}
+
+function renderLiveStream(body, data) {
+  const astream = data.activity_stream || {};
+  const frames = astream.frames || [];
+  const activeUnion = astream.active_union || [];
+  const shared = data.shared_neurons || [];
+  const readiness = data.readiness || {};
+  const health = data.health || {};
+
+  // 活动帧摘要
+  const frameInfo = frames.map(f => {
+    const active = (f.active || []).map(String).join(', ');
+    return `step ${f.step ?? '?'}: [${active || '无放电'}]`;
+  }).join('<br>') || '<span style="color:var(--text-dim)">暂无帧（等待推理）</span>';
+
+  // 共享神经元表格
+  const sharedRows = shared.map(s => `
+    <tr>
+      <td>${s.id}</td>
+      <td>${s.reason || '-'}</td>
+      <td>${(s.priority ?? 0).toFixed(2)}</td>
+      <td>${s.fires ?? 0}</td>
+      <td>${(s.ewc ?? 0).toFixed(3)}</td>
+    </tr>`).join('') || '<tr><td colspan="5">暂无共享神经元（触发 disclose 或累积活跃后出现）</td></tr>';
+
+  body.innerHTML = `
+    <div class="grid" style="margin-bottom:8px">
+      <div class="card"><div class="card-label">推送帧数</div><div class="card-value">${liveStreamFrameCount}</div></div>
+      <div class="card"><div class="card-label">活动帧</div><div class="card-value">${astream.frame_count ?? 0}</div></div>
+      <div class="card"><div class="card-label">活跃神经元并集</div><div class="card-value">${activeUnion.length}</div></div>
+      <div class="card"><div class="card-label">共享焦点</div><div class="card-value">${shared.length}</div></div>
+      <div class="card"><div class="card-label">readiness</div><div class="card-value sm">${(readiness.score ?? 0).toFixed(3)}</div></div>
+    </div>
+    <div style="font-size:12px;color:var(--text-dim);margin-bottom:6px">
+      最后推送: ${new Date(data.ts * 1000).toLocaleTimeString('zh-CN', { hour12: false })} · health: ${health.status || '-'}
+    </div>
+    <div style="font-size:12px;font-family:monospace;background:#0d1117;padding:8px;border-radius:4px;margin-bottom:10px;line-height:1.6">
+      ${frameInfo}
+    </div>
+    <table style="margin-top:4px">
+      <thead><tr><th>ID</th><th>原因</th><th>优先级</th><th>放电</th><th>EWC</th></tr></thead>
+      <tbody>${sharedRows}</tbody>
+    </table>
+  `;
 }
 
 // 注册页面
