@@ -454,3 +454,39 @@ table.topo-table tr:hover td { background: rgba(88, 166, 255, 0.04); }
 .input:focus { border-color: var(--accent); }
 .panel-body.no-pad { padding: 0 !important; }
 .dim { color: var(--text-dim); }
+
+/* ── SNN 交互台 ── */
+.interact-layout {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 16px;
+}
+@media (max-width: 1100px) {
+  .interact-layout { grid-template-columns: 1fr; }
+}
+.interact-left, .interact-right { display: flex; flex-direction: column; gap: 16px; }
+.card-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }
+.card-head h3 { margin: 0; font-size: 14px; font-weight: 600; color: var(--text); }
+.head-actions { display: flex; gap: 8px; align-items: center; }
+.kpi-row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-bottom: 12px; }
+.kpi { background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 8px; text-align: center; }
+.kpi-val { font-size: 18px; font-weight: 700; color: var(--text); }
+.kpi-label { font-size: 11px; color: var(--text-dim); margin-top: 2px; }
+.op-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; }
+.op-result { margin-top: 10px; font-size: 12px; color: var(--text-dim); min-height: 18px; }
+.table-wrap { overflow-x: auto; max-height: 260px; overflow-y: auto; }
+.stream-box { margin-top: 10px; }
+.stream-label { font-size: 12px; color: var(--text-dim); margin-bottom: 6px; }
+.stream-frames, .stream-shared { background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 8px; max-height: 140px; overflow-y: auto; font-family: monospace; font-size: 11px; }
+.stream-frame { padding: 3px 0; border-bottom: 1px solid var(--border); }
+.sf-step { color: var(--accent); margin-right: 8px; }
+.sf-act { color: var(--text); }
+.shared-item { display: flex; gap: 8px; padding: 3px 0; border-bottom: 1px solid var(--border); }
+.sh-id { color: var(--yellow); }
+.sh-reason { flex: 1; color: var(--text); }
+.sh-pri { color: var(--text-dim); }
+.inject-form { display: flex; flex-direction: column; gap: 8px; }
+.form-row { display: flex; align-items: center; gap: 8px; }
+.form-row label { width: 60px; font-size: 12px; color: var(--text-dim); }
+.form-row input { flex: 1; background: var(--bg); border: 1px solid var(--border); border-radius: 4px; padding: 6px 8px; color: var(--text); font-size: 13px; }
+.muted { color: var(--text-dim); }
