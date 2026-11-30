@@ -18,12 +18,15 @@
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
+import time
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 
@@ -1127,6 +1130,79 @@ async def snn_disclose():
 async def snn_disclosure():
     """只读分享状态（不重新标记）。"""
     return snn_mod.snn_region.disclosure_status()
+
+
+@router.get("/snn/stream")
+async def snn_stream(interval: float = Query(2.0, ge=0.5, le=30.0)):
+    """SSE 流：实时推送 SNN 神经活动（流输出 API）。
+
+    推送内容（每 interval 秒）：
+    - activity_stream: 最近一次推理/迭代的逐帧放电轨迹
+    - shared_neurons: SNN 主动标记的高价值神经元（注意力焦点）
+    - readiness: 自主接管阶段
+    - health: 网络健康
+    心跳注释行保活（SSE 代理/浏览器不断连）。
+    """
+    async def _gen():
+        while True:
+            try:
+                st = snn_mod.snn_region.status()
+                payload = {
+                    "ts": time.time(),
+                    "activity_stream": st.get("activity_stream", {}),
+                    "shared_neurons": st.get("shared_neurons", []),
+                    "readiness": st.get("readiness", {}),
+                    "health": st.get("health", {}),
+                }
+                yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+            except Exception as e:
+                yield f"event: error\ndata: {json.dumps({'error': str(e)}, ensure_ascii=False)}\n\n"
+            await asyncio.sleep(interval)
+
+    return StreamingResponse(
+        _gen(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@router.get("/snn/stream/activity")
+async def snn_stream_activity(interval: float = Query(1.0, ge=0.2, le=30.0)):
+    """SSE 流：只推活动轨迹（帧级，更低开销）。
+
+    推送内容（每 interval 秒）：
+    - frames: 最近一次推理的逐帧放电序列
+    - active_union: 序列中出现过的神经元并集
+    """
+    async def _gen():
+        while True:
+            try:
+                st = snn_mod.snn_region.status()
+                astream = st.get("activity_stream", {})
+                payload = {
+                    "ts": time.time(),
+                    "frames": astream.get("frames", []),
+                    "active_union": astream.get("active_union", []),
+                    "frame_count": astream.get("frame_count", 0),
+                }
+                yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+            except Exception as e:
+                yield f"event: error\ndata: {json.dumps({'error': str(e)}, ensure_ascii=False)}\n\n"
+            await asyncio.sleep(interval)
+
+    return StreamingResponse(
+        _gen(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @router.post("/snn/label")
