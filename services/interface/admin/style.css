@@ -541,3 +541,135 @@ table.topo-table tr:hover td { background: rgba(88, 166, 255, 0.04); }
 .chat-input:focus { outline: none; border-color: var(--accent); }
 .chat-send-btn { align-self: flex-end; }
 .chat-error { padding: 20px; text-align: center; color: var(--danger); }
+
+/* ── SNN 聊天 · qclaw/deepseek 风格重设计（2026-12-01） ── */
+.chat-container {
+  border: none;
+  border-radius: 18px;
+  background: linear-gradient(180deg, #0d1117 0%, #0a0e14 100%);
+  box-shadow: 0 8px 32px rgba(0,0,0,0.45);
+  overflow: hidden;
+}
+.chat-sidebar {
+  background: #10151d;
+  border-right: 1px solid #1f2733;
+}
+.chat-sidebar-head {
+  padding: 18px 20px;
+  font-weight: 700;
+  color: var(--text);
+  letter-spacing: 0.5px;
+  border-bottom: 1px solid #1f2733;
+  background: #0d1117;
+}
+.chat-contact {
+  padding: 16px 18px;
+  border-bottom: 1px solid #1f2733;
+  transition: background 0.2s;
+}
+.chat-contact:hover { background: #151b24; }
+.chat-contact-avatar {
+  width: 46px; height: 46px;
+  border-radius: 50%;
+  background: linear-gradient(135deg, #58a6ff, #bc8cff);
+  box-shadow: 0 4px 14px rgba(88,166,255,0.35);
+}
+.chat-contact-name { font-weight: 700; font-size: 15px; }
+.chat-contact-status { color: #3fb950; font-size: 12px; }
+.chat-header {
+  padding: 14px 20px;
+  background: #0d1117;
+  border-bottom: 1px solid #1f2733;
+}
+.chat-header-title { font-weight: 700; }
+.chat-header-badge {
+  background: linear-gradient(135deg, #58a6ff, #bc8cff);
+  color: #0d1117;
+  font-weight: 700;
+}
+.chat-msg-list {
+  padding: 20px;
+  background: transparent;
+  scroll-behavior: smooth;
+}
+.chat-msg-list::-webkit-scrollbar { width: 6px; }
+.chat-msg-list::-webkit-scrollbar-thumb { background: #2a3441; border-radius: 3px; }
+.chat-bubble {
+  background: #1a222e;
+  border: 1px solid #283240;
+  border-radius: 16px;
+  padding: 11px 15px;
+  font-size: 14.5px;
+  line-height: 1.6;
+  box-shadow: 0 2px 8px rgba(0,0,0,0.25);
+  transition: transform 0.15s, box-shadow 0.15s;
+}
+.chat-bubble:hover { box-shadow: 0 4px 14px rgba(0,0,0,0.35); }
+.msg-right .chat-bubble {
+  background: linear-gradient(135deg, #3b82f6, #6366f1);
+  border: none;
+  color: #fff;
+}
+.chat-time { font-size: 10.5px; color: var(--text-dim); margin-top: 5px; }
+.msg-right .chat-time { color: rgba(255,255,255,0.7); }
+.chat-name { color: var(--text-dim); }
+.msg-right .chat-name { color: rgba(255,255,255,0.85); }
+.chat-toolbar {
+  padding: 10px 14px;
+  background: #0d1117;
+  border-top: 1px solid #1f2733;
+}
+.tool-btn {
+  background: transparent;
+  border: none;
+  font-size: 17px;
+  padding: 6px;
+  border-radius: 10px;
+  cursor: pointer;
+  transition: background 0.15s, transform 0.15s;
+}
+.tool-btn:hover { background: #1a222e; transform: translateY(-1px); }
+.chat-input-row {
+  padding: 10px 14px 14px;
+  background: #0d1117;
+  border-top: 1px solid #1f2733;
+}
+.chat-input {
+  background: #151b24;
+  border: 1px solid #2a3441;
+  border-radius: 22px;
+  padding: 10px 16px;
+  min-height: 44px;
+  font-size: 14.5px;
+  transition: border-color 0.2s, box-shadow 0.2s;
+}
+.chat-input:focus {
+  border-color: #58a6ff;
+  box-shadow: 0 0 0 3px rgba(88,166,255,0.15);
+}
+.chat-send-btn {
+  border-radius: 22px;
+  background: linear-gradient(135deg, #58a6ff, #bc8cff);
+  border: none;
+  color: #0d1117;
+  font-weight: 700;
+  padding: 0 22px;
+  transition: opacity 0.2s, transform 0.15s;
+}
+.chat-send-btn:hover { opacity: 0.9; transform: translateY(-1px); }
+.chat-typing {
+  color: #58a6ff;
+  font-size: 12.5px;
+  padding: 4px 20px;
+}
+.chat-call-panel {
+  background: #10151d;
+  border-bottom: 1px solid #1f2733;
+  padding: 12px 20px;
+}
+.chat-error { color: #f85149; padding: 24px; }
+.chat-img { border-radius: 12px; box-shadow: 0 2px 8px rgba(0,0,0,0.3); }
+.chat-video { border-radius: 12px; box-shadow: 0 2px 8px rgba(0,0,0,0.3); }
+.chat-audio { border-radius: 20px; }
+.chat-file { color: #58a6ff; }
+.chat-loc { color: #58a6ff; }
