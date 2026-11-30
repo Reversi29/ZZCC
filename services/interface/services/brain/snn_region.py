@@ -372,6 +372,8 @@ class SNNRegion:
             "concept_decision_weights": {
                 k: dict(v) for k, v in _DEFAULT_CONCEPT_DECISION_WEIGHTS.items()
             },
+            # 流输出：最近一次推理/迭代的活动轨迹（逐帧放电序列）
+            "last_activity_trace": [],
         }
         self._load_stats()
         # 兜底：合并默认与文件值（文件可能缺某些概念键，保留已学习的值）
@@ -1108,9 +1110,13 @@ class SNNRegion:
                 nid: w for nid, w in cont_weights.items()
                 if _SENTIENCE_BASE <= nid < _SENTIENCE_BASE + len(_SENTIENCE_DIM_ORDER)
             }
-            outputs, boundary_detected, window_fires = self.snn.step_with_learning(
+            outputs, boundary_detected, window_fires, activity_trace = self.snn.step_with_learning(
                 input_neurons, strength, weights=cont_weights, sustain_weights=sustain_weights or None
             )
+
+            # 活动流：最近一次推理的逐帧放电序列（供流式消费/反刍）
+            self._last_activity_trace = activity_trace
+            self._stats["last_activity_trace"] = activity_trace
 
             # 记录探索结果
             if boundary_detected:
@@ -2118,9 +2124,12 @@ class SNNRegion:
                 inputs = [_SENTIENCE_BASE]  # 固定感受神经元（threat），不扩张网络
                 strength = 1.5  # 内源弱脉冲
                 rumination = {"replayed": 0, "top_modes": []}
-            outputs, boundary_detected, window_fires = snn.step_with_learning(
+            outputs, boundary_detected, window_fires, activity_trace = snn.step_with_learning(
                 inputs, strength,
             )
+            # 活动流：内源迭代的逐帧放电序列
+            self._last_activity_trace = activity_trace
+            self._stats["last_activity_trace"] = activity_trace
             active = [n.id for n in snn.neurons
                       if n.last_fire_time >= 0 and (snn.time - n.last_fire_time) <= 10]
             result = self._decode_output(outputs, active, window_fires=window_fires)
@@ -2136,6 +2145,8 @@ class SNNRegion:
                 "hebbian_autonomy": round(autonomy, 4),
                 # 反刍信息
                 "rumination": rumination,
+                # 流输出：本次内源迭代的逐帧活动轨迹
+                "activity_trace": activity_trace,
             }
         except Exception as e:
             logger.warning("snn_iterate_error: %s", e)
@@ -2390,6 +2401,34 @@ class SNNRegion:
             "health": self.health(),
             "homeostatic": homeostatic_info,
             "readiness": self.readiness_score(),
+            # 流输出：最近一次推理/迭代的活动轨迹摘要（逐帧放电序列）
+            "activity_stream": self._last_activity_trace_public(),
+        }
+
+    def _last_activity_trace_public(self) -> dict:
+        """活动流公开摘要：最近一次推理/迭代的逐帧放电序列。
+
+        返回 {"frames": [...], "frame_count": N, "active_union": [...]}：
+        - frames: 逐帧 {step, t, active, outputs}（膜电位快照默认省略，避免大 payload）
+        - active_union: 整个序列中出现过的神经元并集
+        - frame_count: 有活动的帧数
+        """
+        trace = getattr(self, "_last_activity_trace", None) or []
+        if not trace:
+            return {"frames": [], "frame_count": 0, "active_union": []}
+        active_union = sorted({nid for f in trace for nid in f.get("active", [])})
+        frames = []
+        for f in trace:
+            frames.append({
+                "step": f.get("step"),
+                "t": f.get("t"),
+                "active": f.get("active", []),
+                "outputs": f.get("outputs", {}),
+            })
+        return {
+            "frames": frames,
+            "frame_count": len(frames),
+            "active_union": active_union,
         }
 
     def connection_graph(self) -> dict:
@@ -2544,7 +2583,7 @@ class ShadowSNNRegion(SNNRegion):
                                     context={"reason": "shadow disabled by budget"}, elapsed_ms=0)
 
             input_neurons = self._encode_signal(signal)
-            outputs, _, window_fires = self.snn.step_with_learning(input_neurons, 2.0)
+            outputs, _, window_fires, _activity_trace = self.snn.step_with_learning(input_neurons, 2.0)
             result = self._decode_output(outputs, self.snn.get_active_neurons(), window_fires=window_fires)
             main_decision = context.get("main_snn_result")
             if main_decision is not None and not isinstance(main_decision, str):

@@ -1590,6 +1590,13 @@ class SNN:
         # 稳定激活（多次放电）才能胜出——类似生物放电率编码（rate coding）。
         window_fires: dict[int, int] = {}
 
+        # ── 活动流：逐时间步活动轨迹（流输出底座）──
+        # 每步记录放电神经元列表 + 膜电位快照（仅活跃神经元，
+        # 避免全图快照的内存/延迟开销——活跃集是痕迹，输出层是出口）。
+        # 这是"神经活动流"：外部消费者（含 SNN 反刍回放）可读取逐帧放电序列，
+        # 而非只有最终单发决策。不改变权重/拓扑，纯观测副产品。
+        activity_trace: list[dict] = []
+
         # 运行多个时间步（信号需要传播）
         for step in range(10):
             # 速率编码：每步重新注入连续通道（感觉输入持续存在）
@@ -1598,6 +1605,19 @@ class SNN:
                 self.inject_weighted(sustain_weights)
             outputs = self.step()
             active = self.get_active_neurons()
+            # 活动流记录（仅在有活动时记录，空步跳过省内存）
+            if active:
+                mem_snap = {
+                    str(nid): round(self.neurons[nid].membrane, 4)
+                    for nid in active if nid < len(self.neurons)
+                }
+                activity_trace.append({
+                    "step": step,
+                    "t": self.time,
+                    "active": active,
+                    "membrane": mem_snap,
+                    "outputs": {str(k): bool(v) for k, v in outputs.items() if v},
+                })
 
             # 累积输出放电（决策窗口统计）
             for nid, v in outputs.items():
@@ -1635,7 +1655,10 @@ class SNN:
             # 微学习:加强正确路径,削弱错误路径
             self._micro_learn(expected_decision, actual_output, is_correct, active)
 
-        return outputs, boundary_detected, window_fires
+        # ── 活动流：附加到返回值（不改变既有返回契约，纯新增键）──
+        # 调用方（snn_region._decode_output 等）可读取逐帧放电序列做流式消费。
+        self._last_activity_trace = activity_trace
+        return outputs, boundary_detected, window_fires, activity_trace
 
     def _micro_learn(
         self,
