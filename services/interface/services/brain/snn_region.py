@@ -2018,16 +2018,51 @@ class SNNRegion:
             snn.homeostatic_prune_batch = saved_batch
 
     def _ruminate_modes(self, n: int = 3) -> Optional[dict]:
-        """反刍：从决策日志取最近 N 个关键模式回放。
+        """反刍：回放最近关键模式（优先活动模式，回退决策日志）。
 
         关键模式 = 高置信度 + 高紧迫度的经验（值得反复巩固）。
         从日志读 input_neurons 直接重放（避免重新编码触发开放集扩张）。
         对应人脑睡眠期尖波涟漪（sharp-wave ripple）的再激活——内源重演，
         不是外部刺激。
 
+        升级（流处理本体论）：优先回放**真实活动模式**（activity_trace）——
+        即最近一次推理的逐帧放电序列，而非仅回放输入神经元。
+        活动模式包含中间层放电，回放它让内源迭代更贴近真实传播路径。
+
         Returns:
-            {inputs, strength, replayed, top_modes} 或 None（无可用日志）
+            {inputs, strength, replayed, top_modes, source} 或 None（无可用日志）
+            source: "activity_trace"（回放真实放电序列）或 "decision_log"（回退）
         """
+        # ── 优先：真实活动模式回放（活动流底座）──
+        # 最近一次推理的 activity_trace 记录了逐帧放电序列。
+        # 用活动帧的 active 神经元作为注入目标（含中间层/输出层），
+        # 而非仅 input_neurons——回放更完整、更贴近真实传播。
+        trace = getattr(self, "_last_activity_trace", None) or []
+        if trace:
+            output_set = set(getattr(self, "_OUTPUT_NEURONS", [32, 33, 34, 35, 36, 37]))
+            active_union: list[int] = []
+            for f in trace:
+                for nid in f.get("active", []):
+                    # 排除输出层：回放是内源保持活性，不直接触发输出决策
+                    # （输出层放电影响 _decode_output，回放不该产生决策）
+                    if nid in output_set:
+                        continue
+                    if nid not in active_union:
+                        active_union.append(nid)
+            if active_union:
+                return {
+                    "inputs": active_union[:20],  # 上限 20
+                    "strength": 1.5,
+                    "replayed": len(trace),
+                    "top_modes": [
+                        {"frame_step": f.get("step"), "t": f.get("t"),
+                         "active": f.get("active", [])}
+                        for f in trace[:3]
+                    ],
+                    "source": "activity_trace",
+                }
+
+        # ── 回退：决策日志 input_neurons ──
         if not os.path.exists(self._decision_log_path):
             return None
         try:
@@ -2072,6 +2107,7 @@ class SNNRegion:
                      "urgency": int(e.get("urgency", 0))}
                     for e in top
                 ],
+                "source": "decision_log",
             }
         except Exception as exc:
             logger.warning("ruminate failed: %s", str(exc))
