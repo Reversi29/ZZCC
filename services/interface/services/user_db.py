@@ -140,6 +140,17 @@ _CREATE_INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_chat_user_phone ON chat_user(phone)",
     "CREATE INDEX IF NOT EXISTS idx_chat_message_room_time ON chat_message(room_id, sent_at DESC)",
     "CREATE INDEX IF NOT EXISTS idx_chat_room_member_user ON chat_room_member(user_id)",
+    # 微信式多媒体消息扩展列（图文视音频/文件/位置/通话信令）
+    "ALTER TABLE chat_message ADD COLUMN IF NOT EXISTS content_url TEXT",
+    "ALTER TABLE chat_message ADD COLUMN IF NOT EXISTS mime_type VARCHAR(128)",
+    "ALTER TABLE chat_message ADD COLUMN IF NOT EXISTS size_bytes BIGINT",
+    "ALTER TABLE chat_message ADD COLUMN IF NOT EXISTS lat DOUBLE PRECISION",
+    "ALTER TABLE chat_message ADD COLUMN IF NOT EXISTS lon DOUBLE PRECISION",
+    "ALTER TABLE chat_message ADD COLUMN IF NOT EXISTS call_state VARCHAR(32)",
+    "ALTER TABLE chat_message ADD COLUMN IF NOT EXISTS sdp TEXT",
+    "ALTER TABLE chat_message ADD COLUMN IF NOT EXISTS metadata JSONB",
+    "ALTER TABLE chat_message ALTER COLUMN msg_type TYPE VARCHAR(32)",
+    "CREATE INDEX IF NOT EXISTS idx_chat_message_room_time2 ON chat_message(room_id, sent_at DESC, id DESC)",
 ]
 
 

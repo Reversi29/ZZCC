@@ -24,7 +24,7 @@ import time
 import uuid
 from typing import Annotated, Optional
 
-from fastapi import APIRouter, Depends, Header, HTTPException, status
+from fastapi import APIRouter, Depends, File, Header, HTTPException, UploadFile, status
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 
@@ -113,6 +113,19 @@ class CreateRoomRequest(BaseModel):
 
 class SendMessageRequest(BaseModel):
     body: str = Field(..., min_length=1, max_length=8192)
+    msgtype: str = Field("m.text", max_length=32)
+    # 多媒体扩展：图片/视频/音频/文件用 url 引用 feed 媒体；位置用 location
+    url: Optional[str] = Field(None, max_length=2048)
+    mime: Optional[str] = Field(None, max_length=128)
+    size: Optional[int] = Field(None, ge=0)
+    # 位置消息：经纬度 + 描述
+    lat: Optional[float] = None
+    lon: Optional[float] = None
+    # 通话信令
+    call_state: Optional[str] = Field(None, max_length=32)  # offer/answer/candidate/ringing/end
+    sdp: Optional[str] = Field(None, max_length=65536)
+    # 消息元数据（扩展，JSON 序列化）
+    extra: Optional[dict] = None
 
 
 class DisplayNameRequest(BaseModel):
@@ -236,6 +249,13 @@ def _row_to_message(row: dict) -> dict:
         "msgtype": row.get("msg_type") or "m.text",
         "body": row.get("content") or "",
         "timestamp": ts,
+        "url": row.get("content_url") if "content_url" in row.keys() else None,
+        "mime": row.get("mime_type") if "mime_type" in row.keys() else None,
+        "size": row.get("size_bytes") if "size_bytes" in row.keys() else None,
+        "lat": row.get("lat") if "lat" in row.keys() else None,
+        "lon": row.get("lon") if "lon" in row.keys() else None,
+        "call_state": row.get("call_state") if "call_state" in row.keys() else None,
+        "sdp": row.get("sdp") if "sdp" in row.keys() else None,
     }
 
 
@@ -678,12 +698,19 @@ async def send_message(
 
     server_msg_id = f"${uuid.uuid4()}"
     client_msg_id = f"msg-{int(time.time() * 1000)}-{uuid.uuid4().hex[:8]}"
+    # 校验消息类型：允许 Matrix 风格类型 + 多媒体扩展
+    _allowed = {"m.text", "m.image", "m.audio", "m.video", "m.file", "m.location", "m.call"}
+    mt = req.msgtype if req.msgtype in _allowed else "m.text"
     await execute(
         """INSERT INTO chat_message
-           (room_id, sender_id, content, msg_type, client_msg_id, server_msg_id)
-           VALUES (CAST(:rid AS UUID), CAST(:uid AS UUID), :body, 'm.text', :cid, :sid)
+           (room_id, sender_id, content, msg_type, client_msg_id, server_msg_id,
+            content_url, mime_type, size_bytes, lat, lon, call_state, sdp)
+           VALUES (CAST(:rid AS UUID), CAST(:uid AS UUID), :body, :mt, :cid, :sid,
+                   :curl, :mime, :size, :lat, :lon, :cstate, :sdp)
         """,
-        {"rid": rid, "uid": uid, "body": req.body, "cid": client_msg_id, "sid": server_msg_id},
+        {"rid": rid, "uid": uid, "body": req.body, "mt": mt, "cid": client_msg_id,
+         "sid": server_msg_id, "curl": req.url, "mime": req.mime, "size": req.size,
+         "lat": req.lat, "lon": req.lon, "cstate": req.call_state, "sdp": req.sdp},
     )
     log_audit(actor=user["username"], action="send_message",
               resource=f"chat_room:{rid}")
@@ -691,9 +718,15 @@ async def send_message(
         "event_id": server_msg_id,
         "room_id": rid,
         "sender": uid,
-        "msgtype": "m.text",
+        "msgtype": mt,
         "body": req.body,
         "timestamp": int(time.time() * 1000),
+        "url": req.url,
+        "mime": req.mime,
+        "size": req.size,
+        "lat": req.lat,
+        "lon": req.lon,
+        "call_state": req.call_state,
     }}
 
 
@@ -778,3 +811,367 @@ async def sync(
 
     result["next_batch"] = _encode_cursor(next_batch_ts, next_batch_id)
     return {"ok": True, "data": result}
+
+
+# ════════════════════════════════════════════════════════════════════
+# SNN 聊天智能体（微信式交互窗口）
+# ════════════════════════════════════════════════════════════════════
+
+# SNN 智能体固定用户名（聊天窗口对话对象）
+_SNN_BOT_USERNAME = "snn_bot"
+_SNN_ADMIN_USERNAME = "snn_admin_user"
+
+
+async def _get_or_create_snn_bot() -> dict:
+    """获取或创建 SNN 智能体账号（聊天窗口对话对象）。
+
+    幂等：存在则返回，不存在则创建（固定 client_uid 标识）。
+    密码用固定哈希（无实际登录需求，仅供房间成员引用）。
+    """
+    bot = await fetch_one(
+        "SELECT id, username, display_name, client_uid FROM chat_user WHERE username = :u",
+        {"u": _SNN_BOT_USERNAME},
+    )
+    if bot:
+        return bot
+    bot_id = str(uuid.uuid4())
+    pw_hash = _hash_password(uuid.uuid4().hex)  # 随机密码，不可登录
+    await execute(
+        """INSERT INTO chat_user (id, username, password_hash, display_name, client_uid, role)
+           VALUES (CAST(:id AS UUID), :u, :ph, 'SNN 智能体', 'snn-bot-001', 'bot')
+        """,
+        {"id": bot_id, "u": _SNN_BOT_USERNAME, "ph": pw_hash},
+    )
+    bot = await fetch_one(
+        "SELECT id, username, display_name, client_uid FROM chat_user WHERE username = :u",
+        {"u": _SNN_BOT_USERNAME},
+    )
+    return bot or {"id": bot_id, "username": _SNN_BOT_USERNAME, "display_name": "SNN 智能体"}
+
+
+async def _get_or_create_snn_admin() -> dict:
+    """获取或创建管理平台聊天者账号（与 SNN 智能体对话的"管理员"身份）。
+
+    管理平台是内部工具，无真实用户登录。用固定账号代表"管理员"
+    与 SNN 对话，消息 sender 可区分（admin vs bot）。
+    """
+    admin = await fetch_one(
+        "SELECT id, username, display_name FROM chat_user WHERE username = :u",
+        {"u": _SNN_ADMIN_USERNAME},
+    )
+    if admin:
+        return admin
+    admin_id = str(uuid.uuid4())
+    pw_hash = _hash_password(uuid.uuid4().hex)  # 随机密码，不可登录
+    await execute(
+        """INSERT INTO chat_user (id, username, password_hash, display_name, client_uid, role)
+           VALUES (CAST(:id AS UUID), :u, :ph, '管理员', 'snn-admin-001', 'admin')
+        """,
+        {"id": admin_id, "u": _SNN_ADMIN_USERNAME, "ph": pw_hash},
+    )
+    admin = await fetch_one(
+        "SELECT id, username, display_name FROM chat_user WHERE username = :u",
+        {"u": _SNN_ADMIN_USERNAME},
+    )
+    return admin or {"id": admin_id, "username": _SNN_ADMIN_USERNAME, "display_name": "管理员"}
+
+
+class SnnChatStartRequest(BaseModel):
+    """启动 SNN 聊天：获取/创建 SNN 智能体 DM 房间。"""
+    auto_create: bool = True
+
+
+@router.post("/snn/start", response_model=RoomResponse)
+async def snn_chat_start(
+    req: SnnChatStartRequest,
+    auth: str = Depends(verify_api_key),
+):
+    """获取或创建管理员与 SNN 智能体的 DM 房间（管理平台用，无需用户登录）。
+
+    返回：{bot, admin, room, admin_access_token}。
+    admin_access_token 是管理平台聊天者账号的访问令牌，前端用它作为
+    Bearer 调 send_message/reply——消息 sender 区分管理员/SNN。
+    幂等：已存在 admin+bot 的 DM 则复用，否则创建。
+    """
+    bot = await _get_or_create_snn_bot()
+    admin = await _get_or_create_snn_admin()
+    bot_id = str(bot["id"])
+    admin_id = str(admin["id"])
+
+    # 查找已存在的 admin+bot DM 房间
+    existing = await fetch_one(
+        """SELECT r.id FROM chat_room r
+           JOIN chat_room_member m1 ON m1.room_id = r.id AND m1.user_id = CAST(:admin AS UUID)
+           JOIN chat_room_member m2 ON m2.room_id = r.id AND m2.user_id = CAST(:bot AS UUID)
+           WHERE r.room_type = 'dm' AND r.is_deleted = FALSE
+           LIMIT 1""",
+        {"admin": admin_id, "bot": bot_id},
+    )
+    if existing:
+        room_id = str(existing["id"])
+    else:
+        room_id = str(uuid.uuid4())
+        async with managed_session() as sess:
+            await sess.execute(text(
+                """INSERT INTO chat_room (id, name, description, room_type, owner_id, is_deleted)
+                   VALUES (:id, 'SNN 智能体', '与 SNN 智能体的对话', 'dm', CAST(:bot AS UUID), FALSE)
+                """
+            ), {"id": room_id, "bot": bot_id})
+            await sess.execute(text(
+                """INSERT INTO chat_room_member (room_id, user_id, role)
+                   VALUES (CAST(:rid AS UUID), CAST(:bot AS UUID), 'bot')
+                """
+            ), {"rid": room_id, "bot": bot_id})
+            await sess.execute(text(
+                """INSERT INTO chat_room_member (room_id, user_id, role)
+                   VALUES (CAST(:rid AS UUID), CAST(:admin AS UUID), 'member')
+                """
+            ), {"rid": room_id, "admin": admin_id})
+            await sess.commit()
+
+    admin_token = create_access_token(admin_id, admin.get("username", _SNN_ADMIN_USERNAME), "admin")
+
+    return {"ok": True, "data": {
+        "bot": {"id": bot_id, "username": bot.get("username"), "display_name": bot.get("display_name")},
+        "admin": {"id": admin_id, "username": admin.get("username"), "display_name": admin.get("display_name")},
+        "room": {"room_id": room_id, "name": "SNN 智能体", "is_direct": True},
+        "admin_access_token": admin_token,
+    }}
+
+
+@router.get("/snn/bot", response_model=RoomResponse)
+async def snn_chat_bot(
+    auth: str = Depends(verify_api_key),
+):
+    """获取 SNN 智能体账号信息（不创建房间，管理平台用）。"""
+    bot = await _get_or_create_snn_bot()
+    return {"ok": True, "data": {
+        "bot": {"id": str(bot["id"]), "username": bot.get("username"), "display_name": bot.get("display_name")},
+    }}
+
+
+class ChatMediaUploadResponse(BaseModel):
+    ok: bool = True
+    data: dict
+
+
+@router.post("/media", response_model=ChatMediaUploadResponse)
+async def chat_media_upload(
+    file: UploadFile = File(...),
+    auth: str = Depends(verify_api_key),
+):
+    """微信式聊天多媒体上传（图片/语音/视频/文件）。
+
+    复用 feed 媒体存储（MediaStore），返回可访问 URL。
+    前端拿到 URL 后以 m.image/m.audio/m.video/m.file 类型发消息。
+    管理平台用——仅需 X-API-Key，不要求用户登录。
+    """
+    try:
+        from services import feed as feed_svc
+    except Exception as exc:
+        raise HTTPException(500, f"feed service unavailable: {exc}")
+    data = await file.read()
+    if len(data) > feed_svc._MAX_UPLOAD_BYTES:
+        raise HTTPException(413, "文件过大")
+    ext = feed_svc._safe_ext(file.filename or "")
+    store = feed_svc.media_store()
+    media_id = feed_svc.new_media_id()
+    path, url = store.save(media_id, ext, data)
+    mime = feed_svc._MEDIA_MIME.get(ext, file.content_type or "application/octet-stream")
+    kind = ("image" if ext in {".jpg", ".jpeg", ".png", ".webp", ".gif"}
+            else "audio" if ext in {".mp3", ".m4a", ".aac"}
+            else "video" if ext in {".mp4", ".m4v", ".mov", ".webm"}
+            else "file")
+    log_audit(actor=user["username"], action="chat_media_upload",
+              resource=f"media:{media_id}")
+    return {"ok": True, "data": {
+        "media_id": media_id,
+        "url": url,
+        "kind": kind,
+        "mime": mime,
+        "size": len(data),
+    }}
+
+
+class SnnCallRequest(BaseModel):
+    room_id: str
+    call_state: str = Field(..., max_length=32)  # offer/answer/candidate/ringing/end
+    sdp: Optional[str] = Field(None, max_length=65536)
+    # 流信息（SRS）：语音/视频通话用 RTMP 推流，Web 拉 HLS/WebRTC
+    stream_id: Optional[str] = Field(None, max_length=128)
+    hls_url: Optional[str] = Field(None, max_length=512)
+
+
+class SnnCallResponse(BaseModel):
+    ok: bool = True
+    data: dict
+
+
+@router.post("/call", response_model=SnnCallResponse)
+async def snn_call(
+    req: SnnCallRequest,
+    user: dict = Depends(_auth_user),
+    auth: str = Depends(verify_api_key),
+):
+    """通话信令：SNN 语音/视频通话信令转发。
+
+    SRS 流约定：
+      - 主叫推 RTMP rtmp://127.0.0.1:1935/live/{stream_id}
+      - 对端拉 HLS http://127.0.0.1:8090/hls/live/{stream_id}/index.m3u8
+    call_state: offer/answer/candidate/ringing/end
+    """
+    try:
+        from services import feed as feed_svc
+        srs = feed_svc.srs_client()
+    except Exception:
+        srs = None
+    stream_id = req.stream_id or f"snn_call_{uuid.uuid4().hex[:10]}"
+    info = {}
+    if srs is not None:
+        try:
+            info = await srs.get_stream_info("live", stream_id)
+        except Exception:
+            info = {}
+    return {"ok": True, "data": {
+        "call_state": req.call_state,
+        "room_id": req.room_id,
+        "stream_id": stream_id,
+        "rtmp_url": f"rtmp://127.0.0.1:1935/live/{stream_id}",
+        "hls_url": f"http://127.0.0.1:8090/hls/live/{stream_id}/index.m3u8",
+        "stream_active": bool(info.get("active")),
+        "sdp": req.sdp,
+    }}
+
+
+class SnnReplyRequest(BaseModel):
+    room_id: str
+    question: str = Field(..., min_length=1, max_length=8192)
+    session_id: Optional[str] = Field(None, max_length=64)
+    engine: str = Field("v2", max_length=16)
+
+
+class SnnReplyResponse(BaseModel):
+    ok: bool = True
+    data: dict
+
+
+@router.post("/snn/reply", response_model=SnnReplyResponse)
+async def snn_reply(
+    req: SnnReplyRequest,
+    auth: str = Depends(verify_api_key),
+):
+    """SNN 智能体回复：把用户聊天消息送进 brain 推理，生成 bot 回复。
+
+    流程：
+    1. 用 brain 的 /ask 逻辑构造信号并推理（v2 引擎，感知+感受前置）
+    2. 决策/回复文本作为 bot 消息插入聊天房间
+    3. 返回 bot 回复
+
+    延迟导入 services.brain 避免循环依赖（brain 不 import chat）。
+    """
+    try:
+        from models.brain import NeuralSignal, infer_modality as _inf_mod
+        from services.brain import reasoning as _rsn, memory as _mem
+        from services.brain.broker import broker as _broker
+        from services.brain.reasoning_v2 import ReasoningEngineV2
+    except Exception as exc:
+        raise HTTPException(500, f"brain service unavailable: {exc}")
+
+    # 构造信号（复用 brain._infer_signal_type 语义）
+    import re as _re
+    try:
+        from routers.brain import _infer_signal_type
+    except Exception:
+        def _infer_signal_type(q):
+            return "user_request"
+    sig_type = _infer_signal_type(req.question)
+    amount = None
+    m = _re.search(r'(\d[\d,]*(?:\.\d+)?)\s*(元|万元|块|¥|￥|amount)?', req.question)
+    if m:
+        try:
+            val = float(m.group(1).replace(',', ''))
+            if m.group(2) in ("万元",):
+                val *= 10000
+            amount = val
+        except ValueError:
+            amount = None
+    payload = {"question": req.question, "text": req.question}
+    if amount is not None:
+        payload["amount"] = amount
+    inferred_urgency = 50
+    if amount is not None:
+        if amount >= 100000:
+            inferred_urgency = 90
+        elif amount >= 10000:
+            inferred_urgency = 70
+        elif amount <= 1000:
+            inferred_urgency = 30
+    if any(k in req.question.lower() for k in ("风险", "异常", "超限", "违规", "供应商")):
+        inferred_urgency = max(inferred_urgency, 80)
+
+    signal = NeuralSignal(
+        type=sig_type,
+        modality=_inf_mod(payload),
+        payload=payload,
+        source="chat_snn",
+        urgency=inferred_urgency,
+        context={},
+    )
+
+    # 推理（v2 引擎）
+    from services.db import managed_session as _db_session
+    try:
+        async with _db_session() as db:
+            wm = _mem.working_memory.get_context(req.session_id or f"chat_snn_{signal.id}")
+            memory_context = await _broker.retrieve_for_signal(db, signal.to_dict())
+            v2 = ReasoningEngineV2(_rsn.engine)
+            cognition = await v2.reason(signal, wm, db, memory_context=memory_context)
+            await _mem.log_decision(db, {
+                "signal_id": cognition.signal_id,
+                "signal_type": signal.type,
+                "decision": cognition.decision,
+                "confidence": cognition.confidence,
+                "reasoning_level": cognition.reasoning_level,
+                "reasoning": cognition.reasoning,
+                "actions": [a.to_dict() for a in cognition.actions],
+            })
+            await db.commit()
+    except Exception as exc:
+        _log.warning("snn_reply inference failed: %s", exc)
+        cognition = None
+
+    # 生成 bot 回复文本
+    if cognition is not None:
+        reply_text = cognition.reasoning or cognition.decision or "已收到"
+        # 决策优先作回复（带置信度）
+        decision = cognition.decision
+        conf = cognition.confidence
+        reply_text = f"{decision} (confidence={conf:.2f})" if decision else (cognition.reasoning or "已收到")
+    else:
+        decision = None
+        conf = 0.0
+        reply_text = "已收到，但推理暂不可用。"
+
+    # 作为 bot 消息插入聊天房间
+    bot = await _get_or_create_snn_bot()
+    bot_id = str(bot["id"])
+    sid = f"${uuid.uuid4()}"
+    await execute(
+        """INSERT INTO chat_message
+           (room_id, sender_id, content, msg_type, client_msg_id, server_msg_id)
+           VALUES (CAST(:rid AS UUID), CAST(:bot AS UUID), :body, 'm.text', :cid, :sid)
+        """,
+        {"rid": req.room_id, "bot": bot_id, "body": reply_text,
+         "cid": f"snn-{int(time.time() * 1000)}-{uuid.uuid4().hex[:8]}", "sid": sid},
+    )
+    return {"ok": True, "data": {
+        "event_id": sid,
+        "room_id": req.room_id,
+        "sender": bot_id,
+        "msgtype": "m.text",
+        "body": reply_text,
+        "decision": decision,
+        "confidence": conf,
+        "signal_id": cognition.signal_id if cognition else None,
+        "timestamp": int(time.time() * 1000),
+    }}

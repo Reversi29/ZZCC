@@ -1,0 +1,396 @@
+// ZZCC 管理平台 — SNN 微信式聊天窗口
+// 与 SNN 智能体的交互窗口：文本/图片/语音/视频/文件/位置 + 语音/视频通话
+// 样式类似微信：左他人气泡/右自己气泡，多媒体渲染，通话用 SRS 流
+
+const CHAT_API = '/api/v1';
+
+// ── 全局状态 ──
+let chatState = {
+  bot: null,        // SNN 智能体账号
+  room: null,       // DM 房间
+  messages: [],     // 消息列表
+  sessionId: null,  // brain 会话 id
+  polling: null,    // 消息轮询定时器
+  call: null,       // 通话状态 {state, streamId, rtmp, hls}
+  botToken: null,   // bot 访问令牌（发消息用）
+  adminKey: null,   // 管理平台密钥
+};
+
+// ── 工具 ──
+function chatFetch(path, opts = {}) {
+  const key = chatState.adminKey || sessionStorage.getItem('adminKey') || '';
+  const headers = { 'Accept': 'application/json', ...(opts.headers || {}) };
+  if (key) headers['X-API-Key'] = key;
+  if (chatState.botToken && !headers['Authorization']) headers['Authorization'] = 'Bearer ' + chatState.botToken;
+  return fetch(CHAT_API + path, {
+    headers,
+    ...opts,
+  }).then(async r => {
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.detail || `API ${r.status}: ${path}`);
+    return j;
+  });
+}
+
+function chatPost(path, body) {
+  return chatFetch(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body || {}),
+  });
+}
+
+function chatUpload(path, file) {
+  const fd = new FormData();
+  fd.append('file', file);
+  const key = chatState.adminKey || sessionStorage.getItem('adminKey') || '';
+  const headers = { 'Accept': 'application/json' };
+  if (key) headers['X-API-Key'] = key;
+  return fetch(CHAT_API + path, {
+    method: 'POST',
+    headers,
+    body: fd,
+  }).then(async r => {
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.detail || `API ${r.status}: ${path}`);
+    return j;
+  });
+}
+
+function fmtTime(ts) {
+  const d = new Date(ts);
+  const now = new Date();
+  const sameDay = d.toDateString() === now.toDateString();
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  if (sameDay) return `${hh}:${mm}`;
+  return `${d.getMonth() + 1}-${d.getDate()} ${hh}:${mm}`;
+}
+
+function fmtSize(bytes) {
+  if (!bytes && bytes !== 0) return '';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
+
+function esc(s) {
+  return String(s == null ? '' : s)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+// 消息内容转渲染（微信式：URL 转链接，换行保留）
+function renderBodyText(text) {
+  return esc(text).replace(/\n/g, '<br>').replace(
+    /(https?:\/\/[^\s<]+)/g, '<a href="$1" target="_blank" rel="noopener">$1</a>'
+  );
+}
+
+// ── 消息渲染 ──
+function messageHTML(m) {
+  const isMe = m.sender === chatState.bot.id ? false : true;
+  const side = isMe ? 'msg-right' : 'msg-left';
+  const avatar = isMe ? '🧑' : '🤖';
+  const name = isMe ? '我' : (chatState.bot.display_name || 'SNN 智能体');
+  const time = fmtTime(m.timestamp);
+
+  let contentHTML = '';
+  const mt = m.msgtype || 'm.text';
+
+  if (mt === 'm.image') {
+    const url = m.url || m.body;
+    contentHTML = `<img class="chat-img" src="${esc(url)}" alt="图片" onclick="window.open('${esc(url)}','_blank')">`;
+  } else if (mt === 'm.audio') {
+    const url = m.url || m.body;
+    contentHTML = `<audio controls src="${esc(url)}" class="chat-audio"></audio>`;
+  } else if (mt === 'm.video') {
+    const url = m.url || m.body;
+    contentHTML = `<video controls src="${esc(url)}" class="chat-video"></video>`;
+  } else if (mt === 'm.file') {
+    const url = m.url || m.body;
+    const fname = (m.body || '文件').split('/').pop();
+    contentHTML = `<a class="chat-file" href="${esc(url)}" download="${esc(fname)}">📄 ${esc(fname)}${m.size ? ` <span class="file-size">(${fmtSize(m.size)})</span>` : ''}</a>`;
+  } else if (mt === 'm.location') {
+    const lat = m.lat, lon = m.lon;
+    const mapUrl = `https://uri.amap.com/marker?position=${lon},${lat}&name=${encodeURIComponent(m.body || '位置')}`;
+    contentHTML = `<a class="chat-loc" href="${mapUrl}" target="_blank" rel="noopener">📍 ${esc(m.body || '位置')}<br><span class="loc-coord">${lat}, ${lon}</span></a>`;
+  } else if (mt === 'm.call') {
+    const cs = m.call_state || 'ended';
+    const icon = cs === 'ringing' ? '📞' : cs === 'end' ? '📵' : '📱';
+    contentHTML = `<div class="chat-call">${icon} 通话${cs === 'end' ? '已结束' : ''} <span class="call-state">(${esc(cs)})</span></div>`;
+  } else {
+    contentHTML = `<div class="chat-text">${renderBodyText(m.body)}</div>`;
+  }
+
+  return `<div class="chat-row ${side}">
+    <div class="chat-avatar">${avatar}</div>
+    <div class="chat-bubble-wrap">
+      <div class="chat-name">${esc(name)}</div>
+      <div class="chat-bubble">${contentHTML}</div>
+      <div class="chat-time">${time}</div>
+    </div>
+  </div>`;
+}
+
+function renderMessages() {
+  const list = document.getElementById('chat-msg-list');
+  if (!list) return;
+  list.innerHTML = chatState.messages.map(messageHTML).join('');
+  // 滚动到底
+  list.scrollTop = list.scrollHeight;
+}
+
+// ── 消息发送 ──
+async function sendText() {
+  const input = document.getElementById('chat-input');
+  const text = (input.value || '').trim();
+  if (!text) return;
+  input.value = '';
+  await sendMessage({ body: text, msgtype: 'm.text' });
+  // 触发 SNN 回复
+  await requestSnnReply(text);
+}
+
+async function sendMessage(payload) {
+  const roomId = chatState.room.room_id;
+  try {
+    const res = await chatPost(`/chat/rooms/${roomId}/messages`, payload);
+    // 本地乐观追加
+    chatState.messages.push({
+      event_id: res.data.event_id,
+      sender: res.data.sender,
+      msgtype: res.data.msgtype,
+      body: res.data.body,
+      timestamp: res.data.timestamp,
+      url: res.data.url,
+      mime: res.data.mime,
+      size: res.data.size,
+      lat: res.data.lat,
+      lon: res.data.lon,
+      call_state: res.data.call_state,
+    });
+    renderMessages();
+    return res;
+  } catch (e) {
+    alert('发送失败: ' + e.message);
+    throw e;
+  }
+}
+
+async function requestSnnReply(question) {
+  const box = document.getElementById('chat-typing');
+  if (box) box.style.display = 'block';
+  try {
+    const res = await chatPost('/chat/snn/reply', {
+      room_id: chatState.room.room_id,
+      question,
+      session_id: chatState.sessionId,
+      engine: 'v2',
+    });
+    chatState.sessionId = res.data.session_id || chatState.sessionId;
+    // bot 回复追加
+    chatState.messages.push({
+      event_id: res.data.event_id,
+      sender: res.data.sender,
+      msgtype: 'm.text',
+      body: res.data.body,
+      timestamp: res.data.timestamp,
+      decision: res.data.decision,
+      confidence: res.data.confidence,
+    });
+    renderMessages();
+    return res;
+  } catch (e) {
+    console.error('SNN reply error', e);
+    return null;
+  } finally {
+    if (box) box.style.display = 'none';
+  }
+}
+
+// ── 多媒体发送 ──
+async function uploadAndSend(file, msgtype) {
+  try {
+    const up = await chatUpload('/chat/media', file);
+    const payload = { body: file.name, msgtype, url: up.data.url, mime: up.data.mime, size: up.data.size };
+    await sendMessage(payload);
+    // 图片/视频/音频也触发 SNN 回复（让 SNN 感知多媒体）
+    await requestSnnReply(`[${msgtype}] ${file.name}`);
+  } catch (e) {
+    alert('上传失败: ' + e.message);
+  }
+}
+
+function pickAndSend(msgtype) {
+  const input = document.getElementById('chat-file-input');
+  input.accept = msgtype === 'm.image' ? 'image/*' : msgtype === 'm.audio' ? 'audio/*' : msgtype === 'm.video' ? 'video/*' : '';
+  input.onchange = () => {
+    if (input.files.length) uploadAndSend(input.files[0], msgtype);
+    input.value = '';
+  };
+  input.click();
+}
+
+function sendLocation() {
+  const lat = prompt('纬度 (lat):', '31.2304');
+  const lon = prompt('经度 (lon):', '121.4737');
+  if (lat === null || lon === null) return;
+  const name = prompt('位置名称:', '当前位置');
+  sendMessage({ body: name || '位置', msgtype: 'm.location', lat: parseFloat(lat), lon: parseFloat(lon) }).catch(() => {});
+}
+
+// ── 通话（SRS 流）──
+async function startCall(isVideo) {
+  const streamId = `snn_call_${Date.now()}`;
+  const res = await chatPost('/chat/call', {
+    room_id: chatState.room.room_id,
+    call_state: 'ringing',
+    stream_id: streamId,
+  });
+  chatState.call = { state: 'ringing', streamId, ...res.data };
+  await sendMessage({
+    body: isVideo ? '视频通话' : '语音通话',
+    msgtype: 'm.call',
+    call_state: 'ringing',
+  }).catch(() => {});
+  updateCallUI();
+}
+
+async function endCall() {
+  if (chatState.call) {
+    await chatPost('/chat/call', {
+      room_id: chatState.room.room_id,
+      call_state: 'end',
+      stream_id: chatState.call.streamId,
+    }).catch(() => {});
+    await sendMessage({ body: '通话结束', msgtype: 'm.call', call_state: 'end' }).catch(() => {});
+  }
+  chatState.call = null;
+  updateCallUI();
+}
+
+function updateCallUI() {
+  const panel = document.getElementById('chat-call-panel');
+  if (!panel) return;
+  if (!chatState.call) { panel.style.display = 'none'; return; }
+  panel.style.display = 'block';
+  const st = chatState.call.state;
+  panel.innerHTML = `<div class="call-head">📞 ${st === 'ringing' ? '正在呼叫 SNN 智能体...' : st === 'end' ? '通话已结束' : '通话中'}</div>
+    <div class="call-body">
+      <div class="call-info">流: ${esc(chatState.call.streamId)}</div>
+      <div class="call-info">RTMP 推: <code>${esc(chatState.call.rtmp_url)}</code></div>
+      <div class="call-info">HLS 拉: <code>${esc(chatState.call.hls_url)}</code></div>
+      <video id="call-remote-video" autoplay playsinline style="width:100%;max-height:220px;background:#000"></video>
+      <div class="call-actions">
+        <button class="btn btn-danger" onclick="endCall()">结束通话</button>
+      </div>
+    </div>`;
+}
+
+// ── 轮询消息 ──
+async function pollMessages() {
+  if (!chatState.room) return;
+  try {
+    const res = await chatFetch(`/chat/rooms/${chatState.room.room_id}/messages?limit=100`);
+    const msgs = res.data.messages || [];
+    // 若服务端消息比本地多，刷新（合并去重）
+    if (msgs.length !== chatState.messages.length) {
+      chatState.messages = msgs;
+      renderMessages();
+    }
+  } catch (e) {
+    // 轮询失败静默
+  }
+}
+
+function startPolling() {
+  stopPolling();
+  chatState.polling = setInterval(pollMessages, 3000);
+}
+
+function stopPolling() {
+  if (chatState.polling) { clearInterval(chatState.polling); chatState.polling = null; }
+}
+
+// ── 初始化 ──
+async function renderSnnChat(container) {
+  container.innerHTML = `
+    <div class="chat-container">
+      <div class="chat-sidebar">
+        <div class="chat-sidebar-head">消息</div>
+        <div id="chat-contact" class="chat-contact">
+          <div class="chat-contact-avatar">🤖</div>
+          <div class="chat-contact-info">
+            <div class="chat-contact-name">SNN 智能体</div>
+            <div class="chat-contact-status">● 在线</div>
+          </div>
+        </div>
+      </div>
+      <div class="chat-main">
+        <div class="chat-header">
+          <div class="chat-header-title">SNN 智能体 <span class="chat-header-badge">AI</span></div>
+          <div class="chat-header-actions">
+            <button class="btn btn-sm" onclick="startCall(false)" title="语音通话">📞</button>
+            <button class="btn btn-sm" onclick="startCall(true)" title="视频通话">📹</button>
+          </div>
+        </div>
+        <div id="chat-call-panel" class="chat-call-panel" style="display:none"></div>
+        <div id="chat-msg-list" class="chat-msg-list"></div>
+        <div id="chat-typing" class="chat-typing" style="display:none">SNN 智能体正在输入...</div>
+        <div class="chat-toolbar">
+          <button class="tool-btn" onclick="pickAndSend('m.image')" title="图片">🖼️</button>
+          <button class="tool-btn" onclick="pickAndSend('m.audio')" title="语音">🎤</button>
+          <button class="tool-btn" onclick="pickAndSend('m.video')" title="视频">🎬</button>
+          <button class="tool-btn" onclick="pickAndSend('m.file')" title="文件">📎</button>
+          <button class="tool-btn" onclick="sendLocation()" title="位置">📍</button>
+        </div>
+        <div class="chat-input-row">
+          <input type="file" id="chat-file-input" style="display:none">
+          <textarea id="chat-input" class="chat-input" placeholder="输入消息，Enter 发送" rows="1"></textarea>
+          <button class="btn btn-primary chat-send-btn" onclick="sendText()">发送</button>
+        </div>
+      </div>
+    </div>`;
+
+  // 绑定 Enter 发送
+  const input = document.getElementById('chat-input');
+  input.addEventListener('keydown', e => {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      sendText();
+    }
+  });
+
+  // 管理平台密钥：URL ?adminKey=xxx 存入 sessionStorage（同其他管理页）
+  const qs = new URLSearchParams(location.search);
+  if (qs.get('adminKey')) sessionStorage.setItem('adminKey', qs.get('adminKey'));
+  chatState.adminKey = sessionStorage.getItem('adminKey') || '';
+
+  // 获取/创建 SNN 聊天
+  try {
+    const res = await chatPost('/chat/snn/start', { auto_create: true });
+    chatState.bot = res.data.bot;
+    chatState.admin = res.data.admin;
+    chatState.room = res.data.room;
+    chatState.botToken = res.data.admin_access_token || '';
+    chatState.sessionId = `chat_snn_${Date.now()}`;
+    const nameEl = document.querySelector('.chat-contact-name');
+    if (nameEl) nameEl.textContent = chatState.bot.display_name || 'SNN 智能体';
+
+    // 加载历史消息
+    const msgsRes = await chatFetch(`/chat/rooms/${chatState.room.room_id}/messages?limit=100`);
+    chatState.messages = msgsRes.data.messages || [];
+    renderMessages();
+    startPolling();
+  } catch (e) {
+    document.getElementById('chat-msg-list').innerHTML = `<div class="chat-error">加载聊天失败: ${esc(e.message)}</div>`;
+  }
+}
+
+// 页面注册
+registerPage('snn_chat', {
+  title: 'SNN 聊天',
+  render: renderSnnChat,
+  onUnload: stopPolling,
+});
