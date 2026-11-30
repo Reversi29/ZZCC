@@ -2439,6 +2439,8 @@ class SNNRegion:
             "readiness": self.readiness_score(),
             # 流输出：最近一次推理/迭代的活动轨迹摘要（逐帧放电序列）
             "activity_stream": self._last_activity_trace_public(),
+            # 对外分享：SNN 主动标记的高价值神经元（按 share_priority 排序）
+            "shared_neurons": self.snn.get_shared_neurons(top_k=10),
         }
 
     def _last_activity_trace_public(self) -> dict:

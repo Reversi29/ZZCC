@@ -56,6 +56,10 @@ class Neuron:
     disclosure_reason: str = ""       # 为什么值得分享（high_ewc/high_activity/bridge）
     disclosure_label: str = ""       # 人类可读语义（外部回填，SNN 决定采信与否）
     disclosure_evidence: float = 0.0  # 外部证据分（0~1，决定是否采信）
+    # ── 对外分享优先级（SNN 主动标记，流输出）──
+    # 高EWC/高活跃度/桥接角色 → 高优先级（类似 IEG/c-Fos 标记印迹细胞）。
+    # 外部据此优先消费该神经元的放电活动（活动流），而非均匀看全图。
+    share_priority: float = 0.0
 
     def reset_state(self):
         self.membrane = 0.0
@@ -1419,9 +1423,21 @@ class SNN:
                 if not n.disclosed:
                     n.disclosed = True
                 n.disclosure_reason = reason
+                # ── 分享优先级（流输出）──
+                # EWC 固化度为主（已懂的事优先分享），活跃度/桥接为辅助。
+                # 归一化到 [0,1]：EWC 主导，活动/桥接小幅加权。
+                prio = 0.0
+                if reason == "high_ewc":
+                    prio = min(1.0, ewc_val / max(1.0, ewc_threshold))
+                elif reason == "high_activity":
+                    prio = 0.5 + 0.5 * min(1.0, n.fire_count / 10.0)
+                elif reason == "bridge":
+                    prio = 0.6
+                n.share_priority = max(n.share_priority, round(prio, 4))
                 marked.append({"id": n.id, "reason": reason,
                                "ewc": round(ewc_val, 4),
-                               "fires": n.fire_count})
+                               "fires": n.fire_count,
+                               "priority": n.share_priority})
         return {
             "marked": marked,
             "readiness": round(score, 4),
@@ -1444,6 +1460,36 @@ class SNN:
                     "threshold": n.threshold,
                 })
         return out
+
+    def get_shared_neurons(self, top_k: int = 5) -> List[Dict[str, Any]]:
+        """SNN 主动向外分享的神经元（按 share_priority 排序）。
+
+        流输出：外部消费者优先消费这些神经元的放电活动（活动流），
+        而非均匀看全图——分享优先级即注意力焦点。
+
+        Args:
+            top_k: 返回优先级最高的前 k 个
+
+        Returns:
+            [{id, priority, reason, fires, ewc}] 按 priority 降序
+        """
+        shared = [
+            {
+                "id": n.id,
+                "priority": n.share_priority,
+                "reason": n.disclosure_reason,
+                "fires": n.fire_count,
+                "ewc": round(max(
+                    (self._ewc_importance.get((s, n.id), 0.0)
+                     for s in self.in_edges.get(n.id, {})),
+                    default=0.0,
+                ), 4),
+            }
+            for n in self.neurons
+            if n.share_priority > 0.0
+        ]
+        shared.sort(key=lambda d: d["priority"], reverse=True)
+        return shared[:top_k]
 
     def apply_external_label(self, neuron_id: int, label: str,
                              readiness_score: float = 0.0,
@@ -1730,6 +1776,7 @@ class SNN:
                 "disclosure_reason": n.disclosure_reason,
                 "disclosure_label": n.disclosure_label,
                 "disclosure_evidence": n.disclosure_evidence,
+                "share_priority": n.share_priority,
             })
         edges = []
         for src in self.out_edges:
@@ -1915,6 +1962,7 @@ class SNN:
                 n.disclosure_reason = nd.get("disclosure_reason", "")
                 n.disclosure_label = nd.get("disclosure_label", "")
                 n.disclosure_evidence = float(nd.get("disclosure_evidence", 0.0))
+                n.share_priority = float(nd.get("share_priority", 0.0))
             else:
                 n = Neuron(id=nid)
                 n.neuron_type = NeuronType(nd.get("type", "exc"))
@@ -1927,6 +1975,7 @@ class SNN:
                 n.disclosure_reason = nd.get("disclosure_reason", "")
                 n.disclosure_label = nd.get("disclosure_label", "")
                 n.disclosure_evidence = float(nd.get("disclosure_evidence", 0.0))
+                n.share_priority = float(nd.get("share_priority", 0.0))
                 net.neurons.append(n)
 
         for ed in data.get("edges", []):
