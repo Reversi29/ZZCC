@@ -49,14 +49,20 @@ _DATA_DIR = os.environ.get("BRAIN_DATA_DIR", os.path.join(_HERE, "..", "..", "..
 # 宿主机: services/interface/services/brain/etymology.py → ../../data = services/interface/data
 # 但容器内实际数据在 /app/data? 需兼容。下面做多路径探测。
 _CANDIDATE_DIRS = [
-    os.path.join(_HERE, "..", "..", "..", "data"),          # 容器 /app/data 或 宿主机 interface/data
-    os.path.join(_HERE, "..", "..", "data"),                # 宿主机 services/interface/data
-    os.environ.get("BRAIN_DATA_DIR", "/app/data"),
+    os.environ.get("BRAIN_DATA_DIR", ""),              # 显式配置优先
+    "/app/config_data",                                 # 容器：宿主 interface/data 挂载点
+    os.path.join(_HERE, "..", "..", "..", "data"),      # 宿主机 interface/data
+    os.path.join(_HERE, "..", "..", "data"),             # 容器 /app/data
 ]
+# 容器内生产网络/注册表落在 /app/config_data（docker-compose 挂载宿主
+# interface/data → /app/config_data），字源数据随之同目录。
+_DATA_DIR = None
 for _d in _CANDIDATE_DIRS:
-    if os.path.isdir(os.path.abspath(_d)):
+    if _d and os.path.isdir(os.path.abspath(_d)):
         _DATA_DIR = os.path.abspath(_d)
         break
+if _DATA_DIR is None:
+    _DATA_DIR = os.path.abspath(os.path.join(_HERE, "..", "..", "..", "data"))
 
 SW_PATH = os.path.join(_DATA_DIR, "sw_data.json")
 XZ_PATH = os.path.join(_DATA_DIR, "xz_data.json")

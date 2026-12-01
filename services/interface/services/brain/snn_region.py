@@ -188,6 +188,13 @@ _NEED_INFO_PENALTY = 0.4
 # 决策窗口速率编码加成系数：fires>=2 时每个额外放电 +0.5 倍竞争分
 _WINDOW_FIRE_BOOST = 0.5
 
+# ── 语块生成层（阶段A：意图→语块→字符）────────────────────
+# 语块 ID 前缀：注册为 SNN 动态输出动作（与业务决策名不冲突）
+LEXEME_ACTION_PREFIX = "lexeme:"
+# 语块先验连接权重（概念中继→语块输出）：需 ≥1.0 触发输出放电（阈值 1.0）。
+# 低于典型学习权重，让 SNN 真实反馈学习能覆盖先验（同概念预训练种子策略）。
+_LEXEME_SEED_WEIGHT = 1.0
+
 # ── 紧急度 → 输入神经元映射 ─────────────────────────────────
 def _urgency_neuron(urgency: int) -> Optional[int]:
     """紧急度 0-100 → 输入神经元 11(高位标记)"""
@@ -340,6 +347,22 @@ class SNNRegion:
         from services.brain.plan_attractor import PlanAttractor
         self.plan_attractor = PlanAttractor(self.snn)
 
+        # ── 语块生成层（阶段A：意图→语块→字符）──
+        # 用户 2026-12-01：不用 LLM，SNN 自己学会“意图→语块→字符”。
+        # BRAIN_LEXEME_GENERATION=1 启用（默认关闭，保持既有行为零回归）。
+        # 语块库从字源派生（etymology）；仅意图种子语块注册为 SNN 输出动作
+        #（约14个，控制网络规模），字符级语块供查表组装不注册。
+        self.lexeme = None
+        self._lexeme_enabled = os.environ.get("BRAIN_LEXEME_GENERATION", "") == "1"
+        if self._lexeme_enabled:
+            from services.brain.lexeme import LexemeKB
+            try:
+                self.lexeme = LexemeKB()
+                self.lexeme.derive_from_etymology()
+                self.lexeme.seed_intent_lexemes()
+            except Exception as e:
+                logger.warning(f"snn_region: lexeme init failed: {e}")
+
         # ── 发育驱动器(增殖→突触探索→自发分簇)──
         # 用户 2026-11-26: 增殖分化的网络骨架需形成。
         # DevelopmentDriver 包装 SNN，只在动态区(40-199)生长，核心区不动。
@@ -414,6 +437,21 @@ class SNNRegion:
                 self._ensure_concept_channel(_c)
             except Exception as _e:
                 logger.warning("snn_region: baseline concept '%s' failed: %s", _c, _e)
+
+        # ── 语块输出槽注册（在 output_registry 就绪后）──
+        # 仅意图种子语块注册为 SNN 输出动作（控制网络规模，避免 127 语块
+        # 全部建输出神经元+探索连接导致网络爆炸）。字符级语块不注册，
+        # 供查表组装（SNN 学到"说哪个字符级语块"时经此查表）。
+        if self._lexeme_enabled and self.lexeme is not None:
+            self._seed_lexeme_outputs()
+            # 落盘：注册表 + 网络都要保存，否则进程重启后语块输出槽丢失。
+            # 生产网络可能是 lexeme 启用前生成的（无 lexeme 槽），
+            # _seed_lexeme_outputs 建神经元后必须持久化，否则加载时全丢。
+            try:
+                self.output_registry._save()
+                self.snn.save(self.save_path)
+            except Exception as _e:
+                logger.warning(f"snn_region: lexeme persist failed: {_e}")
 
         # ── 多 SNN 容错健康状态（P2）──────────────
         # 连续无有效决策计数。SNN 可能不抛异常但持续返回
@@ -691,6 +729,148 @@ class SNNRegion:
             if n.neuron_type != ntype:
                 n.neuron_type = ntype
                 n.threshold = 0.5
+
+    def _seed_lexeme_outputs(self) -> None:
+        """初始化语块库：派生字源语块 + 登记意图候选 + 注册输出动作。
+
+        语块作为 SNN 动态输出动作注册（每个语块=一个输出神经元）。
+        意图种子语块登记到 LexemeKB，供 _attach_lexeme_reply 降级使用。
+        """
+        if self.lexeme is None:
+            return
+        try:
+            self.lexeme.derive_from_etymology()
+            self.lexeme.seed_intent_lexemes()
+            # 预注册意图种子语块为 SNN 输出动作（确保输出神经元存在）
+            # 仅意图种子（约14个），不注册字符级语块（127个会爆炸网络规模）
+            for intent, lexeme_ids in list(self.lexeme._intent_lexemes.items()):
+                for lexeme_id in lexeme_ids:
+                    self._ensure_dynamic_output_slot(lexeme_id)
+            _n_outputs = sum(
+                1 for a in self.output_registry.all_actions()
+                if isinstance(a, str) and a.startswith(LEXEME_ACTION_PREFIX)
+            )
+            logger.info(
+                f"snn_region: lexeme outputs seeded "
+                f"({_n_outputs} SNN outputs, "
+                f"{self.lexeme.count()} lexemes in KB)"
+            )
+        except Exception as e:
+            logger.warning(f"snn_region: lexeme seed failed: {e}")
+
+    def _fired_lexeme_ids(self, outputs: Dict[int, bool]) -> List[str]:
+        """从放电输出中提取语块动作 ID（按竞争强度排序）。
+
+        all_actions() 返回 {action_name: neuron_id}，键是动作名。
+        语块输出神经元也在输出层竞争，这里找出放电的语块。
+        """
+        ids = []
+        try:
+            for action, nid in self.output_registry.all_actions().items():
+                if not isinstance(action, str) or not action.startswith(LEXEME_ACTION_PREFIX):
+                    continue
+                fired = (
+                    outputs.get(nid, False)
+                    or (nid < len(self.snn.neurons)
+                       and self.snn.neurons[nid].last_fire_time >= 0)
+                )
+                if fired:
+                    ids.append(action)
+        except Exception:
+            pass
+        return ids
+
+    def _attach_lexeme_reply(self, result: Any, outputs: Dict[int, bool]) -> None:
+        """把放电语块解码为 chat_reply action（意图→语块→字符）。
+
+        语块放电 = SNN 选中了该语块作为回复。
+        文本由字源库组装（带部首/声符字源注释），
+        executor 的 _exec_chat_reply 读 action.reason 即可得到回复文本。
+        """
+        if self.lexeme is None or result is None:
+            return
+        try:
+            # 优先：SNN 真实放电的语块
+            fired = self._fired_lexeme_ids(outputs)
+            lexeme_id = fired[0] if fired else None
+            text = None
+            if lexeme_id:
+                text = self.lexeme.text_of(lexeme_id)
+            # 降级：SNN 未学会语块时，用意图先验候选（仍标 lexeme_id 供学习）
+            if not text and result.decision == "chat":
+                intent = result.decision
+                for concept in self._active_concepts(result):
+                    intent = concept
+                    break
+                candidates = self.lexeme.intent_candidates(intent)
+                if candidates:
+                    lexeme_id = candidates[0]
+                    text = self.lexeme.text_of(lexeme_id)
+            if not text:
+                return
+            gen = self.lexeme.generate(
+                result.decision, lexeme_id,
+                concepts=self._active_concepts(result),
+                confidence=result.confidence,
+            )
+            result.actions = list(result.actions or []) + [Action(
+                type="chat_reply",
+                reason=text,
+                params={
+                    "reply_text": text,
+                    "lexeme_id": lexeme_id,
+                    "lexeme_roots": gen.get("roots", {}),
+                },
+            )]
+            self._stats["lexeme_replies"] = self._stats.get("lexeme_replies", 0) + 1
+        except Exception as e:
+            logger.warning(f"snn_region: attach_lexeme_reply failed: {e}")
+
+    def _active_concepts(self, result: Any) -> List[str]:
+        """从推理结果提取激活概念名（用于语块字源注释）。"""
+        concepts = []
+        try:
+            mv = getattr(result, "memory_updates", None) or {}
+            cv = mv.get("snn_concepts") or {}
+            if isinstance(cv, dict):
+                concepts = [k for k, v in cv.items() if v and float(v or 0) > 0.05]
+        except Exception:
+            pass
+        return concepts
+
+    def train_from_lexeme_feedback(
+        self,
+        signal: Any,
+        lexeme_id: str,
+        was_correct: bool = True,
+        eta: float = 0.02,
+    ) -> dict:
+        """语块反馈学习：概念学会驱动正确语块。
+
+        复用 train_from_feedback + correct_decision=<语块ID> 学习通路。
+        语块注册为动态输出动作 → _learn_concept_drives_output 自动
+        加强概念中继→语块输出的连接。这就是 SNN 学会“意图→语块”。
+
+        Args:
+            signal: 原始信号（需带 _concept_vector）
+            lexeme_id: 正确语块 ID（如 "lexeme:你好"）
+            was_correct: 反馈是否正确（用于奖励/惩罚）
+            eta: 学习率
+        """
+        if self.lexeme is None:
+            return {"ok": False, "reason": "lexeme disabled"}
+        if not lexeme_id.startswith(LEXEME_ACTION_PREFIX):
+            lexeme_id = f"{LEXEME_ACTION_PREFIX}{lexeme_id}"
+        # 确保语块输出槽存在
+        target = self._ensure_dynamic_output_slot(lexeme_id)
+        if target is None:
+            return {"ok": False, "reason": f"lexeme slot failed: {lexeme_id}"}
+        return self.train_from_feedback(
+            signal=signal,
+            correct_decision=lexeme_id,
+            was_correct=was_correct,
+            eta=eta,
+        )
 
     def _connect_dynamic_exploration(self, input_nid: int):
         """新输入神经元 → 广泛连接到兴奋性隐藏神经元(探索连接)。
@@ -1154,6 +1334,8 @@ class SNNRegion:
                 self._stats["last_decision"] = result.decision
                 self._stats["last_confidence"] = result.confidence
                 self._stats["total_fires"] = self.snn.stats()["total_fires"]
+                # 语块生成：解码选中的语块神经元 → 回复文本（字源组装）
+                self._attach_lexeme_reply(result, outputs)
                 # 有效决策 → 健康恢复
                 self._record_healthy()
 

@@ -29,6 +29,10 @@ networkx>=3.0
 pillow>=10.0.0
 numpy>=1.26.0
 
+# 汉字字源（SNN 语言学习阶段A：说文明文简繁/异体归一化，明→朙/门→門）
+# 无 opencc 时 etymology 仍可用（降级：仅原样+重文映射，简体查询命中率低）
+opencc-python-reimplemented>=0.1.7
+
 # Retry / resilience
 tenacity>=9.0.0
 

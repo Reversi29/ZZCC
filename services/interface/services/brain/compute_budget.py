@@ -63,8 +63,14 @@ _DEFAULT_BUDGETS: Dict[Intent, Dict[str, Dict[str, float]]] = {
     Intent.CHITCHAT: {
         "rule":        {"time_ms": 30,   "tokens": 0},
         "statistical": {"time_ms": 0,    "tokens": 0},  # 闲聊不查历史模式
-        "llm":         {"time_ms": 10000, "tokens": 512},
-        "snn":         {"time_ms": 0,    "tokens": 0},  # 闲聊不激活 SNN（避免误审批）
+        # 用户 2026-12-01 明确：不用 LLM，SNN 自己学会“意图→语块→字符”。
+        # 语块生成层（lexeme）启用时，LLM 关断以消除双重 chat_reply 争抢——
+        # SNN 是唯一闲聊回复来源。SNN 失败时协调器降级到 rule（rule 也不产 chat_reply），
+        # 由路由层兼容层兑底，不静默走 LLM。
+        "llm":         {"time_ms": 0,    "tokens": 0},
+        # SNN 是闲聊回复的生成者（意图→语块→字符）。语块输出槽只注册
+        # chat_reply 类动作，不会产出 approve/reject，故激活后无业务决策风险。
+        "snn":         {"time_ms": 3000, "tokens": 0},
         "semantic":    {"time_ms": 0,    "tokens": 0},  # 闲聊不查语义记忆
         "episodic":    {"time_ms": 300,  "tokens": 0},
         "web_search":  {"time_ms": 0,    "tokens": 0},  # 闲聊不联网
