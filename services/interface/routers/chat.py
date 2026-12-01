@@ -1117,9 +1117,10 @@ async def snn_reply(
         _log.warning("snn_reply inference failed: %s", exc)
         cognition = None
 
-    # 生成 bot 回复文本：纯 SNN 认知输出（不再用 LLM 文本）。
-    # SNN 是发言人：回复内容 = 概念向量 + 主导概念 + 感受状态 + 模态时序，
-    # 不含 [llm] 生成的自然语言（用户要求聊天走 SNN 而非 LLM）。
+    # 生成 bot 回复：纯 SNN 真实输出编码（不再用 LLM 文本，不再回人读格式化字符）。
+    # 用户 2026-12-01: "不要回这些格式化字符，要 snn 真实输出内容编码后的东西"。
+    # 把 SNN 认知的真实数据(主导概念/概念向量/感受/模态/决策)编码为 JSON，
+    # 前端识别 JSON 渲染为结构化卡片。不做 [SNN 认知] 前缀的人读包装。
     if cognition is not None:
         decision = cognition.decision
         conf = cognition.confidence
@@ -1129,32 +1130,39 @@ async def snn_reply(
         sentience_info = mu.get("sentience", {})
         # 主导概念
         dominant = v2_info.get("dominant_concepts") or []
-        if dominant:
-            dom_desc = ", ".join(f"{d['concept']}({d['strength']:.2f})" for d in dominant)
-        else:
-            dom_desc = "(无)"
+        dom_list = [
+            {"concept": d.get("concept") or d.get("name") or "",
+             "strength": float(d.get("strength") or d.get("value") or 0.0)}
+            for d in dominant
+        ]
         # 概念向量（全部激活概念，按强度降序）
         cvec = concepts_info.get("concepts", {}) if isinstance(concepts_info, dict) else {}
-        cvec_desc = " ".join(
-            f"{k}:{v:.2f}" for k, v in sorted(cvec.items(), key=lambda x: -x[1]) if v > 0.05
-        ) or "(无)"
+        cvec_dict = {k: float(v) for k, v in cvec.items() if float(v) > 0.05}
         # 感受状态（6 维）
         sent = sentience_info.get("sentiments", {}) if isinstance(sentience_info, dict) else {}
-        sent_desc = " ".join(f"{k}:{v:.2f}" for k, v in sent.items() if v > 0.05) or "(平静)"
+        sent_dict = {k: float(v) for k, v in sent.items() if float(v) > 0.05}
         # 模态时序
         activation_order = concepts_info.get("activation_order", {}) if isinstance(concepts_info, dict) else {}
-        modal_desc = ", ".join(f"{k}({v}s)" for k, v in activation_order.items()) or "structured_event"
-        # 组装纯 SNN 回复
-        reply_text = (
-            f"[SNN 认知] 主导概念: {dom_desc} | 概念向量: {cvec_desc} | "
-            f"模态: {modal_desc}\n"
-            f"[SNN 感受] {sent_desc}\n"
-            f"[SNN 决策] {decision or 'chat'}(conf={conf:.2f})"
-        )
+        modal_dict = {k: float(v) for k, v in activation_order.items()}
+        # SNN 真实输出编码：JSON（机器可读，前端结构化渲染）
+        snn_output = {
+            "dominant_concepts": dom_list,
+            "concepts": cvec_dict,
+            "sentiments": sent_dict,
+            "modal_order": modal_dict,
+            "decision": decision or "chat",
+            "confidence": round(conf, 3),
+            "signal_id": cognition.signal_id,
+        }
+        reply_text = json.dumps(snn_output, ensure_ascii=False)
     else:
         decision = None
         conf = 0.0
-        reply_text = "已收到，但 SNN 推理暂不可用。"
+        reply_text = json.dumps({
+            "error": "SNN 推理暂不可用",
+            "decision": None,
+            "confidence": 0.0,
+        }, ensure_ascii=False)
 
     # 作为 bot 消息插入聊天房间
     bot = await _get_or_create_snn_bot()

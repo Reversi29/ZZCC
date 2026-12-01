@@ -93,10 +93,61 @@ function esc(s) {
 
 // 消息内容转渲染（微信式：URL 转链接，换行保留）
 function renderBodyText(text) {
+  // SNN 真实输出：body 为 JSON 编码（用户 2026-12-01 要求"不要格式化字符，
+  // 要 snn 真实输出内容编码后的东西"）。识别 JSON 渲染为结构化卡片。
+  if (typeof text === 'string' && text.trim().startsWith('{') && text.includes('"')) {
+    try {
+      const obj = JSON.parse(text);
+      return renderSnnCognitionCard(obj);
+    } catch (_) { /* 非 JSON 则回退纯文本 */ }
+  }
   return esc(text).replace(/\n/g, '<br>').replace(
     /(https?:\/\/[^\s<]+)/g, '<a href="$1" target="_blank" rel="noopener">$1</a>'
   );
 }
+
+// SNN 认知真实输出卡片：把概念/感受/决策/模态以结构化键值展示
+function renderSnnCognitionCard(obj) {
+  const row = (label, val) =>
+    `<div style="display:flex;justify-content:space-between;gap:10px;
+        padding:2px 0;"><span style="color:#8a93a6;flex-shrink:0;">${esc(label)}</span>
+        <span style="color:#dbe2ef;text-align:right;word-break:break-word;">${val}</span></div>`;
+  const chips = (items) => items && items.length
+    ? items.map(i => `<span style="display:inline-block;background:#2a3040;border-radius:10px;
+        padding:1px 8px;margin:2px;font-size:11px;">${esc(i)}</span>`).join('')
+    : '<span style="color:#8a93a6;">无</span>';
+
+  const dom = obj.dominant_concepts || obj.dominant || [];
+  const domDesc = dom.length
+    ? dom.map(d => `${d.concept || d.name || d}(strength=${(d.strength ?? d.value ?? 0).toFixed(2)})`).join(' · ')
+    : '(无)';
+  const cvec = obj.concepts || {};
+  const cvecDesc = Object.keys(cvec).length
+    ? Object.entries(cvec).filter(([,v]) => v > 0.05)
+        .sort((a,b) => b[1]-a[1]).map(([k,v]) => `${k}:${v.toFixed(2)}`).join(' ')
+    : '(无)';
+  const sent = obj.sentiments || obj.sentience || {};
+  const sentDesc = Object.keys(sent).length
+    ? Object.entries(sent).filter(([,v]) => v > 0.05)
+        .map(([k,v]) => `${k}:${v.toFixed(2)}`).join(' ')
+    : '(平静)';
+  const modal = obj.modal_order || obj.activation_order || {};
+  const modalDesc = Object.keys(modal).length
+    ? Object.entries(modal).map(([k,v]) => `${k}(${typeof v === 'number' ? v.toFixed(1) : v}s)`).join(', ')
+    : 'structured_event';
+  const decision = obj.decision || obj.decision_label || 'chat';
+  const conf = typeof obj.confidence === 'number' ? obj.confidence : 0;
+
+  return `<div class="chat-cog-card" style="background:#1c2333;border:1px solid #2a3040;border-radius:10px;
+      padding:8px 10px;font-size:12px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;">
+      ${row('🧠 主导概念', domDesc)}
+      ${row('📐 概念向量', cvecDesc)}
+      ${row('⏱ 模态时序', modalDesc)}
+      ${row('🌈 感受', sentDesc)}
+      ${row('🎯 决策', `${esc(decision)}(conf=${conf.toFixed(2)})`)}
+    </div>`;
+}
+
 
 // ── 消息渲染 ──
 function messageHTML(m) {
