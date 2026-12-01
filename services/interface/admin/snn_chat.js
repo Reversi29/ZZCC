@@ -23,8 +23,8 @@ function chatFetch(path, opts = {}) {
   if (key) headers['X-API-Key'] = key;
   if (chatState.botToken && !headers['Authorization']) headers['Authorization'] = 'Bearer ' + chatState.botToken;
   return fetch(CHAT_API + path, {
-    headers,
     ...opts,
+    headers,   // headers 必须在 ...opts 之后：否则 opts.headers(Content-Type) 会覆盖掉构造的 X-API-Key/Authorization
   }).then(async r => {
     const j = await r.json().catch(() => ({}));
     // 401 自动重试一次：重新 start 刷新 token（token 过期/失效场景）
