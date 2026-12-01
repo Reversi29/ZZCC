@@ -334,6 +334,12 @@ class SNNRegion:
         # 概念区冻结对齐: 概念预训练种子(220+)不参与结构可塑性演化
         self.snn.concept_freeze_start = _CONCEPT_NEURON_BASE
 
+        # ── 说话计划工作记忆回路（Plan Attractor）──
+        # 用户 2026-12-01: plan buffer 不是 Python 对象，是 SNN 内在神经回路。
+        # 240+ 高位，不碰核心/概念/动态区，ewc 固化防修剪打穿。
+        from services.brain.plan_attractor import PlanAttractor
+        self.plan_attractor = PlanAttractor(self.snn)
+
         # ── 发育驱动器(增殖→突触探索→自发分簇)──
         # 用户 2026-11-26: 增殖分化的网络骨架需形成。
         # DevelopmentDriver 包装 SNN，只在动态区(40-199)生长，核心区不动。
@@ -2171,6 +2177,13 @@ class SNNRegion:
             result = self._decode_output(outputs, active, window_fires=window_fires)
             self._stats["snn_iterations"] = self._stats.get("snn_iterations", 0) + 1
             self._stats["last_snn_iterate_ts"] = time.time()
+            # 说话计划工作记忆回路：内源迭代同步 plan attractor 状态
+            plan_status = {}
+            try:
+                if hasattr(self, "plan_attractor"):
+                    plan_status = self.plan_attractor.status()
+            except Exception as _pe:
+                plan_status = {"error": str(_pe)}
             return {
                 "ok": True,
                 "decision": result.decision if result else None,
@@ -2183,6 +2196,8 @@ class SNNRegion:
                 "rumination": rumination,
                 # 流输出：本次内源迭代的逐帧活动轨迹
                 "activity_trace": activity_trace,
+                # 说话计划工作记忆回路状态
+                "plan_attractor": plan_status,
             }
         except Exception as e:
             logger.warning("snn_iterate_error: %s", e)
@@ -2463,6 +2478,13 @@ class SNNRegion:
             "regions": getattr(snn, "homeostatic_regions", []) or [],
             "target_ratio": getattr(snn, "homeostatic_target_ratio", 2.0),
         }
+        # 说话计划工作记忆回路状态（plan attractor）
+        plan_status = {}
+        try:
+            if hasattr(self, "plan_attractor"):
+                plan_status = self.plan_attractor.status()
+        except Exception as _pe:
+            plan_status = {"error": str(_pe)}
         return {
             "ok": True,
             "save_path": self.save_path,
@@ -2475,7 +2497,51 @@ class SNNRegion:
             "activity_stream": self._last_activity_trace_public(),
             # 对外分享：SNN 主动标记的高价值神经元（按 share_priority 排序）
             "shared_neurons": self.snn.get_shared_neurons(top_k=10),
+            # 说话计划工作记忆回路
+            "plan_attractor": plan_status,
         }
+
+    def plan_op(self, op: str, slot: int = 0, strength: float = 1.5) -> dict:
+        """操作说话计划工作记忆回路（SNN 内在回路，非 Python 对象）。
+
+        Args:
+            op: activate | shift | commit | reset | checkpoint | rollback | status
+            slot: 目标槽位（0-7）
+            strength: 注入强度
+
+        关键：操作后跑几拍 step() 让回路真实放电——plan attractor 是
+        动力学回路，不是 Python 数组，写入后需要时间步传播才体现状态。
+        """
+        try:
+            pa = self.plan_attractor
+            if not hasattr(pa, op):
+                return {"ok": False, "error": f"未知操作: {op}"}
+            if op == "status":
+                return {"ok": True, "status": pa.status()}
+            # 注入驱动（activate/shift/commit/reset/checkpoint/rollback）
+            fn = getattr(pa, op)
+            # shift/commit/reset 是单参(强度)，其余是(slot,强度)
+            if op in ("shift", "commit", "reset"):
+                ok = fn(strength)
+            else:
+                ok = fn(slot, strength)
+            # 跑几拍让回路动力学传播（放电/自持/锁）
+            saved_hebbian = self.snn.enable_hebbian
+            saved_structural = self.snn.enable_structural_plasticity
+            self.snn.enable_hebbian = False
+            self.snn.enable_structural_plasticity = False
+            try:
+                for _ in range(6):
+                    self.snn.step()
+            finally:
+                self.snn.enable_hebbian = saved_hebbian
+                self.snn.enable_structural_plasticity = saved_structural
+            self.save()
+            return {"ok": bool(ok), "op": op, "slot": slot,
+                    "status": pa.status()}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
 
     def _last_activity_trace_public(self) -> dict:
         """活动流公开摘要：最近一次推理/迭代的逐帧放电序列。

@@ -1000,6 +1000,12 @@ class SNN:
         if tgt_fire_t < 0:
             return
 
+        # 目标冻结保护:概念区(220+) / plan 工作记忆区(240+) 不应作为
+        # 奖励强化/突触发生的目标。这些是高价值内源回路,被外部随机
+        # 驱动会污染内容(工作记忆语义)。只接受显式注入操作。
+        if self.plasticity_core_freeze and target_id >= self.concept_freeze_start:
+            return
+
         strengthened = 0
         for n in self.neurons:
             if n.id == target_id:

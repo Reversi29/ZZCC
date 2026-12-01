@@ -1093,6 +1093,27 @@ async def snn_status():
     return snn_mod.snn_region.status()
 
 
+@router.post("/snn/plan")
+async def snn_plan(op: str = Query(...), slot: int = Query(0, ge=0, le=7),
+                    strength: float = Query(1.5, ge=0.1, le=10.0)):
+    """操作说话计划工作记忆回路（SNN 内在神经回路，非 Python 对象）。
+
+    op: activate | shift | commit | reset | checkpoint | rollback | status
+    slot: 目标槽位（0-7）
+    strength: 注入强度
+
+    语义：
+    - activate: 写入计划单元到槽（未提交，可覆写）
+    - shift: 推进指针到下一槽
+    - commit: 锁定当前槽内容（gate 抑制覆写，不灭活）
+    - reset: 清空所有槽
+    - checkpoint: 写检查点（回滚载体）
+    - rollback: 回滚到检查点
+    """
+    res = snn_mod.snn_region.plan_op(op=op, slot=slot, strength=strength)
+    return res
+
+
 @router.post("/snn/reset")
 async def snn_reset():
     """重置推理状态（不清除学习权重）。"""
