@@ -1124,37 +1124,50 @@ async def snn_reply(
     if cognition is not None:
         decision = cognition.decision
         conf = cognition.confidence
-        mu = getattr(cognition, "memory_updates", {}) or {}
-        concepts_info = mu.get("concepts", {})
-        v2_info = mu.get("_v2", {})
-        sentience_info = mu.get("sentience", {})
-        # 主导概念
-        dominant = v2_info.get("dominant_concepts") or []
-        dom_list = [
-            {"concept": d.get("concept") or d.get("name") or "",
-             "strength": float(d.get("strength") or d.get("value") or 0.0)}
-            for d in dominant
-        ]
-        # 概念向量（全部激活概念，按强度降序）
-        cvec = concepts_info.get("concepts", {}) if isinstance(concepts_info, dict) else {}
-        cvec_dict = {k: float(v) for k, v in cvec.items() if float(v) > 0.05}
-        # 感受状态（6 维）
-        sent = sentience_info.get("sentiments", {}) if isinstance(sentience_info, dict) else {}
-        sent_dict = {k: float(v) for k, v in sent.items() if float(v) > 0.05}
-        # 模态时序
-        activation_order = concepts_info.get("activation_order", {}) if isinstance(concepts_info, dict) else {}
-        modal_dict = {k: float(v) for k, v in activation_order.items()}
-        # SNN 真实输出编码：JSON（机器可读，前端结构化渲染）
-        snn_output = {
-            "dominant_concepts": dom_list,
-            "concepts": cvec_dict,
-            "sentiments": sent_dict,
-            "modal_order": modal_dict,
-            "decision": decision or "chat",
-            "confidence": round(conf, 3),
-            "signal_id": cognition.signal_id,
-        }
-        reply_text = json.dumps(snn_output, ensure_ascii=False)
+        # 用户 2026-12-01：SNN 学会「意图→语块→字符」，回复要是正常交流文本。
+        # 优先从 cognition.actions 取 chat_reply 的 reason（语块真实文本），
+        # 这是 SNN 自己学会的回复，不再用 JSON 结构化字符。
+        lexeme_text = None
+        lexeme_id = None
+        for _a in (cognition.actions or []):
+            if _a.type == "chat_reply" and (_a.reason or _a.params.get("reply_text")):
+                lexeme_text = _a.reason or _a.params.get("reply_text")
+                lexeme_id = _a.params.get("lexeme_id")
+                break
+        if lexeme_text:
+            reply_text = lexeme_text
+        else:
+            mu = getattr(cognition, "memory_updates", {}) or {}
+            concepts_info = mu.get("concepts", {})
+            v2_info = mu.get("_v2", {})
+            sentience_info = mu.get("sentience", {})
+            # 主导概念
+            dominant = v2_info.get("dominant_concepts") or []
+            dom_list = [
+                {"concept": d.get("concept") or d.get("name") or "",
+                 "strength": float(d.get("strength") or d.get("value") or 0.0)}
+                for d in dominant
+            ]
+            # 概念向量（全部激活概念，按强度降序）
+            cvec = concepts_info.get("concepts", {}) if isinstance(concepts_info, dict) else {}
+            cvec_dict = {k: float(v) for k, v in cvec.items() if float(v) > 0.05}
+            # 感受状态（6 维）
+            sent = sentience_info.get("sentiments", {}) if isinstance(sentience_info, dict) else {}
+            sent_dict = {k: float(v) for k, v in sent.items() if float(v) > 0.05}
+            # 模态时序
+            activation_order = concepts_info.get("activation_order", {}) if isinstance(concepts_info, dict) else {}
+            modal_dict = {k: float(v) for k, v in activation_order.items()}
+            # SNN 真实输出编码：JSON（机器可读，前端结构化渲染）
+            snn_output = {
+                "dominant_concepts": dom_list,
+                "concepts": cvec_dict,
+                "sentiments": sent_dict,
+                "modal_order": modal_dict,
+                "decision": decision or "chat",
+                "confidence": round(conf, 3),
+                "signal_id": cognition.signal_id,
+            }
+            reply_text = json.dumps(snn_output, ensure_ascii=False)
     else:
         decision = None
         conf = 0.0

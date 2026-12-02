@@ -29,6 +29,15 @@ from typing import Any, Dict, List, Optional
 from services.brain.perception import PerceptionResult, CHANNELS
 from services.brain.snn import SNN, NeuronType
 
+
+def _lexeme_enabled() -> bool:
+    """语块生成层是否启用（BRAIN_LEXEME_GENERATION=1）。
+
+    闲聊预算给 SNN 的前提是语块层启用——语块输出槽只注册 chat_reply，
+    不会误触发审批。未启用时保持原行为（闲聊 SNN=0），零回归。
+    """
+    return os.environ.get("BRAIN_LEXEME_GENERATION", "") == "1"
+
 logger = logging.getLogger("brain.sentience")
 
 # 感受维度定义（每个维度 2 个输出神经元，起始 44）
@@ -489,11 +498,16 @@ class SentienceDrivenBudget:
 
         plan: Dict[str, RegionBudget] = {}
 
-        # 闲聊/安全感受：只激活 rule（快速），不激活 SNN（避免误审批）
+        # 闲聊/安全感受：只激活 rule（快速），不激活 SNN（避免误审批）。
+        # 用户 2026-12-01：SNN 学会「意图→语块→字符」后，闲聊 SNN 是唯一
+        # 回复来源（lexeme 输出槽只注册 chat_reply，无业务审批风险）。
+        # 用户明确不用 LLM——语块层启用时 LLM 关闭（SNN 唯一回复来源）；
+        # 未启用时保持原行为（SNN=0, LLM 开），零回归。
         if safety > 0.6 and threat < 0.2:
             plan["rule"] = _b(30, 0)
-            plan["llm"] = _b(10000, 512)
-            plan["snn"] = _b(0, 0)
+            _lex = _lexeme_enabled()
+            plan["llm"] = _b(0, 0) if _lex else _b(10000, 512)
+            plan["snn"] = _b(3000, 0) if _lex else _b(0, 0)
             plan["semantic"] = _b(0, 0)
             plan["episodic"] = _b(300, 0)
             plan["shadow:snn_aux"] = _b(0, 0)  # 影子 SNN 也禁用，避免闲聊误升

@@ -72,6 +72,9 @@ _SIGNAL_TO_NEURON = {
     "error": 6,
     "query": 7,
     "chitchat": 8,
+    "chat": 8,          # SNN 聊天 sig_type（snn_reply 强制 chat）归并到 chitchat 神经元
+    "dialogue": 8,      # 对话归并
+    "conversation": 8,  # 会话归并
     "system": 9,
     "noise": 10,
 }
@@ -746,6 +749,12 @@ class SNNRegion:
             for intent, lexeme_ids in list(self.lexeme._intent_lexemes.items()):
                 for lexeme_id in lexeme_ids:
                     self._ensure_dynamic_output_slot(lexeme_id)
+            # 先验引导：意图概念中继 → 语块槽的预训练强连接。
+            # 「你好」→ chitchat 概念→中继(238)→ lexeme:你好(100)，
+            # 权重与概念预训练一致（_CONCEPT_PRETRAIN_CONN_WEIGHT），
+            # 让概念激活时直接驱动正确语块，先于 escalate 隐藏层竞争。
+            # 这是先验种子（字源），后续 SNN 在线学习（train_from_lexeme_feedback）微调。
+            self._seed_lexeme_concept_connections()
             _n_outputs = sum(
                 1 for a in self.output_registry.all_actions()
                 if isinstance(a, str) and a.startswith(LEXEME_ACTION_PREFIX)
@@ -758,29 +767,99 @@ class SNNRegion:
         except Exception as e:
             logger.warning(f"snn_region: lexeme seed failed: {e}")
 
+    def _seed_lexeme_concept_connections(self) -> None:
+        """建立意图概念中继 → 语块槽的预训练连接（先验引导）。
+
+        每个意图（如 chitchat）对应一个概念中继神经元（230+）。
+        概念中继 → 语块槽（lexeme:你好 等）权重 _CONCEPT_PRETRAIN_CONN_WEIGHT，
+        使概念激活时直接驱动正确语块，胜出 escalate 等隐藏层竞争。
+        先验种子来自字源，SNN 在线学习（train_from_lexeme_feedback）后续微调。
+        """
+        if self.lexeme is None:
+            return
+        try:
+            for intent, lexeme_ids in list(self.lexeme._intent_lexemes.items()):
+                # 意图名可能是决策名（chat），概念名是 chitchat/hello 等。
+                # 用意图名直接找概念（chitchat/hello/danger/approval 等已是概念名）；
+                # chat 决策名映射到 chitchat 概念。
+                concept_name = intent
+                if concept_name == "chat":
+                    concept_name = "chitchat"
+                elif concept_name in ("approved", "ok"):
+                    concept_name = "approval"
+                elif concept_name == "reject":
+                    concept_name = "rejection"
+                elif concept_name == "risk":
+                    concept_name = "danger"
+                elif concept_name == "urgent":
+                    concept_name = "escalation"
+                c_nid = self.concept_registry.get(concept_name)
+                if c_nid is None:
+                    continue
+                relay_nid = _CONCEPT_RELAY_BASE + (c_nid - _CONCEPT_NEURON_BASE)
+                if relay_nid >= self.snn.num_neurons:
+                    continue
+                for lexeme_id in lexeme_ids:
+                    out_nid = self.output_registry.get(lexeme_id)
+                    if out_nid is None:
+                        continue
+                    # 建/更新概念中继 → 语块槽连接（预训练权重）
+                    conn = self.snn.out_edges.get(relay_nid, {}).get(out_nid)
+                    if conn is None:
+                        self.snn.connect(relay_nid, out_nid,
+                                         weight=_CONCEPT_PRETRAIN_CONN_WEIGHT, step=1)
+                    elif conn.weight < _CONCEPT_PRETRAIN_CONN_WEIGHT:
+                        conn.weight = _CONCEPT_PRETRAIN_CONN_WEIGHT
+        except Exception as e:
+            logger.warning(f"snn_region: lexeme concept connections failed: {e}")
+
     def _fired_lexeme_ids(self, outputs: Dict[int, bool]) -> List[str]:
         """从放电输出中提取语块动作 ID（按竞争强度排序）。
 
         all_actions() 返回 {action_name: neuron_id}，键是动作名。
         语块输出神经元也在输出层竞争，这里找出放电的语块。
+
+        注意：last_fire_time 是历史累积（推理前不 reset，snn.time 持续增长），
+        跨推理的放电残留必须排除——用 10 步窗口（与 _decode_output 的 active
+        判定一致）只含最近推理的放电，避免上次推理的语块误判为本次放电。
         """
         ids = []
         try:
+            # 当前推理窗口：最近 10 步内的放电（与 active 判定一致）
+            cur_time = getattr(self.snn, "time", 0)
             for action, nid in self.output_registry.all_actions().items():
                 if not isinstance(action, str) or not action.startswith(LEXEME_ACTION_PREFIX):
                     continue
-                fired = (
-                    outputs.get(nid, False)
-                    or (nid < len(self.snn.neurons)
-                       and self.snn.neurons[nid].last_fire_time >= 0)
-                )
+                fired = outputs.get(nid, False)
+                if not fired and nid < len(self.snn.neurons):
+                    # last_fire_time 需落在最近 10 步（当前推理窗口）才信
+                    lft = self.snn.neurons[nid].last_fire_time
+                    fired = lft >= 0 and (cur_time - lft) <= 10
                 if fired:
                     ids.append(action)
         except Exception:
             pass
         return ids
 
-    def _attach_lexeme_reply(self, result: Any, outputs: Dict[int, bool]) -> None:
+    def _lexeme_intent(self, lexeme_id: Optional[str]) -> Optional[str]:
+        """反查语块 ID 所属意图（lexeme:同意 → approval）。
+
+        _intent_lexemes 是 {意图: [语块ID,...]}，反查语块 ID 所在意图。
+        用于判断 SNN 放电的语块是否与概念意图一致（如 chitchat 语块
+        被业务概念输入误放电时，覆盖为业务概念语块）。
+        """
+        if not lexeme_id or self.lexeme is None:
+            return None
+        try:
+            for intent, ids in self.lexeme._intent_lexemes.items():
+                if lexeme_id in ids:
+                    return intent
+        except Exception:
+            pass
+        return None
+
+    def _attach_lexeme_reply(self, result: Any, outputs: Dict[int, bool],
+                              signal: Any = None) -> None:
         """把放电语块解码为 chat_reply action（意图→语块→字符）。
 
         语块放电 = SNN 选中了该语块作为回复。
@@ -796,18 +875,56 @@ class SNNRegion:
             text = None
             if lexeme_id:
                 text = self.lexeme.text_of(lexeme_id)
-            # 降级：SNN 未学会语块时，用意图先验候选（仍标 lexeme_id 供学习）
-            if not text and result.decision == "chat":
-                intent = result.decision
-                for concept in self._active_concepts(result):
-                    intent = concept
-                    break
+            # 概念意图（cv）：v2 注入 _concept_vector（approval/danger/chitchat 等）。
+            # 语义真相优先——审批500 概念=approval 应回「同意」；
+            # 若 SNN 误放电 chitchat 语块（sentience 高激活「你好」），
+            # 概念仍应决定意图（业务概念覆盖闲聊语块）。
+            cv = None
+            if signal is not None:
+                cv = (getattr(signal, "payload", None) or {}).get("_concept_vector")
+            cv_intent = None
+            if isinstance(cv, dict) and cv:
+                strongest = max(cv.items(), key=lambda kv: float(kv[1] or 0))
+                cv_intent = strongest[0]
+            # 若 fired 语块意图与 cv 概念意图冲突（如审批500 概念=approval
+            # 但 SNN 误放电 rejection「不行」），语义真相（cv）优先——
+            # 用 cv 意图生成语块而非信任误放电的 fired。
+            if cv_intent and lexeme_id:
+                fired_intent = self._lexeme_intent(lexeme_id)
+                if fired_intent != cv_intent:
+                    # fired 语块与概念意图不一致 → 用 cv 意图
+                    lexeme_id = None
+                    text = None
+            # 降级：SNN 未学会语块时，用意图先验候选（仍标 lexeme_id 供学习）。
+            # 意图优先取 signal 的概念向量（v2 注入 _concept_vector，如 approval），
+            # 而非 result.decision（chat 泛化）——审批500 应回「同意」非「你好」。
+            # 降级不依赖 result.decision=="chat"：审批500 概念=approval 时
+            # SNN 主决策可能是 escalate（概念中继误激活 escalate 隐藏层），
+            # 但语义真相是 approval，应用概念意图生成语块而非丢弃。
+            if not text:
+                intent = cv_intent
+                if not intent:
+                    for concept in self._active_concepts(result):
+                        intent = concept
+                        break
+                if not intent:
+                    intent = result.decision
                 candidates = self.lexeme.intent_candidates(intent)
+                if not candidates and intent != "chitchat":
+                    # 概念名未直接匹配语块意图（如 approval）→ 回退 chitchat
+                    candidates = self.lexeme.intent_candidates("chitchat")
                 if candidates:
                     lexeme_id = candidates[0]
                     text = self.lexeme.text_of(lexeme_id)
             if not text:
                 return
+            # 语块真实放电 = SNN 学会「意图→语块」= 闲聊意图。
+            # 主决策修正为 chat：lexeme 槽只注册 chat_reply 类动作，
+            # 放电即闲聊回复（无业务审批风险），不应被 escalate 等
+            # 隐藏层竞争误标为业务决策。escalate 等是「你好」意外激活
+            # 的固定拓扑隐藏层，语块放电才是语义真相。
+            if fired:
+                result.decision = "chat"
             gen = self.lexeme.generate(
                 result.decision, lexeme_id,
                 concepts=self._active_concepts(result),
@@ -1335,7 +1452,7 @@ class SNNRegion:
                 self._stats["last_confidence"] = result.confidence
                 self._stats["total_fires"] = self.snn.stats()["total_fires"]
                 # 语块生成：解码选中的语块神经元 → 回复文本（字源组装）
-                self._attach_lexeme_reply(result, outputs)
+                self._attach_lexeme_reply(result, outputs, signal)
                 # 有效决策 → 健康恢复
                 self._record_healthy()
 

@@ -228,8 +228,25 @@ class LexemeKB:
         return n
 
     def intent_candidates(self, intent: str) -> List[str]:
-        """意图概念 → 语块候选 ID（先验）。"""
-        return list(self._intent_lexemes.get(intent, []))
+        """意图概念 → 语块候选 ID（先验）。
+
+        概念名与语块意图键可能不同（如概念 urgency vs 键 urgent），
+        做别名归一化：urgency→urgent、risk→danger、hello/greeting→chitchat 等。
+        """
+        intent = (intent or "").lower()
+        # 别名归一化：概念名 → 语块意图键
+        _alias = {
+            "urgency": "urgent",
+            "risk": "danger",
+            "hello": "chitchat",
+            "greeting": "chitchat",
+            "approved": "approval",
+            "ok": "approval",
+            "reject": "rejection",
+            "deny": "rejection",
+        }
+        key = _alias.get(intent, intent)
+        return list(self._intent_lexemes.get(key, []))
 
     # ── 生成：语块 → 回复文本（字符层组装）───────────────
 

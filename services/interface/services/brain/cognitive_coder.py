@@ -1099,7 +1099,10 @@ def _text_to_concepts(text: str) -> Dict[str, float]:
         concepts["escalation"] = 0.8
     if any(k in t for k in ("?", "？", "查询", "请问", "query", "how", "where", "when")):
         concepts["query"] = 0.7
-    if any(k in t for k in ("hello", "hi", "你好", "哈哈", "呵呵", "nice", "great")):
+    if any(k in t for k in ("hello", "hi", "你好", "哈哈", "呵呵", "nice", "great",
+                           "早上好", "早安", "上午好", "下午好", "晚上好", "晚安",
+                           "在吗", "在嘛", "哈喽", "哈啰", "你好呀", "嗨",
+                           "谢谢", "感谢", "多谢", "拜拜", "再见", "嗯嗯", "好的")):
         concepts["chitchat"] = 0.7
 
     return concepts

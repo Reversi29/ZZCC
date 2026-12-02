@@ -172,6 +172,22 @@ class ReasoningEngineV2:
                 logger.warning("v2: sentiment budget failed, fallback v1: %s", str(e))
                 plan = None
 
+        # 用户 2026-12-01：SNN 学会「意图→语块→字符」后，聊天回复由 SNN
+        # lexeme 唯一生成（语块输出槽只注册 chat_reply，无业务审批风险）。
+        # 用户明确不用 LLM——chitchat/chat 类型强制 LLM 关闭，SNN 是唯一回复
+        # 来源（否则 session 历史会激活 LLM 生成模板覆盖 SNN 语块）。
+        try:
+            _intent_now = enhanced_context.get("intent", "")
+            if _intent_now in ("chitchat", "chat", "dialogue", "conversation"):
+                if plan is None:
+                    from services.brain.compute_budget import RegionBudget as _RB
+                    plan = {"llm": _RB(time_ms=0, tokens=0, allowed=False)}
+                elif isinstance(plan, dict) and "llm" in plan:
+                    from services.brain.compute_budget import RegionBudget as _RB
+                    plan["llm"] = _RB(time_ms=0, tokens=0, allowed=False)
+        except Exception as e:
+            logger.warning("v2: disable llm for chitchat failed: %s", str(e))
+
         # ── 6. 调用 v1 引擎的协调器（带 v2 context） ──
         # v1.reason() 内部会重新分配意图预算，这里直接调 coordinator
         # 概念向量注入 signal.payload，供主 SNN 连续通道读取

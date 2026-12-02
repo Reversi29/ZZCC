@@ -105,11 +105,18 @@ class InputRegistry:
         """持久化映射。"""
         try:
             os.makedirs(os.path.dirname(self.registry_path), exist_ok=True)
+            # 合并写：三个 registry 共享同一文件，保留其他 registry 键。
+            existing = {}
+            if os.path.exists(self.registry_path):
+                try:
+                    with open(self.registry_path, "r", encoding="utf-8") as f:
+                        existing = json.load(f)
+                except Exception:
+                    existing = {}
+            existing["input_types"] = self._type_to_neuron
+            existing["next_input_slot"] = self._next_slot
             with open(self.registry_path, "w", encoding="utf-8") as f:
-                json.dump({
-                    "input_types": self._type_to_neuron,
-                    "next_input_slot": self._next_slot,
-                }, f, ensure_ascii=False, indent=2)
+                json.dump(existing, f, ensure_ascii=False, indent=2)
         except Exception as e:
             logger.warning(f"neuro_registry: save failed ({e})")
 
@@ -186,11 +193,20 @@ class OutputRegistry:
     def _save(self):
         try:
             os.makedirs(os.path.dirname(self.registry_path), exist_ok=True)
+            # 合并写：三个 registry（Input/Output/Concept）共享同一文件，
+            # 各自 _save 若只写自己的键会覆盖其他 registry 的键。
+            # 先读现有文件合并，保留其他 registry 的数据。
+            existing = {}
+            if os.path.exists(self.registry_path):
+                try:
+                    with open(self.registry_path, "r", encoding="utf-8") as f:
+                        existing = json.load(f)
+                except Exception:
+                    existing = {}
+            existing["output_actions"] = self._action_to_neuron
+            existing["next_output_slot"] = self._next_slot
             with open(self.registry_path, "w", encoding="utf-8") as f:
-                json.dump({
-                    "output_actions": self._action_to_neuron,
-                    "next_output_slot": self._next_slot,
-                }, f, ensure_ascii=False, indent=2)
+                json.dump(existing, f, ensure_ascii=False, indent=2)
         except Exception as e:
             logger.warning(f"neuro_registry: output save failed ({e})")
 
@@ -342,11 +358,18 @@ class ConceptRegistry:
     def _save(self):
         try:
             os.makedirs(os.path.dirname(self.registry_path), exist_ok=True)
+            # 合并写：三个 registry 共享同一文件，保留其他 registry 键。
+            existing = {}
+            if os.path.exists(self.registry_path):
+                try:
+                    with open(self.registry_path, "r", encoding="utf-8") as f:
+                        existing = json.load(f)
+                except Exception:
+                    existing = {}
+            existing["concept_slots"] = self._concept_to_neuron
+            existing["next_concept_slot"] = self._next_slot
             with open(self.registry_path, "w", encoding="utf-8") as f:
-                json.dump({
-                    "concept_slots": self._concept_to_neuron,
-                    "next_concept_slot": self._next_slot,
-                }, f, ensure_ascii=False, indent=2)
+                json.dump(existing, f, ensure_ascii=False, indent=2)
         except Exception as e:
             logger.warning(f"neuro_registry: concept save failed ({e})")
 
