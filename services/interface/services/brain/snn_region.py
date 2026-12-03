@@ -813,11 +813,18 @@ class SNNRegion:
         except Exception as e:
             logger.warning(f"snn_region: lexeme concept connections failed: {e}")
 
-    def _fired_lexeme_ids(self, outputs: Dict[int, bool]) -> List[str]:
+    def _fired_lexeme_ids(self, outputs: Dict[int, bool],
+                           intent: Optional[str] = None) -> List[str]:
         """从放电输出中提取语块动作 ID（按竞争强度排序）。
 
         all_actions() 返回 {action_name: neuron_id}，键是动作名。
         语块输出神经元也在输出层竞争，这里找出放电的语块。
+
+        intent 过滤：只保留该意图（概念）对应的语块槽。
+        语义真相（cv_intent）应决定语块候选——danger 输入不应被
+        approval/escalation/query 中继的语块槽劫持（全网络竞争分
+        排序会把其他意图语块排前）。传 cv_intent 后只竞争本意图
+        语块，保证 SNN 输出与概念意图一致。
 
         注意：last_fire_time 是历史累积（推理前不 reset，snn.time 持续增长），
         跨推理的放电残留必须排除——用 10 步窗口（与 _decode_output 的 active
@@ -827,16 +834,42 @@ class SNNRegion:
         try:
             # 当前推理窗口：最近 10 步内的放电（与 active 判定一致）
             cur_time = getattr(self.snn, "time", 0)
+            # 竞争强度排序：概念中继（230+）→语块槽的连接权重×drive 分
+            # 短语槽（学习后 2.2）应胜单字槽（1.96），但 all_actions 迭代
+            # 顺序是注册序（单字先注册），不排序会取到单字。
+            # 这里按 _decode_output 同款 drive 逻辑计算竞争分，降序取最强。
+            # intent 过滤：只保留该意图的语块槽（cv_intent 语义真相）。
+            intent_lexemes = None
+            if intent and self.lexeme is not None:
+                intent_lexemes = set(self.lexeme._intent_lexemes.get(intent, []))
+            fired_with_score = []
             for action, nid in self.output_registry.all_actions().items():
                 if not isinstance(action, str) or not action.startswith(LEXEME_ACTION_PREFIX):
                     continue
+                # intent 过滤：只保留该意图的语块槽
+                if intent_lexemes is not None and action not in intent_lexemes:
+                    continue
                 fired = outputs.get(nid, False)
                 if not fired and nid < len(self.snn.neurons):
-                    # last_fire_time 需落在最近 10 步（当前推理窗口）才信
                     lft = self.snn.neurons[nid].last_fire_time
                     fired = lft >= 0 and (cur_time - lft) <= 10
-                if fired:
-                    ids.append(action)
+                if not fired:
+                    continue
+                # 竞争强度：概念中继（230+）前驱的驱动分（权重×drive）
+                score = 0.0
+                for src_nid, conns in self.snn.out_edges.items():
+                    conn = conns.get(nid)
+                    if conn is None:
+                        continue
+                    if src_nid >= _CONCEPT_RELAY_BASE:
+                        drive = 2.0 * _CONCEPT_DRIVE_BOOST
+                        if conn.weight > _CONCEPT_PRETRAIN_CONN_WEIGHT:
+                            drive *= _CONCEPT_LEARNED_DRIVE_BONUS
+                        score += conn.weight * drive
+                fired_with_score.append((score, action))
+            # 降序：竞争强度最高的语块优先（同分按 action 名稳定排序）
+            fired_with_score.sort(key=lambda t: (-t[0], t[1]))
+            ids = [action for _, action in fired_with_score]
         except Exception:
             pass
         return ids
@@ -869,29 +902,47 @@ class SNNRegion:
         if self.lexeme is None or result is None:
             return
         try:
-            # 优先：SNN 真实放电的语块
-            fired = self._fired_lexeme_ids(outputs)
-            lexeme_id = fired[0] if fired else None
-            text = None
-            if lexeme_id:
-                text = self.lexeme.text_of(lexeme_id)
             # 概念意图（cv）：v2 注入 _concept_vector（approval/danger/chitchat 等）。
             # 语义真相优先——审批500 概念=approval 应回「同意」；
             # 若 SNN 误放电 chitchat 语块（sentience 高激活「你好」），
             # 概念仍应决定意图（业务概念覆盖闲聊语块）。
+            # 先算 cv_intent（在 _fired_lexeme_ids 前），用于 intent 过滤：
+            # 只竞争当前意图语块（danger 输入不应被 approval 语块劫持）。
             cv = None
             if signal is not None:
                 cv = (getattr(signal, "payload", None) or {}).get("_concept_vector")
             cv_intent = None
             if isinstance(cv, dict) and cv:
-                strongest = max(cv.items(), key=lambda kv: float(kv[1] or 0))
+                # 业务概念优先：urgency/chitchat 是抽象（可多个），
+                # escalation/approval/danger/rejection/query/novelty 是
+                # 业务动作（应决定语块）。紧急输入 cv={urgency:1, escalation:1}
+                # 应选 escalation（业务）而非 urgency（抽象）。
+                _BIZ_PRIORITY = ("escalation", "approval", "danger",
+                                 "rejection", "query", "novelty")
+                biz = [(k, float(v or 0)) for k, v in cv.items()
+                       if k in _BIZ_PRIORITY]
+                if biz:
+                    strongest = max(biz, key=lambda kv: kv[1])
+                else:
+                    strongest = max(cv.items(), key=lambda kv: float(kv[1] or 0))
                 cv_intent = strongest[0]
+            # 优先：SNN 真实放电的语块（按 cv_intent 过滤竞争）
+            fired = self._fired_lexeme_ids(outputs, cv_intent)
+            lexeme_id = fired[0] if fired else None
+            text = None
+            if lexeme_id:
+                text = self.lexeme.text_of(lexeme_id)
             # 若 fired 语块意图与 cv 概念意图冲突（如审批500 概念=approval
             # 但 SNN 误放电 rejection「不行」），语义真相（cv）优先——
             # 用 cv 意图生成语块而非信任误放电的 fired。
             if cv_intent and lexeme_id:
-                fired_intent = self._lexeme_intent(lexeme_id)
-                if fired_intent != cv_intent:
+                # 冲突检查：fired 语块是否属于 cv_intent 意图集。
+                # 用集合判断（_intent_lexemes[cv_intent]）而非 _lexeme_intent
+                # 首个匹配——你好呀在 chat/chitchat/greeting 多键注册，
+                # _lexeme_intent 返回首个（chat）会误判与 cv_intent(chitchat)
+                # 冲突 → 降级取单字。集合判断：fired 在 chitchat 集即一致。
+                intent_lexemes = set(self.lexeme._intent_lexemes.get(cv_intent, []))
+                if lexeme_id not in intent_lexemes:
                     # fired 语块与概念意图不一致 → 用 cv 意图
                     lexeme_id = None
                     text = None
