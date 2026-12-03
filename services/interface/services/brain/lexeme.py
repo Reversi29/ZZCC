@@ -209,8 +209,8 @@ class LexemeKB:
         "risk": ["风险", "注意"],
         "escalation": ["升级", "转交"],
         "urgent": ["紧急", "快"],
-        "query": ["什么", "如何"],
-        "novelty": ["新", "什么"],
+        "query": ["什么", "如何", "怎么", "多少", "几点", "哪里", "为什么"],
+        "novelty": ["新", "方案", "建议"],
     }
 
     def seed_intent_lexemes(self) -> int:

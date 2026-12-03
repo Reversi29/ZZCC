@@ -1211,6 +1211,13 @@ class SNNRegion:
                 dec = self._decision_for_output(out_nid)
                 if dec is None or dec == target_decision:
                     continue  # 目标决策保留，非目标才抑制
+                # P0 修复：跳过语块槽（lexeme:xxx）。语块槽是聊天回复生成
+                # 通道（chat_reply），不是业务决策输出——被 off-target 抑制
+                # 压到 0.05 会让 query 概念无法在 SNN 内部驱动正确语块，
+                # 只能靠降级兜底。语块槽应保留预训练权重，让意图→语块
+                # 在神经竞争层真实胜出（用户要求 SNN 自己学）。
+                if isinstance(dec, str) and dec.startswith(LEXEME_ACTION_PREFIX):
+                    continue
                 conn = self.snn.out_edges.get(relay_nid, {}).get(out_nid)
                 if conn is not None:
                     # 削弱误导连接（权重×0.3，不低于下限），不删除保留可塑性

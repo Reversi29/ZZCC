@@ -175,6 +175,8 @@ TEXT_FEATURES = [
     "rejection_marker",# 拒绝标记（拒绝/驳回）
     "greeting_marker", # 问候标记（hello/hi/你好）
     "apple_marker",    # 苹果标记（apple/苹果）
+    "novelty_marker",  # 新颖标记（新/方案/建议/想法）
+    "escalation_marker",# 升级标记（上报/升级/转交/处理）
 ]
 
 # 概念的先验特征（规则式初始化用，Phase 2 可被 SNN 学习替代）
@@ -208,6 +210,8 @@ _TEXT_CONCEPT_PRIOR = {
     "query": ["query_marker"],
     "chitchat": ["greeting_marker"],
     "apple": ["apple_marker"],
+    "novelty": ["novelty_marker"],
+    "escalation": ["escalation_marker"],
 }
 
 
@@ -1099,6 +1103,27 @@ def _text_to_concepts(text: str) -> Dict[str, float]:
         concepts["escalation"] = 0.8
     if any(k in t for k in ("?", "？", "查询", "请问", "query", "how", "where", "when")):
         concepts["query"] = 0.7
+    # P0 意图分类泛化（2026-12-03）：业务/查询类意图词，避免落入 chitchat。
+    # 关键：这些词让 SNN 从文本自分类意图（非强制 chitchat）。
+    # query 类：天气/进度/流程/怎么/为什么/什么/多少/何时/哪里/如何/汇报
+    if any(k in t for k in ("天气", "气温", "温度", "预报", "weather", "temperature",
+                            "进度", "进展", "progress", "status", "流程", "步骤",
+                            "怎么", "怎样", "如何", "什么", "多少", "几点",
+                            "何时", "什么时候", "哪里", "哪", "为什么", "原因",
+                            "汇报", "报告", "总结", "summary", "report", "list")):
+        concepts["query"] = max(concepts.get("query", 0.0), 0.7)
+    # novelty 类：新/方案/想法/建议/介绍（信息增量）
+    if any(k in t for k in ("新", "方案", "建议", "想法", "介绍", "计划",
+                            "new", "plan", "suggest", "proposal", "idea")):
+        concepts["novelty"] = 0.75
+    # escalation 类：上报/升级/紧急/转交/处理
+    if any(k in t for k in ("上报", "升级", "转交", "处理", "跟进", "尽快",
+                            "尽快处理", "escalate", "handoff")):
+        concepts["escalation"] = max(concepts.get("escalation", 0.0), 0.8)
+    # rejection 类：不喜欢/不同意/反对/无法/不行
+    if any(k in t for k in ("不喜欢", "不同意", "反对", "不赞同", "无法",
+                            "不能", "不行", "拒绝", "reject", "dislike")):
+        concepts["rejection"] = max(concepts.get("rejection", 0.0), 0.8)
     if any(k in t for k in ("hello", "hi", "你好", "哈哈", "呵呵", "nice", "great",
                            "早上好", "早安", "上午好", "下午好", "晚上好", "晚安",
                            "在吗", "在嘛", "哈喽", "哈啰", "你好呀", "嗨",
@@ -1132,6 +1157,20 @@ def _text_to_features(text: str) -> Dict[str, float]:
         feats["greeting_marker"] = 0.7
     if any(k in t for k in ("苹果", "apple")):
         feats["apple_marker"] = 0.9
+    # P0 意图分类泛化：低层特征，供 SNN 学习新意图（query/novelty/escalation）
+    if any(k in t for k in ("天气", "气温", "温度", "预报", "weather", "temperature",
+                            "进度", "进展", "progress", "status", "流程", "步骤",
+                            "怎么", "怎样", "如何", "什么", "多少", "几点",
+                            "何时", "什么时候", "哪里", "为什么", "原因",
+                            "汇报", "报告", "总结", "summary", "report")):
+        feats["query_marker"] = max(feats.get("query_marker", 0.0), 0.7)
+    if any(k in t for k in ("新", "方案", "建议", "想法", "介绍", "计划",
+                            "new", "plan", "suggest", "proposal", "idea")):
+        feats["novelty_marker"] = 0.75
+    if any(k in t for k in ("上报", "升级", "转交", "处理", "跟进", "尽快", "escalate")):
+        feats["escalation_marker"] = 0.8
+    if any(k in t for k in ("不喜欢", "不同意", "反对", "不赞同", "无法", "不能", "不行", "dislike")):
+        feats["rejection_marker"] = max(feats.get("rejection_marker", 0.0), 0.8)
     # 数值存在（金额/数量）
     import re
     if re.search(r"\d", text):
