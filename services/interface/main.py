@@ -305,8 +305,19 @@ def create_app() -> FastAPI:
         # /admin 必须在 SPA fallback 之前挂载，否则被 /{full_path:path} 拦截
         _admin_dir = os.environ.get("ZZCC_ADMIN_DIR", "/app/admin")
         if os.path.isdir(_admin_dir):
+            # 挂载管理平台静态目录到 /admin/
             app.mount("/admin", StaticFiles(directory=_admin_dir, html=True), name="admin")
             _log.info(f"管理平台已挂载: {_admin_dir} -> /admin")
+
+            # FastAPI mount("/admin") 只匹配 /admin/*，不匹配 /admin（无尾斜杠）——
+            # 否则 /admin 落入 SPA fallback 返回 Flutter index.html（用户反馈
+            # 2026-12-03：管理平台交互界面消失）。加精确路由重定向到 /admin/。
+            from starlette.responses import RedirectResponse
+
+            @app.get("/admin", include_in_schema=False)
+            async def admin_root_redirect():
+                return RedirectResponse(url="/admin/", status_code=307)
+            _log.info("管理平台 /admin 无斜杠重定向已注册 -> /admin/")
 
         # 静态资源用 no-cache：浏览器每次重新验证（If-Modified-Since/ETag），
         # 构建产物更新后自动拉新，避免启发式缓存导致用户看到旧 JS。
