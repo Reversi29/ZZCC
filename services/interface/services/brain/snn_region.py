@@ -1088,6 +1088,11 @@ class SNNRegion:
             # P3 概念预训练种子：新概念首次出现即预置目标输出连接，
             # 让概念第一次就能引导正确决策方向（而非依赖反馈积累）。
             self._apply_pretrain_seed(concept, relay_nid)
+            # P1 开放集语块：新概念（无 _intent_lexemes 种子）自动建立
+            # 概念中继→语块槽连接。语块从概念名派生（lexeme:<concept>），
+            # 让任何开放集概念首次激活即有自己的回复语块（SNN 自己学，
+            # 非外部 LLM）。已有意图概念（query/approval 等）复用种子。
+            self._ensure_concept_lexeme_connection(concept, relay_nid)
             # need_info 污染治理：所有概念中继统一削弱→need_info 误导连接。
             # 概念是语义记忆直接激活，不应驱动"信息请求"输出（need_info
             # 是信息不足而非业务结论）。历史反馈可能强化概念中继→need_info
@@ -1101,6 +1106,49 @@ class SNNRegion:
         except Exception as e:
             logger.warning(f"snn_region: concept channel failed for '{concept}': {e}")
             return None
+
+    def _ensure_concept_lexeme_connection(self, concept: str, relay_nid: int) -> None:
+        """开放集概念 → 语块槽连接（P1）。
+
+        新概念（无 _intent_lexemes 种子）首次激活时，自动建立
+        概念中继→语块槽连接，语块从概念名派生（lexeme:<concept>）。
+        让任何开放集概念首次出现即有自己的回复语块（SNN 自己学，
+        非外部 LLM）。已有意图概念（query/approval 等）复用种子。
+
+        语义：概念是 SNN 认知的"语义单元"，语块是"字符表达"。
+        新概念首次激活时，概念名是最自然的第一个语块候选——
+        之后 SNN 在线学习（train_from_lexeme_feedback）微调选择。
+        """
+        if self.lexeme is None or not concept:
+            return
+        try:
+            # 已有意图概念（_intent_lexemes 有种子）→ 复用种子（幂等）
+            if concept in self.lexeme._intent_lexemes:
+                self._seed_lexeme_concept_connections()
+                return
+            # 开放集新概念：注册概念名为语块（lexeme:<concept>）
+            lexeme_id = self.lexeme.register(concept, source="open_set_concept")
+            if lexeme_id is None:
+                return
+            # 确保语块输出槽存在（注册为 SNN 动态输出动作）
+            out_nid = self._ensure_dynamic_output_slot(lexeme_id)
+            if out_nid is None:
+                return
+            # 建立概念中继 → 语块槽连接（预训练权重）
+            conn = self.snn.out_edges.get(relay_nid, {}).get(out_nid)
+            if conn is None:
+                self.snn.connect(relay_nid, out_nid,
+                                 weight=_CONCEPT_PRETRAIN_CONN_WEIGHT, step=1)
+            elif conn.weight < _CONCEPT_PRETRAIN_CONN_WEIGHT:
+                conn.weight = _CONCEPT_PRETRAIN_CONN_WEIGHT
+            # 登记到 _intent_lexemes（后续 seed 复用）
+            self.lexeme._intent_lexemes.setdefault(concept, []).append(lexeme_id)
+            self._auto_save()
+            logger.info(
+                f"snn_region: open-set concept '{concept}' → lexeme {lexeme_id} "
+                f"(relay {relay_nid}→{out_nid})")
+        except Exception as e:
+            logger.warning(f"snn_region: open-set concept lexeme failed for '{concept}': {e}")
 
     def _suppress_concept_need_info(self, relay_nid: int) -> None:
         """need_info 污染治理：削弱概念中继→need_info 误导连接。

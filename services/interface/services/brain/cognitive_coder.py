@@ -214,6 +214,16 @@ _TEXT_CONCEPT_PRIOR = {
     "escalation": ["escalation_marker"],
 }
 
+# P1 开放集领域业务名词：首次出现在文本时注册为开放集概念
+# （concept_registry），使 SNN 建立概念→语块连接。
+# 这些是 ZZCC OA 常见业务词，非穷尽——新词可继续追加。
+_OPEN_SET_BUSINESS_TERMS = (
+    "报销", "发票", "请款", "借款", "请假", "休假", "年假", "事假", "病假",
+    "库存", "采购", "订货", "补货", "请购", "预算", "合同", "审批",
+    "考勤", "打卡", "薪资", "工资", "绩效", "任务", "项目", "会议",
+    "公告", "通讯录", "日报", "周报", "纪要", "网盘", "表单", "流程",
+)
+
 
 # ── 模态专用 SNN 编码器 ──
 class ModalSNNEncoder:
@@ -1124,6 +1134,14 @@ def _text_to_concepts(text: str) -> Dict[str, float]:
     if any(k in t for k in ("不喜欢", "不同意", "反对", "不赞同", "无法",
                             "不能", "不行", "拒绝", "reject", "dislike")):
         concepts["rejection"] = max(concepts.get("rejection", 0.0), 0.8)
+    # P1 开放集业务名词：常见业务词映射到意图（报销/请假→approval，
+    # 库存/采购→query）。这些词让 SNN 从文本识别业务意图，非落空。
+    if any(k in t for k in ("报销", "发票", "请款", "报销单", "借款", "reimburse",
+                            "请假", "休假", "年假", "事假", "病假", "leave")):
+        concepts["approval"] = max(concepts.get("approval", 0.0), 0.75)
+    if any(k in t for k in ("库存", "采购", "订货", "补货", "仓库", "inventory",
+                            "采购单", "请购", "stock")):
+        concepts["query"] = max(concepts.get("query", 0.0), 0.7)
     if any(k in t for k in ("hello", "hi", "你好", "哈哈", "呵呵", "nice", "great",
                            "早上好", "早安", "上午好", "下午好", "晚上好", "晚安",
                            "在吗", "在嘛", "哈喽", "哈啰", "你好呀", "嗨",
@@ -1753,9 +1771,22 @@ class CognitiveCoder:
 
         先跑模块级关键词规则（固定概念），再检测 registry 中
         动态注册的概念名是否出现在文本（开放集）。
+
+        P1 开放集：领域业务名词（报销/请假/库存/采购等）首次出现
+        时注册为开放集概念（concept_registry），使 SNN 能建立
+        概念→语块连接（_ensure_concept_channel → _ensure_concept_lexeme_connection）。
         """
         concepts = _text_to_concepts(text)
         t = text.lower()
+        # P1 开放集领域名词：首次出现注册为概念（幂等），激活。
+        # 这些词让开放集概念进 registry，SNN 建立自己的语块。
+        for word in _OPEN_SET_BUSINESS_TERMS:
+            if word in t:
+                try:
+                    self.registry.register(word)
+                except Exception:
+                    pass
+                concepts.setdefault(word, max(concepts.get(word, 0.0), 0.75))
         # 动态注册概念：概念名/别名出现在文本 → 激活
         for name in self.registry.all():
             if name in concepts:
