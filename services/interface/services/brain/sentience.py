@@ -508,7 +508,9 @@ class SentienceDrivenBudget:
             _lex = _lexeme_enabled()
             plan["llm"] = _b(0, 0) if _lex else _b(10000, 512)
             plan["snn"] = _b(3000, 0) if _lex else _b(0, 0)
-            plan["semantic"] = _b(0, 0)
+            # 2026-12-05 海马体写回闭环打通后：闲聊也启用语义记忆检索，
+            # 让 SNN 聊天从图谱检索历史决策（best-effort enrichment，不干扰回复生成）。
+            plan["semantic"] = _b(800, 0)
             plan["episodic"] = _b(300, 0)
             plan["shadow:snn_aux"] = _b(0, 0)  # 影子 SNN 也禁用，避免闲聊误升
             return plan
