@@ -813,6 +813,69 @@ class SNNRegion:
         except Exception as e:
             logger.warning(f"snn_region: lexeme concept connections failed: {e}")
 
+    def consolidate_lexeme_connections(self, min_weight: float = None) -> dict:
+        """固化已学语块连接（EWC 保护），防灾难性遗忘。
+
+        2026-12-05：EWC 固化度 0.207 偏低（readiness joint 阶段），
+        已学语块（概念中继→语块槽权重超先验）可能被后续训练/结构
+        可塑性覆盖。此处对权重 > 先验的连接直接设 EWC importance = cap，
+        让学习乘数 _get_ewc_multiplier ≈ 1/(1+alpha*cap) 极低，冻结覆盖。
+
+        Args:
+            min_weight: 固化的最小权重阈值（默认 _CONCEPT_PRETRAIN_CONN_WEIGHT，
+                只固化已学习超先验的连接；传 None 用默认）
+
+        Returns:
+            固化统计 {intent, relay, slot, weight, importance}
+        """
+        if self.lexeme is None or not hasattr(self.snn, "_ewc_importance"):
+            return {"ok": False, "reason": "lexeme disabled or no ewc"}
+        threshold = min_weight if min_weight is not None else _CONCEPT_PRETRAIN_CONN_WEIGHT
+        cap = float(getattr(self.snn, "ewc_importance_cap", 10.0))
+        consolidated = []
+        for intent, lexeme_ids in list(self.lexeme._intent_lexemes.items()):
+            concept_name = intent
+            if concept_name == "chat":
+                concept_name = "chitchat"
+            elif concept_name in ("approved", "ok"):
+                concept_name = "approval"
+            elif concept_name == "reject":
+                concept_name = "rejection"
+            elif concept_name == "risk":
+                concept_name = "danger"
+            elif concept_name == "urgent":
+                concept_name = "escalation"
+            c_nid = self.concept_registry.get(concept_name)
+            if c_nid is None:
+                continue
+            relay_nid = _CONCEPT_RELAY_BASE + (c_nid - _CONCEPT_NEURON_BASE)
+            if relay_nid >= self.snn.num_neurons:
+                continue
+            for lexeme_id in lexeme_ids:
+                out_nid = self.output_registry.get(lexeme_id)
+                if out_nid is None:
+                    continue
+                conn = self.snn.out_edges.get(relay_nid, {}).get(out_nid)
+                if conn is None or conn.weight < threshold:
+                    continue
+                key = (relay_nid, out_nid)
+                self.snn._ewc_importance[key] = max(
+                    self.snn._ewc_importance.get(key, 0.0), cap
+                )
+                consolidated.append({
+                    "intent": intent,
+                    "relay": relay_nid,
+                    "slot": out_nid,
+                    "weight": round(conn.weight, 3),
+                    "importance": cap,
+                })
+        if consolidated:
+            logger.info(
+                f"snn_region: consolidated {len(consolidated)} lexeme connections "
+                f"(EWC importance={cap}, threshold={threshold})"
+            )
+        return {"ok": True, "consolidated": consolidated, "count": len(consolidated)}
+
     def _fired_lexeme_ids(self, outputs: Dict[int, bool],
                            intent: Optional[str] = None) -> List[str]:
         """从放电输出中提取语块动作 ID（按竞争强度排序）。
@@ -2295,6 +2358,12 @@ class SNNRegion:
 
     def save(self) -> bool:
         """手动保存。"""
+        # 2026-12-05：保存前固化已学语块连接（EWC 保护），防后续训练/结构
+        # 可塑性覆盖。consolidate 设 _ewc_importance，save 的 to_dict 会持久化。
+        try:
+            self.consolidate_lexeme_connections()
+        except Exception as e:
+            logger.warning(f"snn_region: consolidate before save failed: {e}")
         return self.snn.save(self.save_path)
 
     # ── 管理接口 ────────────────────────────────────────────
