@@ -1112,6 +1112,13 @@ async def snn_reply(
                 "reasoning": cognition.reasoning,
                 "actions": [a.to_dict() for a in cognition.actions],
             })
+            # 海马体写回闭环：SNN 聊天决策 → PG 情景/技能 + NebulaGraph 语义图谱。
+            # 2026-12-05 用户洞察："海马体部分功能基于知识图谱，SNN→图谱没打通"。
+            # 此前 snn_reply 只写 log_decision（PG），不调 broker.remember，
+            # 导致 SNN 聊天决策不沉淀为语义记忆。此处补写回（best-effort）。
+            await _broker.remember_signal_and_cognition(
+                db, signal.to_dict(), cognition.to_dict(), []
+            )
             await db.commit()
     except Exception as exc:
         _log.warning("snn_reply inference failed: %s", exc)
