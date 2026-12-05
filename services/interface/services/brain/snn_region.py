@@ -919,13 +919,27 @@ class SNNRegion:
                 # 应选 escalation（业务）而非 urgency（抽象）。
                 _BIZ_PRIORITY = ("escalation", "approval", "danger",
                                  "rejection", "query", "novelty")
-                biz = [(k, float(v or 0)) for k, v in cv.items()
-                       if k in _BIZ_PRIORITY]
-                if biz:
-                    strongest = max(biz, key=lambda kv: kv[1])
-                else:
-                    strongest = max(cv.items(), key=lambda kv: float(kv[1] or 0))
-                cv_intent = strongest[0]
+                # 标准意图概念白名单：只有这些能作 cv_intent。
+                # 业务名词概念（开放集：合同/项目/订单 等）是领域实体非意图——
+                # “这个合同要签吗” cv={合同:0.75} 若选合同 → 无语块 → escalate。
+                # 白名单外的概念（业务名词/开放集）不作 cv_intent，
+                # 回退全网络竞争（query 语块会自然胜出）。
+                _INTENT_CONCEPTS = _BIZ_PRIORITY + (
+                    "urgency", "chitchat", "hello", "greeting",
+                    "approval", "danger", "rejection", "query",
+                    "escalation", "novelty", "familiarity")
+                intent_cv = [(k, float(v or 0)) for k, v in cv.items()
+                             if k in _INTENT_CONCEPTS]
+                if intent_cv:
+                    # 业务概念优先，否则取最强意图概念
+                    biz = [(k, v) for k, v in intent_cv if k in _BIZ_PRIORITY]
+                    if biz:
+                        strongest = max(biz, key=lambda kv: kv[1])
+                    else:
+                        strongest = max(intent_cv, key=lambda kv: kv[1])
+                    cv_intent = strongest[0]
+                # else: cv 只有业务名词（无标准意图）→ cv_intent=None →
+                # 回退全网络竞争（_fired_lexeme_ids intent=None）
             # 优先：SNN 真实放电的语块（按 cv_intent 过滤竞争）
             fired = self._fired_lexeme_ids(outputs, cv_intent)
             lexeme_id = fired[0] if fired else None

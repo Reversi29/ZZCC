@@ -65,8 +65,8 @@ NEGATIVE_WORDS = {
     "reject", "deny", "alert", "危险", "问题", "缺失", "缺少", "不", "无",
 }
 UNCERTAIN_WORDS = {
-    "可能", "或许", "大概", "估计", "不确定", "待定", "需要", "可能", "unknown", "maybe",
-    "不确定", "pending", "likely", "consider", "建议",
+    "可能", "或许", "大概", "估计", "不确定", "待定", "unknown", "maybe",
+    "不确定", "pending", "likely", "consider",
 }
 URGENCY_MARKERS = {
     "紧急", "马上", "立即", "立刻", "尽快", "加急", "urgent", "asap", "now", "immediately",

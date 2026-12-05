@@ -1122,6 +1122,11 @@ def _text_to_concepts(text: str) -> Dict[str, float]:
                             "何时", "什么时候", "哪里", "哪", "为什么", "原因",
                             "汇报", "报告", "总结", "summary", "report", "list")):
         concepts["query"] = max(concepts.get("query", 0.0), 0.7)
+    # P3 回复质量：疑问评估句式（能报吗/合理吧/是否/能否）→ query。
+    # 不用裸"吗"（会误伤 chitchat "在吗"），用更精确的疑问评估标记。
+    if any(k in t for k in ("能否", "是否", "能报", "报吗", "合理", "可以吗",
+                            "行吗", "行不行", "好使吗", "能用吗", "能批", "批吗")):
+        concepts["query"] = max(concepts.get("query", 0.0), 0.7)
     # novelty 类：新/方案/想法/建议/介绍（信息增量）
     if any(k in t for k in ("新", "方案", "建议", "想法", "介绍", "计划",
                             "new", "plan", "suggest", "proposal", "idea")):
