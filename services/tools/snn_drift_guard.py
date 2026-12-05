@@ -61,6 +61,11 @@ PENALIZE_RATIO = 1.3
 # 基线快照的权重均值作为基准，低于基线均值×(1-WEIGHT_MEAN_DROP_RATIO)
 # 即判为漂移。这是网络自身状态的判据，不依赖 stats（被服务内存覆写）。
 WEIGHT_MEAN_DROP_RATIO = 0.25
+# 动态区边增长率观察阈值（2026-12-05）。
+# 动态区(40-199)边增长是开放集设计行为（训练 auto_create + dev 探索），
+# 非致命漂移——已降级为 warning 不触发恢复。但持续线性膨胀需观察：
+# 当前边数超基线×(1+EDGE_GROWTH_RATIO) 时提示（供趋势监控，不剪边）。
+EDGE_GROWTH_RATIO = 0.5
 
 
 def docker_exec(args, check=True):
@@ -138,6 +143,20 @@ class DriftReport:
         except Exception:
             return None
 
+    def baseline_edges(self):
+        """从基线快照读总边数，作为动态区边增长率的观察基准。
+
+        2026-12-05：动态区(40-199)边持续增长（2 天 +900），来源是训练
+        auto_create + dev 探索——开放集设计行为非致命，但持续膨胀需观察。
+        """
+        raw = read_file(BASELINE)
+        if not raw:
+            return None
+        try:
+            return len(json.loads(raw).get("edges", []))
+        except Exception:
+            return None
+
     def check(self):
         """用网络自身状态检测漂移，返回 True 表示健康。"""
         raw = read_file(NETWORK)
@@ -173,6 +192,18 @@ class DriftReport:
                 f"拓扑膨胀：{self.neurons} 神经元 "
                 f"(基线 {base} + 余量 {NEURON_GROWTH_TOLERANCE}，"
                 f"开放集设计行为，不触发恢复)")
+
+        # 2026-12-05 动态区边增长率观察：开放集边增长非致命，仅提示趋势。
+        # 关键语块已由 EWC 固化（consolidate_lexeme_connections），核心区冻结，
+        # 故不触发恢复；持续线性膨胀时提示人工审视训练强度。
+        base_e = self.baseline_edges()
+        if base_e and self.edges and \
+                self.edges > base_e * (1 + EDGE_GROWTH_RATIO):
+            self.warnings.append(
+                f"动态区边增长：{self.edges} 边 "
+                f"(基线 {base_e} × {1 + EDGE_GROWTH_RATIO} = "
+                f"{int(base_e * (1 + EDGE_GROWTH_RATIO))}，"
+                f"开放集设计行为，供趋势观察，不触发恢复)")
 
         # 漂移源 2：训练累积（预检 + eval 二次确认）
         # 原实现：training_count > MAX_TRAINING 即致命。但真实流量正常
