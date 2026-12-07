@@ -30,6 +30,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 
 # 容器路径：网络 + 基线快照放同一目录，便于原子替换
 CONTAINER = "nebula-interface"
@@ -84,8 +85,22 @@ def read_file(container_path):
 
 
 def write_file(container_path, content):
-    docker_exec(["sh", "-c",
-                f"cat > {container_path} <<'ZZCC_GUARD_EOF'\n{content}\nZZCC_GUARD_EOF"])
+    """写入容器内文件。
+
+    2026-12-07：原实现用 heredoc 塞进单个 `sh -c` 参数，受 ARG_MAX(~256KB)
+    限制——基线快照达 840KB 时报 `argument list too long`，退出码 1
+    （误导性：看起来像漂移）。改用 docker cp 上传本地临时文件，绕过 ARG_MAX。
+    """
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".json",
+                                     delete=False, encoding="utf-8") as f:
+        f.write(content)
+        local_path = f.name
+    try:
+        subprocess.run(["docker", "cp", local_path,
+                        f"{CONTAINER}:{container_path}"],
+                       capture_output=True, check=True)
+    finally:
+        os.unlink(local_path)
 
 
 def restart_service():
