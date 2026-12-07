@@ -2796,6 +2796,26 @@ class SNNRegion:
         """发育状态（/brain/dev/status）。"""
         return self.dev_driver.status()
 
+    def _load_shadow_compare_stats(self) -> tuple:
+        """读取 shadow region 的 agreement/disagreement 对比统计。
+
+        主 region 不积累对比统计（那些在 ShadowSNNRegion.reason 里累加），
+        导致主 readiness 的 teacher_aligned 结构性恒为 0.0。
+        从 shadow 的统计文件回退读取，让教师自主接管评分反映真实学生分歧。
+
+        返回 (agree, dis)。读取失败返回 (0, 0)——保持原"无样本=未对齐"语义。
+        """
+        try:
+            shadow_stats_path = os.path.join(
+                _default_brain_config_dir(), "snn_shadow_network_stats.json")
+            with open(shadow_stats_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            agree = float(data.get("agreement", 0))
+            dis = float(data.get("disagreement", 0))
+            return agree, dis
+        except Exception:
+            return 0.0, 0.0
+
     def readiness_score(self) -> dict:
         """自主接管 readiness 评分(0~1)。
 
@@ -2847,6 +2867,14 @@ class SNNRegion:
         # 分歧率高 → 学生还没学会教师判断;低 → 学生已吸收教师知识。
         agree = float(s.get("agreement", 0))
         dis = float(s.get("disagreement", 0))
+        # agreement/disagreement 只在 shadow region 的 _stats 里累加
+        # (ShadowSNNRegion.reason 写 self._stats)。主 region 自身不积累
+        # 对比统计 → 主 readiness 的 teacher_aligned 结构性恒为 0.0
+        # (权重 0.25 的最大单项永久归零)。回退读 shadow 对比统计，
+        # 让教师自主接管评分反映真实学生分歧。
+        # shadow 自身调用时已有值，不会触发回退。
+        if not (agree or dis):
+            agree, dis = self._load_shadow_compare_stats()
         total_comp = agree + dis
         if total_comp > 0:
             teacher_align = 1.0 - (dis / total_comp)
@@ -3194,13 +3222,40 @@ class ShadowSNNRegion(SNNRegion):
                 e["ewc"] = 0.0
             with open(shadow_path, "w", encoding="utf-8") as f:
                 _json.dump(shadow, f, ensure_ascii=False)
+            # 对比统计必须归零：派生前积累的 agreement/disagreement 是在
+            # 异源拓扑（276 神经元/257 边）下产生的假分歧，与派生后
+            # 的同源拓扑（4402+ 边）不可比。实测派生前 1128 一致/1346 分歧
+            # （54% 假分歧），派生后 8/8 全一致——同源后零分歧。
+            # 不重置会让历史假信号永久污染 teacher_aligned，
+            # 甚至用它跨过 0.35 阈值提前背书自主接管等级。
+            self._reset_shadow_compare_stats(shadow_path)
             logger.info(
                 "shadow: derived from main network (%d neurons / %d edges, "
-                "ewc_importance + theta_ref reset for student learning)",
+                "ewc_importance + theta_ref reset for student learning, "
+                "compare stats reset)",
                 len(shadow.get("neurons", [])), len(shadow.get("edges", [])),
             )
         except Exception as e:
             logger.warning("shadow: derive from main failed: %s", str(e))
+
+    @staticmethod
+    def _reset_shadow_compare_stats(shadow_path):
+        """派生时重置 shadow 对比统计（agreement/disagreement 等）。
+
+        旧统计是异源拓扑下产生的，保留会永久污染 teacher_aligned。
+        """
+        import json as _json
+        stats_path = shadow_path.replace(".json", "_stats.json")
+        try:
+            with open(stats_path, "r", encoding="utf-8") as f:
+                stats = _json.load(f)
+        except Exception:
+            return  # 无统计文件，无需重置
+        for k in ("agreement", "disagreement", "shadow_hits",
+                  "null_shadow_calls"):
+            stats[k] = 0
+        with open(stats_path, "w", encoding="utf-8") as f:
+            _json.dump(stats, f, ensure_ascii=False)
 
     def _perturb_network(self, amplitude: float = 0.15, n_extra_edges: int = 4):
         """对 shadow 网络进行异质化:权重扰动 + 随机新增连接。
