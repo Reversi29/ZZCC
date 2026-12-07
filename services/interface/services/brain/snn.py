@@ -1770,6 +1770,8 @@ class SNN:
 
         outputs: dict[int, bool] = {}
         boundary_detected = False
+        # 决策窗口内累积的放电神经元集（供 EWC 使用，见下）
+        _fired_this_window: set[int] = set()
         # 决策窗口：累积每个输出神经元在整个窗口（≤10 步）内的放电次数。
         # 单帧 outputs 只反映最后一帧，边界抖动/噪声会瞬间影响决策。
         # 用放电率（窗口内放电次数）做决策，单次放电视为噪声被平均掉，
@@ -1813,6 +1815,12 @@ class SNN:
             # 探索机制
             if active and self._explore(active):
                 boundary_detected = True
+            # EWC 累积集：本步放电的神经元必须立刻捕获——
+            # is_firing 只在放电的那一步为 True，下一步膜电位衰减后就 False。
+            # 若在循环结束后采样，信号已传播完，active 恒空 → EWC 永不累积
+            # （shadow ewc_count=0 的根因，主 SNN 的 2222 键全靠历史存量）。
+            if active:
+                _fired_this_window.update(active)
 
             # 如果输出已稳定，提前退出
             fired_outputs = [nid for nid, v in outputs.items() if v]
@@ -1821,8 +1829,11 @@ class SNN:
 
         # ── 微学习 ──
         # 1. 更新 EWC 重要性
-        active = self.get_active_neurons()
-        self._update_ewc_importance(set(active))
+        # 用整个决策窗口的累积放电集，而非循环结束后的单点采样。
+        # 单点采样是 bug：10 步内信号在 step 0-2 传播完，step 3 后
+        # is_firing 全 False，循环外 get_active_neurons() 恒返空集，
+        # _update_ewc_importance(set()) 只衰减不新增——EWC 从未靠推理累积。
+        self._update_ewc_importance(_fired_this_window)
 
         # 2. 如果有反馈,进行强化学习
         if expected_decision is not None:
