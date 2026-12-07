@@ -127,6 +127,53 @@ class Connection:
     # ewc: 固化重要性（0=完全可塑, 1=完全固化），移植突触默认高值防打穿。
     provenance: str = "native"
     ewc: float = 0.0
+    # ── 内禀可塑性参考（BCM 元可塑性，阶段 1）──
+    # 突触自己维护的"近期平均放电水平"慢变量，作为可塑性的参考水平。
+    # 生物对应：BCM 阈值的慢变量——突触不依赖外部算法，
+    # 从自身放电历史中涌现出"我有多重要"。
+    # fire_rate_ema: 放电率慢速平均（每步放电→拉向 1，不放电→按 tau 衰减）
+    # theta_ref: 可塑性参考阈值（fire_rate_ema 的再平均，更慢一层，防抖动）
+    # tau_ref: 时间常数（步），越大越慢越稳定
+    # _last_ref_t: 上次更新参考的时间戳（延迟衰减用，避免全图遍历）
+    fire_rate_ema: float = 0.0
+    theta_ref: float = 0.0
+    tau_ref: int = 200   # 收敛约 46 次推理；稳态上限≈0.5（衰减+阶跃的动态平衡点）
+    _last_ref_t: int = -1
+
+    def update_fire_reference(self, t: int, firing: bool = True) -> float:
+        """突触自己更新可塑性参考（BCM 元可塑性核心）。
+
+        延迟衰减：只在放电时碰该边，非放电步用时间差补偿衰减，
+        避免每步全图遍历（O(放电边数) 而非 O(全图边数)）。
+
+        物理含义：突触的"近期平均放电水平"。持续放电→拉向 1；
+        长期不放电→按 tau 衰减回 0。theta_ref 是其慢速再平均，
+        代表"这条突触的稳态活跃水平"——稳态高且稳定=重要。
+
+        Returns:
+            更新后的 fire_rate_ema
+        """
+        tau = max(1, self.tau_ref)
+        dt = max(0, t - self._last_ref_t) if self._last_ref_t >= 0 else 0
+        # 时间衰减：非放电期指数衰减回 0
+        if dt > 0:
+            self.fire_rate_ema *= (1.0 - 1.0 / tau) ** dt
+            self.theta_ref *= (1.0 - 1.0 / tau) ** dt
+        # 放电阶跃：拉向 1
+        if firing:
+            self.fire_rate_ema += 1.0 / tau
+            # theta_ref 慢一层（tau 的平方级），防单步抖动
+            self.theta_ref += (self.fire_rate_ema - self.theta_ref) / tau
+        self._last_ref_t = t
+        return self.fire_rate_ema
+
+    def inherent_importance(self) -> float:
+        """内禀重要性：从突触自身放电统计涌现。
+
+        稳态活跃水平（theta_ref）高且放电率稳定=重要。
+        与外置 EWC 计数器不同：这是突触自己算的，不依赖外部任务标记。
+        """
+        return self.theta_ref
 
     def to_dict(self) -> dict:
         return {
@@ -134,6 +181,9 @@ class Connection:
             "weight": self.weight, "step": self.step,
             "provenance": self.provenance,
             "ewc": self.ewc,
+            "fire_rate_ema": self.fire_rate_ema,
+            "theta_ref": self.theta_ref,
+            "tau_ref": self.tau_ref,
         }
 
 
@@ -423,6 +473,9 @@ class SNN:
                 arrive_time = t + conn.step
                 eff_weight = conn.weight * gain
                 heapq.heappush(self._pending_events, (arrive_time, n_id, tgt, eff_weight))
+                # 内禀可塑性参考：源放电=这条边被使用，更新突触自身的参考水平。
+                # 纯观测（不改权重），每边 O(1)，延迟衰减避免全图遍历。
+                conn.update_fire_reference(t, firing=True)
             # 传播完成后立即清零增益:gain 只对本次放电有效,
             # 不清零会在后续时间步残留,造成跨步放大(学习漂移)
             n.gain = 1.0
@@ -1814,6 +1867,11 @@ class SNN:
                     "weight": conn.weight, "step": conn.step,
                     "provenance": conn.provenance,
                     "ewc": self._ewc_importance.get((src, tgt), conn.ewc),
+                    # 内禀可塑性参考（BCM 元可塑性，阶段 1）：随边落盘，
+                    # 使固化状态成为突触内禀属性而非外置派生表。
+                    "fire_rate_ema": conn.fire_rate_ema,
+                    "theta_ref": conn.theta_ref,
+                    "tau_ref": conn.tau_ref,
                 })
         return {
             "topology_version": self.TOPOLOGY_VERSION,
@@ -2014,6 +2072,12 @@ class SNN:
             net.connect(ed["source"], ed["target"],
                        weight=ed["weight"], step=_step,
                        provenance=_prov, ewc=_ewc)
+            # 恢复内禀可塑性参考（BCM 元可塑性，阶段 1）。
+            # 向后兼容：旧文件无这些键时保持默认 0（从零开始积累）。
+            _fc = net.out_edges[ed["source"]][ed["target"]]
+            _fc.fire_rate_ema = float(ed.get("fire_rate_ema", 0.0))
+            _fc.theta_ref = float(ed.get("theta_ref", 0.0))
+            _fc.tau_ref = int(ed.get("tau_ref", _fc.tau_ref))
         # 恢复 EWC 重要性（此前未持久化，重启/恢复即清零）
         if "ewc_importance" in data:
             net.load_ewc_importance(data.get("ewc_importance", {}))
