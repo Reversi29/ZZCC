@@ -376,6 +376,11 @@ class SNNRegion:
         for _n in self.snn.neurons:
             if 40 <= _n.id <= 199 and _n.neuron_type.value != "unused":
                 self.dev_driver._proliferated_ids.add(_n.id)
+        # 神经元数目调控：同步增殖计数到实际已占用动态区/扩展区数量，
+        # 修复 _stats["proliferated"]=0 导致的剩余额度误判（_effective_max_proliferate
+        # 以为还有 200 额度，实际 40-199 已满）。用 _proliferated_ids 实际长度对齐，
+        # 而非累加增量——重启后 _stats 归零但 _proliferated_ids 已回填，需一致。
+        self.dev_driver._stats["proliferated"] = len(self.dev_driver._proliferated_ids)
 
         self._stats = {
             "reason_calls": 0,
@@ -473,6 +478,12 @@ class SNNRegion:
         # 能力边界清单（开放集识别）：{type_lower: {type, known_type, count, first_seen, last_seen}}
         # 与 _consecutive_no_decision 分开计：声明“不负责”不是故障，不参与降级循环。
         self._out_of_scope: Dict[str, Dict[str, Any]] = {}
+        # 主动增殖请求（神经元数目调控）：SNN 遇到不认识的新类型时，
+        # 直接发出"我要长神经元"的请求，不依赖 _out_of_scope 被动累计。
+        # 值 0~1（时间衰减），由 _proliferation_pressure 计入；
+        # out_of_scope 事件抬升，随时间（PROLIFERATION_REQUEST_DECAY_S）衰减。
+        self._proliferation_request = 0.0
+        self._proliferation_request_ts = 0.0  # 最近请求的 wall-clock 时间戳
 
     def _register_signal_type(self, sig_type: str) -> int:
         """注册信号类型到动态输入槽(新类型有新槽,不挤占旧槽)。
@@ -1727,6 +1738,14 @@ class SNNRegion:
             ranked = sorted(self._out_of_scope.items(),
                             key=lambda kv: kv[1]["count"], reverse=True)
             self._out_of_scope = dict(ranked[:50])
+        # 主动增殖请求（神经元数目调控）：遇到不认识的新类型（known_type=False），
+        # 直接抬升增殖请求信号——"SNN 不认识这类信号 → 需要新神经元来学"。
+        # 已知类型（有先验却未学会）是学习问题不是容量问题，不请求增殖。
+        if not known_type:
+            import time as _t
+            self._proliferation_request = min(1.0, self._proliferation_request + 0.3)
+            self._proliferation_request_ts = _t.time()
+            self._stats["proliferation_requests"] = self._stats.get("proliferation_requests", 0) + 1
         logger.info(
             "snn: out_of_scope signal_type=%r (known_type=%s, total=%d) — "
             "declared out of scope, not counted as failure",
@@ -2723,8 +2742,22 @@ class SNNRegion:
         n_total = len(self._out_of_scope)
         unknown_p = (unknown / n_total) if n_total else 0.0
 
-        # 加权：边界清单为主（反复不认识是主信号），边界逼近次之，陌生占比第三
-        pressure = 0.5 * scope_p + 0.3 * boundary_p + 0.2 * unknown_p
+        # 4) 主动增殖请求（时间衰减）：SNN 直接发出的"我要长神经元"信号。
+        #    out_of_scope 事件抬升 _proliferation_request，随时间衰减。
+        #    这是"请求增加神经元"的主动反馈——不认识新类型立即反映，
+        #    不依赖 _out_of_scope 被动累计（当前累计 10 种类型才满压，太钝）。
+        import time as _t
+        req_p = 0.0
+        if self._proliferation_request > 0 and self._proliferation_request_ts > 0:
+            elapsed = _t.time() - self._proliferation_request_ts
+            if elapsed < 3600:  # 1 小时内有效
+                req_p = self._proliferation_request * (1.0 - elapsed / 3600.0)
+            else:
+                self._proliferation_request = 0.0
+
+        # 加权：边界清单为主（反复不认识是主信号），主动请求次之，
+        # 边界逼近第三，陌生占比第四。主动请求权重高——它是"即时需求"信号。
+        pressure = (0.45 * scope_p + 0.35 * req_p + 0.15 * boundary_p + 0.05 * unknown_p)
         return max(0.0, min(1.0, pressure))
 
     def development_tick(self) -> dict:

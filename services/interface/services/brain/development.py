@@ -173,8 +173,11 @@ class DevelopmentDriver:
         created = 0
         # 有效上限：压力感知（基础 max_proliferate，压力>0.5 突破）
         effective_max = self._effective_max_proliferate(pressure)
-        # 已增殖数不超上限（防止调用方直接调用突破）
-        remaining = max(0, effective_max - self._stats["proliferated"])
+        # 已增殖数不超上限：用 _proliferated_ids 实际长度（神经元数目调控），
+        # 而非 _stats["proliferated"]——后者重启后归零但 _proliferated_ids 已回填，
+        # 用错会导致剩余额度虚高（误判还有 200 额度，实际 40-199 已满）。
+        used_count = len(self._proliferated_ids)
+        remaining = max(0, effective_max - used_count)
         if remaining <= 0:
             return 0
         n = min(n, remaining)
@@ -184,7 +187,9 @@ class DevelopmentDriver:
         # 压力感知突破：40-199 满后，向扩展区(240+)增殖，避开专用槽(200-239)
         # 专用槽：200/201 连续、202-207 感受、210-215 连续中继、
         #         216-221 感受中继、220+ 概念输入、230+ 概念中继
-        if not candidates and pressure > 0.5:
+        # 扩展区是 40-199 已满后的唯一出路，不受 pressure>0.5 硬门限卡死——
+        # 只要动态区满了且还有剩余额度，就应能继续增殖（神经元数目调控）。
+        if not candidates and remaining > 0:
             ext_start = _EXTENSION_START  # 240 起
             ext = ext_start
             while len(candidates) < n and ext < ext_start + _EXTENSION_CAP:
