@@ -131,13 +131,20 @@ class Connection:
     # 突触自己维护的"近期平均放电水平"慢变量，作为可塑性的参考水平。
     # 生物对应：BCM 阈值的慢变量——突触不依赖外部算法，
     # 从自身放电历史中涌现出"我有多重要"。
-    # fire_rate_ema: 放电率慢速平均（每步放电→拉向 1，不放电→按 tau 衰减）
-    # theta_ref: 可塑性参考阈值（fire_rate_ema 的再平均，更慢一层，防抖动）
-    # tau_ref: 时间常数（步），越大越慢越稳定
-    # _last_ref_t: 上次更新参考的时间戳（延迟衰减用，避免全图遍历）
+    #
+    # 单累加器 + 双时间尺度（阶段 1 修订）：
+    # 原双 EMA 级联（theta_ref 再平均 fire_rate_ema）在生产真实模式下
+    # 收敛卡死在 ~0.01——两个 EMA 级联速度约 tau^2，而生产的真实模式是
+    # "每次推理放电一次、dt=10"（不应期+单次注入），非连续 dt=1。
+    # 修订为单累加器：放电+1/tau_hot，冷期按 tau_cold 衰减。
+    # fire_rate_ema: 近期放电率平滑（观察量，与 theta_ref 同律但保留供诊断）
+    # theta_ref: 内禀参考水平（0~1），重要性直接来源
+    # tau_ref: 热积累时间常数（放电事件数），小=固化快
+    # tau_cold_ref: 冷遗忘时间常数（时间步），大=忘得慢
     fire_rate_ema: float = 0.0
     theta_ref: float = 0.0
-    tau_ref: int = 200   # 收敛约 46 次推理；稳态上限≈0.5（衰减+阶跃的动态平衡点）
+    tau_ref: int = 40          # 每次推理放电一次→约 16 次推理饱和（dt=10）
+    tau_cold_ref: int = 500    # 冷边遗忘半衰期≈721 步≈72 次推理
     _last_ref_t: int = -1
 
     def update_fire_reference(self, t: int, firing: bool = True) -> float:
@@ -146,33 +153,59 @@ class Connection:
         延迟衰减：只在放电时碰该边，非放电步用时间差补偿衰减，
         避免每步全图遍历（O(放电边数) 而非 O(全图边数)）。
 
-        物理含义：突触的"近期平均放电水平"。持续放电→拉向 1；
-        长期不放电→按 tau 衰减回 0。theta_ref 是其慢速再平均，
-        代表"这条突触的稳态活跃水平"——稳态高且稳定=重要。
+        语义（BCM 元可塑性）：
+        - 热积累：放电一次 → theta_ref += 1/tau_ref，上限 1.0（饱和固化）
+        - 冷遗忘：不放电 → theta_ref 按 tau_cold_ref 指数衰减回 0
+        - 二者动态平衡：常放电边→1.0（重要/固化），偶尔放电→低位，冷边→0
+
+        校准（生产真实模式 dt=10，即每次推理放电一次）：
+        - tau_ref=40 + tau_cold=500：约 16 次推理饱和到 1.0
+        - 冷边半衰期 ≈721 步≈72 次推理
+        - 偶尔放电（每 50 次推理一次）→稳态≈0.04（低重要性）
 
         Returns:
-            更新后的 fire_rate_ema
+            更新后的 theta_ref
         """
-        tau = max(1, self.tau_ref)
+        tau_hot = max(1, self.tau_ref)
+        tau_cold = max(1, self.tau_cold_ref)
         dt = max(0, t - self._last_ref_t) if self._last_ref_t >= 0 else 0
-        # 时间衰减：非放电期指数衰减回 0
+        # 冷遗忘：按时间步指数衰减（exp 近似：小 dt/tau 时用线性衰减可接受，
+        # 此处用 pow 保证大 dt 也单调收敛到 0，不越界负值）
         if dt > 0:
-            self.fire_rate_ema *= (1.0 - 1.0 / tau) ** dt
-            self.theta_ref *= (1.0 - 1.0 / tau) ** dt
-        # 放电阶跃：拉向 1
+            _decay = (1.0 - 1.0 / tau_cold) ** dt
+            self.theta_ref *= _decay
+            self.fire_rate_ema *= _decay
+        # 热积累：放电阶跃，上限 1.0（饱和固化，防单调冲顶）
         if firing:
-            self.fire_rate_ema += 1.0 / tau
-            # theta_ref 慢一层（tau 的平方级），防单步抖动
-            self.theta_ref += (self.fire_rate_ema - self.theta_ref) / tau
+            self.theta_ref = min(1.0, self.theta_ref + 1.0 / tau_hot)
+            self.fire_rate_ema = min(1.0, self.fire_rate_ema + 1.0 / tau_hot)
         self._last_ref_t = t
-        return self.fire_rate_ema
+        return self.theta_ref
 
     def inherent_importance(self) -> float:
-        """内禀重要性：从突触自身放电统计涌现。
+        """内禀重要性（0~1）：从突触自身放电统计涌现。
 
-        稳态活跃水平（theta_ref）高且放电率稳定=重要。
+        稳态 theta_ref 高=重要（常放电的固化通路）；冷边趋向 0。
         与外置 EWC 计数器不同：这是突触自己算的，不依赖外部任务标记。
         """
+        return self.theta_ref
+
+    def consolidate_now(self, target_level: float) -> float:
+        """快通道：一次性把内禀参考抬到目标水平（任务完成时固化）。
+
+        与慢通道 update_fire_reference 的区别：
+        慢通道靠放电率逐步积累（tau 级，数十次推理），
+        快通道在任务成功时一步固化——生物对应多巴胺奖励信号把
+        "刚学会的通路" 立即标记为重要，不等统计积累。
+
+        只升不降（取 max）：已固化的突触不被单次失败事件回退，
+        防抖动。返回新的 theta_ref。
+        """
+        level = max(0.0, min(1.0, float(target_level)))
+        if level > self.theta_ref:
+            self.theta_ref = level
+            # 注意：不动 _last_ref_t——快速固化不重置慢通道的衰减计时，
+            # 否则该边"被冷落即遗忘"的时间会从固化点重新起算而被拖延。
         return self.theta_ref
 
     def to_dict(self) -> dict:
@@ -184,6 +217,7 @@ class Connection:
             "fire_rate_ema": self.fire_rate_ema,
             "theta_ref": self.theta_ref,
             "tau_ref": self.tau_ref,
+            "tau_cold_ref": self.tau_cold_ref,
         }
 
 
@@ -1048,7 +1082,8 @@ class SNN:
                                      auto_create: bool = False,
                                      auto_create_weight: float = 0.1,
                                      restrict_to_hidden: bool = False,
-                                     cap_weight: Optional[float] = None):
+                                     cap_weight: Optional[float] = None,
+                                     consolidate_level: float = 0.6):
         """奖励调制加强:回溯所有先激活的神经元,加强到目标的连接。
 
         类比:动物大脑中多巴胺奖励机制--当结果被奖励时,
@@ -1063,6 +1098,10 @@ class SNN:
                 不碰输入神经元→输出直连(避免非选择性直连,LTD 实验教训)
             cap_weight: 连接权重上限(默认 max_weight=3.0;动态输出用较低
                 上限避免劫持共享路径,如 1.5)
+            consolidate_level: 快通道固化强度(0~1)。任务完成时把本条因果链
+                边的内禀参考(theta_ref)一次性抬到该水平——不等慢通道
+                统计积累(数十次推理)。0 则禁用快通道。生物对应多巴胺
+                奖励信号:把刚学会的通路立即标记为重要。
         """
         cap = cap_weight if cap_weight is not None else self.max_weight
         tgt_neuron = self.neurons[target_id]
@@ -1089,6 +1128,18 @@ class SNN:
                 if conn:
                     old_w = conn.weight
                     conn.weight = min(cap, conn.weight + eta)
+                    # 快通道固化:任务完成时,因果链边一次性标记为重要。
+                    # 只升不降(consolidate_now 内部 max),不受单次失败回退。
+                    if consolidate_level > 0:
+                        new_ref = conn.consolidate_now(consolidate_level)
+                        # 同步外置 EWC 表(派生视图)：否则 _get_ewc_multiplier /
+                        # _homeostatic_prune 看不到快通道结果,固化等于没发生。
+                        # 取 max 防回退(慢通道已有更高计数时不被覆盖)。
+                        _k = (n.id, target_id)
+                        _old = self._ewc_importance.get(_k, 0.0)
+                        self._ewc_importance[_k] = min(
+                            self.ewc_importance_cap, max(_old, new_ref)
+                        )
                     strengthened += 1
                 elif auto_create:
                     # 突触发生:创建新的直接连接
@@ -1341,9 +1392,17 @@ class SNN:
             # 出边重要性(该神经元的输出连接)
             for tgt, conn in self.out_edges.get(n_id, {}).items():
                 key = (n_id, tgt)
+                # 双通道重要性（用户 2026-12-08 快慢双通道）：
+                # - 慢通道：放电率计数（+0.01，原有行为，保向后兼容）
+                # - 内禀涌现：theta_ref 从突触自身放电统计涌现，取代纯计数。
+                #   取 max(计数, theta_ref) 而非相加——两条通道表达同一含义
+                #   （这条边多重要），相加会双计；max 让"统计累计"和"内禀稳态"
+                #   各自独立贡献，任一达到高位即固化。
+                inherent = conn.inherent_importance()
+                counted = self._ewc_importance[key] + 0.01
                 self._ewc_importance[key] = min(
                     self.ewc_importance_cap,  # 上限随固化度自适应
-                    self._ewc_importance[key] + 0.01
+                    max(counted, inherent),
                 )
 
     def adapt_ewc_by_readiness(self, readiness_score: float) -> dict:
@@ -1872,6 +1931,7 @@ class SNN:
                     "fire_rate_ema": conn.fire_rate_ema,
                     "theta_ref": conn.theta_ref,
                     "tau_ref": conn.tau_ref,
+                    "tau_cold_ref": conn.tau_cold_ref,
                 })
         return {
             "topology_version": self.TOPOLOGY_VERSION,
@@ -2078,6 +2138,8 @@ class SNN:
             _fc.fire_rate_ema = float(ed.get("fire_rate_ema", 0.0))
             _fc.theta_ref = float(ed.get("theta_ref", 0.0))
             _fc.tau_ref = int(ed.get("tau_ref", _fc.tau_ref))
+            # tau_cold_ref 向后兼容：旧文件无此键时用默认（冷遗忘时间尺度）
+            _fc.tau_cold_ref = int(ed.get("tau_cold_ref", _fc.tau_cold_ref))
         # 恢复 EWC 重要性（此前未持久化，重启/恢复即清零）
         if "ewc_importance" in data:
             net.load_ewc_importance(data.get("ewc_importance", {}))
