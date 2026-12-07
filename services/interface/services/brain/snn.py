@@ -147,6 +147,63 @@ class Connection:
     tau_cold_ref: int = 500    # 冷边遗忘半衰期≈721 步≈72 次推理
     _last_ref_t: int = -1
 
+    # ── 短时程可塑性 STP（Short-Term Plasticity，阶段 1）──
+    # 生物对应：前突触残余 Ca²⁺ 累积改变后续脉冲的释放概率。
+    #   dep（短时程抑制）：快速动力学，高频脉冲→释放量下降（抗饱和）
+    #   fac（短时程易化）：慢速动力学，残余 Ca²⁺ 累积→后续释放增强
+    #
+    # 与 theta_ref（长时程 EWC 保护）的区别：
+    #   theta_ref 是慢变量（跨推理周期持久化，保护已固化知识）；
+    #   STP 是瞬时态（每次推理周期重置，反映"这条突触刚被用了多少次"）。
+    # 不持久化：重启后从零开始，符合生物「短时程」语义。
+    st_dep: float = 0.0        # 抑制累积 0~st_max_dep
+    st_fac: float = 0.0        # 易化累积 0~st_max_fac
+    st_last_fire: int = -1     # 上次放电的时间步
+
+    # STP 动力学参数（默认值；SNN 实例化后覆盖为 SNN._stp_* 的值）
+    _stp_u_dep: float = 0.02
+    _stp_u_fac: float = 0.05
+    _stp_max_dep: float = 0.70
+    _stp_max_fac: float = 0.60
+    _stp_tau_dep: int = 2
+    _stp_tau_fac: int = 8
+
+    def stp_factor(self, t: int) -> float:
+        """返回突触当前传递效率因子，并推进 dep/fac 状态（放电时调用）。
+
+        生物 STP 双机制：
+        - dep（短时程抑制）：快速累积、快速衰减。高频脉冲→传递量下降，抗饱和。
+        - fac（短时程易化）：慢速累积、慢速衰减。残余 Ca²⁺ 累积→传递量增强，
+          让弱输入通过重复累积变强（工作记忆的物理基础）。
+
+        因子 = (1 - dep) × (1 + fac)：dep 下限钳制，fac 上限钳制。
+        状态每次推理周期由 SNN.reset_stp() 清零，不跨周期残留。
+
+        Returns:
+            传递效率因子（1.0 = 无调制，<1 抑制，>1 易化）
+        """
+        # 延迟衰减：只在放电时碰该边，非放电步用时间差补偿（O(放电边数)）
+        if self.st_last_fire >= 0:
+            dt = max(0, t - self.st_last_fire)
+            if dt > 0:
+                _tau_dep = max(1, self._stp_tau_dep)
+                _tau_fac = max(1, self._stp_tau_fac)
+                self.st_dep *= (1.0 - 1.0 / _tau_dep) ** dt
+                self.st_fac *= (1.0 - 1.0 / _tau_fac) ** dt
+        # 先计算本次放电时刻的传递因子（基于当前累积状态），再累积本次放电。
+        # 顺序关键：首次放电（无累积）因子=1.0；第二次起才有 fac/dep 效应。
+        factor = (1.0 - self.st_dep) * (1.0 + self.st_fac)
+        self.st_last_fire = t
+        # 阶跃累积（上限钳制）
+        _u_dep = self._stp_u_dep
+        _u_fac = self._stp_u_fac
+        _max_dep = self._stp_max_dep
+        _max_fac = self._stp_max_fac
+        self.st_dep = min(_max_dep, self.st_dep + _u_dep)
+        # fac 累积带饱和项：接近上限时增量趋零，防无限放大
+        self.st_fac = min(_max_fac, self.st_fac + _u_fac * (1.0 - self.st_fac))
+        return factor
+
     def update_fire_reference(self, t: int, firing: bool = True) -> float:
         """突触自己更新可塑性参考（BCM 元可塑性核心）。
 
@@ -307,6 +364,13 @@ class SNN:
             return False
         conn = Connection(source=source, target=target, weight=weight, step=step,
                           provenance=provenance, ewc=ewc)
+        # 下推 STP 短时程可塑性参数（与 SNN 实例参数一致，供 stp_factor 使用）
+        conn._stp_u_dep = self.stp_u_dep
+        conn._stp_u_fac = self.stp_u_fac
+        conn._stp_max_dep = self.stp_max_dep
+        conn._stp_max_fac = self.stp_max_fac
+        conn._stp_tau_dep = self.stp_tau_dep
+        conn._stp_tau_fac = self.stp_tau_fac
         self.out_edges[source][target] = conn
         self.in_edges[target][source] = conn
         return True
@@ -505,7 +569,11 @@ class SNN:
             gain = n.gain
             for tgt, conn in self.out_edges.get(n_id, {}).items():
                 arrive_time = t + conn.step
-                eff_weight = conn.weight * gain
+                # STP 短时程可塑性：突触传递效率随近期使用动态变化
+                # （dep 抗饱和 / fac 让弱信号重复累积变强）。纯乘法调制，
+                # 不碰权重/拓扑。
+                stp = conn.stp_factor(t)
+                eff_weight = conn.weight * gain * stp
                 heapq.heappush(self._pending_events, (arrive_time, n_id, tgt, eff_weight))
                 # 内禀可塑性参考：源放电=这条边被使用，更新突触自身的参考水平。
                 # 纯观测（不改权重），每边 O(1)，延迟衰减避免全图遍历。
@@ -1301,6 +1369,19 @@ class SNN:
         self._last_ewc_adapt: float = 0.0  # 上次生效的 readiness
         self._exploration_rate: float = self.EXPLORATION_BASE_RATE
 
+        # ── STP 短时程可塑性参数（生产真实模式 dt=10 + 不应期校准）──
+        # 每次推理每神经元至多放电一次，tau 以"推理次数"为时间单位。
+        # fac 让弱信号通过重复累积变强（工作记忆的物理基础）；
+        # dep 让高频输入衰减（抗饱和）。两者是传递效率的乘性调制。
+        self.stp_u_dep: float = float(_os.environ.get("SNN_STP_U_DEP", "0.02"))
+        self.stp_u_fac: float = float(_os.environ.get("SNN_STP_U_FAC", "0.05"))
+        self.stp_max_dep: float = float(_os.environ.get("SNN_STP_MAX_DEP", "0.70"))
+        self.stp_max_fac: float = float(_os.environ.get("SNN_STP_MAX_FAC", "0.60"))
+        self.stp_tau_dep: int = int(_os.environ.get("SNN_STP_TAU_DEP", "2"))
+        self.stp_tau_fac: int = int(_os.environ.get("SNN_STP_TAU_FAC", "8"))
+        # 已有边批量下推（新边由 connect() 下推）
+        self._sync_stp_params_to_edges()
+
         # 探索元参数提升为实例属性(原为类属性/硬编码字面量, 写死; 现可自适应+持久化)
         self.exploration_decay: float = float(self.EXPLORATION_DECAY)
         self.exploration_boost: float = float(self.EXPLORATION_BOOST)
@@ -1358,6 +1439,34 @@ class SNN:
         # 清空激活历史
         self._fire_history.clear()
 
+    def _sync_stp_params_to_edges(self):
+        """把当前 SNN 的 STP 参数下推到所有已存在的边。
+
+        用于 __init__ 批量初始化、from_dict 恢复后同步，保证所有边
+        使用一致的 STP 动力学参数（新边由 connect() 下推）。
+        """
+        for src_neuron in self.out_edges:
+            for tgt, conn in self.out_edges[src_neuron].items():
+                conn._stp_u_dep = self.stp_u_dep
+                conn._stp_u_fac = self.stp_u_fac
+                conn._stp_max_dep = self.stp_max_dep
+                conn._stp_max_fac = self.stp_max_fac
+                conn._stp_tau_dep = self.stp_tau_dep
+                conn._stp_tau_fac = self.stp_tau_fac
+
+    def reset_stp(self):
+        """重置所有边的 STP 瞬时态（短时程可塑性）。
+
+        STP 是短时程态——只在单次推理周期内有意义。
+        跨周期残留会让多次连续推理无限累积 dep（全部边被抑制到底）。
+        重置点：step_with_learning 每次调用开头（推理周期起点）。
+        """
+        for src_neuron in self.out_edges:
+            for tgt, conn in self.out_edges[src_neuron].items():
+                conn.st_dep = 0.0
+                conn.st_fac = 0.0
+                conn.st_last_fire = -1
+
     def reset_learning_state(self):
         """重置学习状态(不重置网络权重)。用于推理前清理。
 
@@ -1372,6 +1481,18 @@ class SNN:
         # 不清空 time,让学习计数器继续累积
 
     # ── EWC (Elastic Weight Consolidation) ────────────────────
+
+    # ── STP 短时程可塑性参数（类级共享，所有边统一）──
+    # 生物对应：dep/fac 的动力学时间常数（不同突触亚型差异很大，
+    # 此处用统一值起步，后续 Phase 4 受体分化时按突触亚型分化）。
+    # 生产真实模式 dt=10 + 不应期 3：每次推理每神经元至多放电一次，
+    # 所以 tau 以"推理次数"为时间单位校准。
+    _stp_u_dep: float = 0.25       # 单次放电的抑制增量
+    _stp_u_fac: float = 0.12        # 单次放电的易化增量
+    _stp_max_dep: float = 0.70     # 抑制上限（传递量最低 0.3 倍）
+    _stp_max_fac: float = 0.60     # 易化上限（传递量最高 1.6 倍）
+    _stp_tau_dep: int = 12         # 抑制衰减时间常数（时间步）
+    _stp_tau_fac: int = 90        # 易化衰减时间常数（时间步，≈9 次推理）
 
     def _update_ewc_importance(self, fired_neurons: set[int]):
         """更新权重重要性(EWC 核心)。
@@ -1768,6 +1889,11 @@ class SNN:
         if weights:
             self.inject_weighted(weights)
 
+        # STP 短时程可塑性：每次推理周期从零开始（不跨周期残留）。
+        # 生产真实模式 dt=10 + 不应期，单次推理内每神经元至多放电一次，
+        # STP 主要反映同一路径在单次推理内的重复使用。
+        self.reset_stp()
+
         outputs: dict[int, bool] = {}
         boundary_detected = False
         # 决策窗口内累积的放电神经元集（供 EWC 使用，见下）
@@ -2001,6 +2127,12 @@ class SNN:
             # EWC 固化参数(随 readiness 自适应, 持久化后跨重启稳定)
             "ewc_alpha": self.ewc_alpha,
             "ewc_importance_decay": self.ewc_importance_decay,
+            "stp_u_dep": self.stp_u_dep,
+            "stp_u_fac": self.stp_u_fac,
+            "stp_max_dep": self.stp_max_dep,
+            "stp_max_fac": self.stp_max_fac,
+            "stp_tau_dep": self.stp_tau_dep,
+            "stp_tau_fac": self.stp_tau_fac,
             "ewc_importance_cap": self.ewc_importance_cap,
             "ewc_adaptive": self.ewc_adaptive,
             "ewc_alpha_hi": self.ewc_alpha_hi,
@@ -2158,6 +2290,15 @@ class SNN:
         net.ewc_alpha = float(data.get("ewc_alpha", net.ewc_alpha))
         net.ewc_importance_decay = float(
             data.get("ewc_importance_decay", net.ewc_importance_decay))
+        # STP 短时程可塑性参数恢复（向后兼容：旧文件无此键用默认）后
+        # 同步到所有边（from_dict 恢复的边需与 SNN 参数一致）
+        net.stp_u_dep = float(data.get("stp_u_dep", net.stp_u_dep))
+        net.stp_u_fac = float(data.get("stp_u_fac", net.stp_u_fac))
+        net.stp_max_dep = float(data.get("stp_max_dep", net.stp_max_dep))
+        net.stp_max_fac = float(data.get("stp_max_fac", net.stp_max_fac))
+        net.stp_tau_dep = int(data.get("stp_tau_dep", net.stp_tau_dep))
+        net.stp_tau_fac = int(data.get("stp_tau_fac", net.stp_tau_fac))
+        net._sync_stp_params_to_edges()
         net.ewc_importance_cap = float(
             data.get("ewc_importance_cap", net.ewc_importance_cap))
         net.ewc_adaptive = bool(data.get("ewc_adaptive", net.ewc_adaptive))
