@@ -1591,7 +1591,12 @@ class SNNRegion:
 
             # 推理时禁用 Hebbian/LTD,防止 STDP 削弱权重(学习漂移)
             # 学习通过 train_from_feedback / _reward_modulated_strengthen 进行
+            # 推理时禁用 Hebbian（推理是前向传播，不是学习）。
+            # 推理开 LTP（即使小值）会无监督增强当前放电路径，无反馈无法平衡，
+            # 长期累积强化最常放电路径（escalate），劫持其他决策——实测 50 次
+            # 烧入后 12/12 掉到 6/12。学习必须由有反馈的训练路径完成。
             self.snn.enable_hebbian = False
+            self.snn._inference_ltp = False
             # 推理时也禁用结构可塑性: 推理放电不驱动演化(修剪/生长/步长)。
             # 只有 train_from_feedback 显式学习才演化, 避免误剪/误建。
             self.snn.enable_structural_plasticity = False

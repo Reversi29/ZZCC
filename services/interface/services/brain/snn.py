@@ -476,23 +476,39 @@ class SNN:
                     if gap <= conn.step + 2:
                         # STDP LTP:源先激活,目标在窗口内跟随
                         # EWC 感知：移植突触（ewc 高）更新量缩放，防固化知识被打穿
-                        scale = 1.0 / (1.0 + conn.ewc)
+                        # 用 _ewc_importance 而非 conn.ewc——后者从未从 EWC 表填充，恒为 0，
+                        # 导致 EWC 保护失效（固化边被无差别增强/削弱）
+                        _ewc = self._ewc_importance.get((src_id, target_id), 0.0)
+                        scale = 1.0 / (1.0 + _ewc)
+                        # 权重缩放饱和保护：增强量与剩余到上限的空间成正比，
+                        # 接近 max_weight 时增量趋零——防止推理时单调漂移冲向封顶，
+                        # 同时弱边（被用进后）增长快、强边（已强）增长慢，符合用进废退。
+                        # 推理 LTP-only 用 eta_plus_inference（小值温和增强）。
+                        _rate = self.eta_plus_inference if self._inference_ltp else self.eta_plus
+                        room = max(0.0, self.max_weight - conn.weight)
+                        eff = _rate * scale * (room / self.max_weight)
                         conn.weight = min(
                             self.max_weight,
-                            conn.weight + self.eta_plus * scale,
+                            conn.weight + eff,
                         )
+                    elif self._inference_ltp:
+                        # 推理 LTP-only：不跑 LTD（废退留给训练路径），
+                        # 推理时削弱会破坏已学会的边——用进不废退。
+                        pass
                     else:
                         # 源太久没激活,目标自行激活 → 减弱
                         # EWC 缩放 + 保号（移植的负权重是抑制性回路，不能抹平为 0）
-                        scale = 1.0 / (1.0 + conn.ewc)
+                        _ewc = self._ewc_importance.get((src_id, target_id), 0.0)
+                        scale = 1.0 / (1.0 + _ewc)
                         w = conn.weight - self.eta_minus * scale
                         if conn.weight < 0:
                             conn.weight = max(-self.max_weight, w)  # 负权重保持负
                         else:
                             conn.weight = max(0.0, w)
-                elif src_fire_t >= 0:
+                elif src_fire_t >= 0 and not self._inference_ltp:
                     # 源激活过但目标先激活(异常)→ 减弱
-                    scale = 1.0 / (1.0 + conn.ewc)
+                    _ewc = self._ewc_importance.get((src_id, target_id), 0.0)
+                    scale = 1.0 / (1.0 + _ewc)
                     w = conn.weight - self.eta_minus * scale
                     if conn.weight < 0:
                         conn.weight = max(-self.max_weight, w)
@@ -504,7 +520,8 @@ class SNN:
         if self.weight_decay > 0:
             for src in list(self.out_edges.keys()):
                 for tgt, conn in list(self.out_edges[src].items()):
-                    scale = 1.0 / (1.0 + conn.ewc)
+                    _ewc = self._ewc_importance.get((src, tgt), 0.0)
+                    scale = 1.0 / (1.0 + _ewc)
                     w = conn.weight - self.weight_decay * scale
                     if conn.weight < 0:
                         conn.weight = max(-self.max_weight, w)
@@ -1071,6 +1088,11 @@ class SNN:
         self.max_weight: float = 3.0
         # Hebbian 学习开关:推理(sense)时禁用,防止意外削弱权重
         self.enable_hebbian: bool = True
+        # 推理 LTP-only 模式：推理时只跑 LTP（用进）不跑 LTD（废退），
+        # 用小 eta_plus_inference 温和增强——"用进废退"的用进侧在推理时生效，
+        # 但不削弱（LTD 留给训练路径），避免推理时意外削弱已学会的边。
+        self._inference_ltp: bool = False
+        self.eta_plus_inference: float = 0.02  # 推理 LTP 速率（比训练小一个量级）
 
         # ── 结构可塑性(生长/修剪/步长演化)──
         # 默认关闭:不改变现有行为,需显式启用。
@@ -1791,7 +1813,7 @@ class SNN:
                     "source": src, "target": tgt,
                     "weight": conn.weight, "step": conn.step,
                     "provenance": conn.provenance,
-                    "ewc": conn.ewc,
+                    "ewc": self._ewc_importance.get((src, tgt), conn.ewc),
                 })
         return {
             "topology_version": self.TOPOLOGY_VERSION,
