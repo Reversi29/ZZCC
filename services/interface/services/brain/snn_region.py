@@ -3136,6 +3136,12 @@ class ShadowSNNRegion(SNNRegion):
     def __init__(self, save_path: Optional[str] = None):
         config_dir = _default_brain_config_dir()
         save_path = save_path or os.path.join(config_dir, "snn_shadow_network.json")
+        # Shadow 必须是主 SNN 的"异质变体":优先从主网络拓扑派生。
+        # 否则用 create_default() 独立初始化——276 神经元原生小拓扑，
+        # 与主网络（280 神经元/4400+ 边）完全不同源，agreement/disagreement
+        # 对比无意义（shadow 257 边 vs 主 4402 边 即此根因）。
+        # 派生后立即施加异质化（权重扰动 + 结构扰动），保留独立推理价值。
+        self._derive_from_main_if_missing()
         super().__init__(save_path=save_path)
         self._stats_path = self.save_path.replace(".json", "_stats.json")
         self._stats.update({
@@ -3158,6 +3164,43 @@ class ShadowSNNRegion(SNNRegion):
         # 扰动只影响 shadow 自身网络,不触碰主 SNN。
         self._perturb_network()
         self._save_stats()  # 确保统计文件存在
+
+    def _derive_from_main_if_missing(self):
+        """shadow 网络不存在时，从主 SNN 拓扑派生（而非 create_default）。
+
+        派生策略:
+        - 复制主网络全量拓扑（神经元 + 边 + 参数）
+        - **清空 EWC 重要性表**：学生从零学习教师知识，不应继承
+          教师的固化标记——否则 shadow 被锁死无法训练，失去学生意义。
+        - **清空内禀 theta_ref**：shadow 要从自己的放电历史重新涌现
+          参考水平，而非直接搬用教师的固化状态。
+        - 保留 _perturb_network 的异质化（随后调用），确保它仍会
+          独立推理、产生真实 disagreement。
+        """
+        import json as _json
+        config_dir = _default_brain_config_dir()
+        shadow_path = os.path.join(config_dir, "snn_shadow_network.json")
+        main_path = os.path.join(config_dir, "snn_network.json")
+        if os.path.exists(shadow_path) or not os.path.exists(main_path):
+            return
+        try:
+            with open(main_path, "r", encoding="utf-8") as f:
+                main = _json.load(f)
+            shadow = _json.loads(_json.dumps(main))  # 深拷贝，不污染源文件
+            shadow["ewc_importance"] = {}
+            for e in shadow.get("edges", []):
+                e["theta_ref"] = 0.0
+                e["fire_rate_ema"] = 0.0
+                e["ewc"] = 0.0
+            with open(shadow_path, "w", encoding="utf-8") as f:
+                _json.dump(shadow, f, ensure_ascii=False)
+            logger.info(
+                "shadow: derived from main network (%d neurons / %d edges, "
+                "ewc_importance + theta_ref reset for student learning)",
+                len(shadow.get("neurons", [])), len(shadow.get("edges", [])),
+            )
+        except Exception as e:
+            logger.warning("shadow: derive from main failed: %s", str(e))
 
     def _perturb_network(self, amplitude: float = 0.15, n_extra_edges: int = 4):
         """对 shadow 网络进行异质化:权重扰动 + 随机新增连接。
