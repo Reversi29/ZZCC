@@ -608,7 +608,11 @@ class SNN:
                 # NMDA 电压门控：采样目标在接收本信号前的膜电位。
                 # Mg²⁺ 阻塞解除需要目标充分去极化——高膜电位=通道打开。
                 # 记录到 _nmda_arrivals，供 _hebbian_update 用。
-                self._nmda_arrivals[(src, tgt)] = tgt_neuron.membrane
+                # 同一 (src,tgt) 多条边在本步到达时取峰值（max）——
+                # 去极化判定应以最强去极化为准（NMDA 全开窗口）。
+                _cur_mem = self._nmda_arrivals.get((src, tgt))
+                if _cur_mem is None or tgt_neuron.membrane > _cur_mem:
+                    self._nmda_arrivals[(src, tgt)] = tgt_neuron.membrane
                 tgt_neuron.add_input(weight, t)
 
         # 2. 检查激活
@@ -1513,6 +1517,10 @@ class SNN:
         # nmda_tau 给"准同步"一个容差：目标已因其他输入去极化时，
         # 即使 gap 略大于 step 仍算同步（NMDA 通道已打开）。
         self.nmda_tau: int = int(_os.environ.get("SNN_NMDA_TAU", "2"))
+        # ── P3 预测误差学习率（Phase 3 第二阶段）──
+        # 概念中继→输出预测层边的学习率。保守默认 0.005（只调预测层边，
+        # 不碰核心区）。env 可覆盖（SNN_PRED_LEARNING_RATE），0=禁用预测学习。
+        self.pred_learning_rate: float = float(_os.environ.get("SNN_PRED_LEARNING_RATE", "0.005"))
         # ── 受体分化因子（Phase 4）──
         # d1 促进传递（>1），d2 抑制传递（<1）。默认 1.0（无分化，零行为变化）。
         # 激活时设为偏离 1.0（如 d1=1.05/d2=0.95）——受控验证后才启用，

@@ -1608,7 +1608,7 @@ class SNNRegion:
             error = max(0.0, min(1.0, 1.0 - teacher_prob))
 
             # 6. 学习率（保守，可 env 覆盖）
-            eta = float(getattr(self.snn, "pred_learning_rate", 0.005))
+            eta = float(self.snn.pred_learning_rate)
             if eta <= 0:
                 return {"ok": False, "updated": 0, "reason": "pred_learning_disabled"}
 
