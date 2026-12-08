@@ -168,6 +168,35 @@ class Connection:
     _stp_tau_dep: int = 2
     _stp_tau_fac: int = 8
 
+    # ── 神经调质受体分化（Phase 4）──
+    # 生物对应：同一调质信号，D1 受体促进 LTP/传递、D2 受体抑制——
+    # 一个信号，多种相反效应，取决于突触装了哪种受体亚型。
+    # 受体亚型是突触的结构属性（静态分化），不是实时信号。
+    # "d1"=促进传递（因子>1），"d2"=抑制传递（因子<1），"none"=无分化。
+    # 纯静态乘法调制，不改拓扑/权重——与 STP（瞬时）正交，
+    # 支持「情境依赖的行为切换」（同一调质信号对不同突触产生分化效应）。
+    receptor_type: str = "none"
+
+    # 受体亚型调制因子（类级默认；实例可覆盖）
+    _receptor_d1_factor: float = 1.0
+    _receptor_d2_factor: float = 1.0
+
+    def receptor_factor(self) -> float:
+        """受体亚型调制因子（静态）。
+
+        d1 促进传递（>1），d2 抑制传递（<1），none 无调制（=1）。
+        与 STP 正交：STP 是瞬时态（每次推理周期重置），
+        受体分化是结构属性（持久，跨周期保留）。
+
+        Returns:
+            传递效率因子（1.0 = 无调制，>1 促进，<1 抑制）
+        """
+        if self.receptor_type == "d1":
+            return self._receptor_d1_factor
+        if self.receptor_type == "d2":
+            return self._receptor_d2_factor
+        return 1.0
+
     def stp_factor(self, t: int) -> float:
         """返回突触当前传递效率因子，并推进 dep/fac 状态（放电时调用）。
 
@@ -275,6 +304,7 @@ class Connection:
             "theta_ref": self.theta_ref,
             "tau_ref": self.tau_ref,
             "tau_cold_ref": self.tau_cold_ref,
+            "receptor_type": self.receptor_type,
         }
 
 
@@ -354,7 +384,8 @@ class SNN:
         return True
 
     def connect(self, source: int, target: int, weight: float = 1.0, step: int = 1,
-                provenance: str = "native", ewc: float = 0.0) -> bool:
+                provenance: str = "native", ewc: float = 0.0,
+                receptor_type: str = "none") -> bool:
         """添加或修改连接"""
         if source < 0 or source >= self.num_neurons:
             return False
@@ -363,7 +394,8 @@ class SNN:
         if source == target:
             return False
         conn = Connection(source=source, target=target, weight=weight, step=step,
-                          provenance=provenance, ewc=ewc)
+                          provenance=provenance, ewc=ewc,
+                          receptor_type=receptor_type)
         # 下推 STP 短时程可塑性参数（与 SNN 实例参数一致，供 stp_factor 使用）
         conn._stp_u_dep = self.stp_u_dep
         conn._stp_u_fac = self.stp_u_fac
@@ -582,7 +614,11 @@ class SNN:
                 # （dep 抗饱和 / fac 让弱信号重复累积变强）。纯乘法调制，
                 # 不碰权重/拓扑。
                 stp = conn.stp_factor(t)
-                eff_weight = conn.weight * gain * stp
+                # 受体亚型分化（Phase 4）：同一调质信号对不同突触分化效应。
+                # d1 促进传递 / d2 抑制传递 / none 无调制。纯静态乘法，
+                # 与 STP（瞬时）正交，不改拓扑/权重。
+                rec = conn.receptor_factor()
+                eff_weight = conn.weight * gain * stp * rec
                 heapq.heappush(self._pending_events, (arrive_time, n_id, tgt, eff_weight))
                 # 内禀可塑性参考：源放电=这条边被使用，更新突触自身的参考水平。
                 # 纯观测（不改权重），每边 O(1)，延迟衰减避免全图遍历。
@@ -2135,6 +2171,7 @@ class SNN:
                     "theta_ref": conn.theta_ref,
                     "tau_ref": conn.tau_ref,
                     "tau_cold_ref": conn.tau_cold_ref,
+                    "receptor_type": conn.receptor_type,
                 })
         return {
             "topology_version": self.TOPOLOGY_VERSION,
@@ -2349,6 +2386,8 @@ class SNN:
             _fc.tau_ref = int(ed.get("tau_ref", _fc.tau_ref))
             # tau_cold_ref 向后兼容：旧文件无此键时用默认（冷遗忘时间尺度）
             _fc.tau_cold_ref = int(ed.get("tau_cold_ref", _fc.tau_cold_ref))
+            # 受体亚型（Phase 4）：向后兼容，旧文件无此键时保持默认 none
+            _fc.receptor_type = ed.get("receptor_type", "none")
         # 恢复 EWC 重要性（此前未持久化，重启/恢复即清零）
         if "ewc_importance" in data:
             net.load_ewc_importance(data.get("ewc_importance", {}))
