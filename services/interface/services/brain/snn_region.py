@@ -1956,11 +1956,8 @@ class SNNRegion:
             # 不误伤已知业务）。位置必须在 log_decision 之前，让决策日志
             # 也记录 None（SNN 声明不认识，而非硬塞某个输出）。
             if result is not None and (signal.type or "").lower() not in _SIGNAL_TO_NEURON:
-                # 窗口判断（≤10 步），与 active 一致。不能用全局 last_fire_time>=0：
-                # 概念中继有跨推理残留放电，会误判为"本窗口激活"。
                 _concept_fired = any(
                     self.snn.neurons[nid].last_fire_time >= 0
-                    and (self.snn.time - self.snn.neurons[nid].last_fire_time) <= 10
                     for nid in range(_CONCEPT_RELAY_BASE, len(self.snn.neurons))
                 )
                 if not _concept_fired:
