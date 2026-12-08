@@ -1153,6 +1153,30 @@ def _text_to_concepts(text: str) -> Dict[str, float]:
                            "谢谢", "感谢", "多谢", "拜拜", "再见", "嗯嗯", "好的")):
         concepts["chitchat"] = 0.7
 
+    # ── 组合极性调制（推理路径）──
+    # 字典规则无法表达组合语义：「我不喜欢」与「我喜欢」原始命中相同。
+    # 用否定/程度结构对已提取概念做保守调制——组合语义的推理侧通路，
+    # 使 _text_to_features 的组合特征在 reason() 也能体现（此前仅训练路径生效）。
+    _neg = any(k in t for k in ("不", "没", "别", "莫", "勿", "非", "not", "no "))
+    _pos = any(k in t for k in ("喜欢", "爱", "赞", "满意", "高兴", "好", "优秀",
+                                "love", "like", "great", "good", "happy"))
+    if _neg and _pos:
+        # 否定 + 肯定词共存（「不喜欢」「不满意」）：提升 rejection 而非 chitchat，
+        # 让表达真实情感立场的句子不被误当闲聊。
+        concepts["rejection"] = max(concepts.get("rejection", 0.0), 0.8)
+        concepts.pop("chitchat", None)
+    elif _pos and not _neg:
+        # 纯肯定（「喜欢」「满意」）：若已命中业务概念则保留，仅空集时补 chitchat，
+        # 避免「谢谢」「好的」被重复覆盖。
+        if not concepts:
+            concepts["chitchat"] = 0.7
+    # 程度副词放大已提取的业务概念（与 _text_to_features 侧强度调制对称）
+    if any(k in t for k in ("非常", "很", "太", "极", "极其", "超", "非常地",
+                            "非常非常", "very", "extremely", "so ")):
+        for _k in ("danger", "urgency", "escalation"):
+            if _k in concepts:
+                concepts[_k] = min(1.0, concepts[_k] + 0.1)
+
     return concepts
 
 
@@ -1194,6 +1218,31 @@ def _text_to_features(text: str) -> Dict[str, float]:
         feats["escalation_marker"] = 0.8
     if any(k in t for k in ("不喜欢", "不同意", "反对", "不赞同", "无法", "不能", "不行", "dislike")):
         feats["rejection_marker"] = max(feats.get("rejection_marker", 0.0), 0.8)
+    # ── 组合极性特征（Phase: 语义表征缺口）──
+    # 字典特征无法表达组合语义：「我喜欢」vs「我不喜欢」的原始特征相同，
+    # SNN 无法区分——这是真实的语义学习缺口。否定/肯定/程度是句法结构，
+    # 不是词汇表，故作为独立组合特征供 SNN 学习映射。
+    _negated = any(k in t for k in ("不", "没", "别", "莫", "勿", "非", "not", "no "))
+    _positive = any(k in t for k in ("喜欢", "爱", "赞", "满意", "高兴", "好", "优秀",
+                                    "love", "like", "great", "good", "happy"))
+    # negation_pol：否定词 + 有实质内容（避免「不是问题」这类无意义否定误判）
+    if _negated and len(t) > 2:
+        feats["negation_pol"] = 0.8
+    # positive_pol：肯定极性（无否定词时才计——「不喜欢」不应触发 positive）
+    if _positive and not _negated:
+        feats["positive_pol"] = 0.8
+    # negated_affirm：否定 + 肯定词共存（「不喜欢」「不满意」）——最高判别力
+    if _negated and _positive:
+        feats["negated_affirm"] = 0.9
+    # intensity：程度副词（强化现有特征的强度，非独立语义）
+    _intensity = any(k in t for k in ("非常", "很", "太", "极", "极其", "超",
+                                       "非常地", "非常非常", "very", "extremely", "so "))
+    if _intensity:
+        feats["intensity"] = 0.7
+        # 程度副词放大已触发的风险/紧急特征（组合调制）
+        for _k in ("risk_marker", "urgent_marker", "escalation_marker"):
+            if _k in feats:
+                feats[_k] = min(1.0, feats[_k] + 0.1)
     # 数值存在（金额/数量）
     import re
     if re.search(r"\d", text):

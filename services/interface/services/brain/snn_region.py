@@ -506,7 +506,16 @@ class SNNRegion:
         self._consecutive_healthy = 0
         # 能力边界清单（开放集识别）：{type_lower: {type, known_type, count, first_seen, last_seen}}
         # 与 _consecutive_no_decision 分开计：声明“不负责”不是故障，不参与降级循环。
+        # 持久化：随 _stats 落盘（_load_stats 恢复），避免重启后压力信号丢失。
+        # 根因（2026-12-09）：_out_of_scope 曾只存内存，重启后清空 →
+        # _proliferation_pressure 的 scope_p 恒 0 → 压力卡 0.015 永远达不到 0.5
+        # 阈值 → 系统永远不自主扩张（假饱和）。
         self._out_of_scope: Dict[str, Dict[str, Any]] = {}
+        # 从已加载的 stats 恢复 _out_of_scope（_load_stats 在 444 行已执行）。
+        # 必须在本初始化之后恢复，否则后面的赋值会覆盖恢复值。
+        _restored_scope = self._stats.get("out_of_scope_list")
+        if isinstance(_restored_scope, dict) and _restored_scope:
+            self._out_of_scope = dict(_restored_scope)
         # 主动增殖请求（神经元数目调控）：SNN 遇到不认识的新类型时，
         # 直接发出"我要长神经元"的请求，不依赖 _out_of_scope 被动累计。
         # 值 0~1（时间衰减），由 _proliferation_pressure 计入；
@@ -2052,6 +2061,11 @@ class SNNRegion:
             self._proliferation_request = min(1.0, self._proliferation_request + 0.3)
             self._proliferation_request_ts = _t.time()
             self._stats["proliferation_requests"] = self._stats.get("proliferation_requests", 0) + 1
+        # 持久化镜像：_out_of_scope 随 stats 落盘，重启后 _load_stats 恢复。
+        # 修复“压力假饱和”——重启前 out_of_scope 累计丢失→scope_p 恒 0→
+        # _proliferation_pressure 卡 0.015 永远达不到 0.5 阈值→系统永不自主扩张。
+        # 直接镜像当前 dict（已截断至 50 条，体积可控）。
+        self._stats["out_of_scope_list"] = dict(self._out_of_scope)
         logger.info(
             "snn: out_of_scope signal_type=%r (known_type=%s, total=%d) — "
             "declared out of scope, not counted as failure",
