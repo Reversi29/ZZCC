@@ -1521,6 +1521,127 @@ class SNNRegion:
         except Exception:
             return None
 
+    def _learn_prediction_error(self, signal: NeuralSignal, target_output: int, correct_decision: str) -> dict:
+        """P3 预测误差学习（自监督，训练路径）。
+
+        概念中继放电 → 预测输出层。预测误差驱动概念中继→输出权重调整：
+        - 教师输出（correct_decision 对应）是目标，概念中继→教师输出边巩固
+        - 预测但非教师的输出边削弱（预测落空纠偏）
+        - 预测误差大 = 学习信号强；误差小 = 巩固现有映射
+
+        生物对应：预测误差学习（Hebbian × 误差）。只调概念中继→真实输出
+        （32-37 + 动态槽）边，不碰核心区/隐藏层——保护精确放电组合。
+
+        安全约束：
+        - 学习率保守（eta_pred），只调概念→输出预测层边
+        - 权重钳制 [0, max_weight]（预测层边应为正权重）
+        """
+        result = {"ok": False, "updated": 0, "reason": "no_concept_relay"}
+        try:
+            # 1. 概念中继实际放电
+            concept_relay_fired = [
+                nid for nid in range(_CONCEPT_RELAY_BASE, self.snn.num_neurons)
+                if self.snn.neurons[nid].last_fire_time >= 0
+            ]
+            # 若无放电（训练前无推理或概念未激活），主动用 _text_to_concepts
+            # 驱动概念中继放电——训练路径必须让概念层真实参与，误差学习才有效。
+            if not concept_relay_fired:
+                text = (signal.payload or {}).get("text", "")
+                if text:
+                    concepts = _text_to_concepts(text)
+                    for concept, act in concepts.items():
+                        if act <= 0.05:
+                            continue
+                        c_nid = self.concept_registry.get(concept)
+                        if c_nid is None:
+                            continue
+                        relay_nid = _CONCEPT_RELAY_BASE + (c_nid - _CONCEPT_NEURON_BASE)
+                        if relay_nid < self.snn.num_neurons:
+                            self.snn.neurons[relay_nid].last_fire_time = self.snn.time
+                            concept_relay_fired.append(relay_nid)
+            if not concept_relay_fired:
+                return result
+
+            # 2. 输出神经元全集
+            outputs_list = list(self._OUTPUT_NEURONS)
+            for nid in self.output_registry.all_actions().values():
+                if nid not in outputs_list and nid < self.snn.num_neurons:
+                    outputs_list.append(nid)
+            if target_output not in outputs_list:
+                outputs_list.append(target_output)
+
+            # 3. 预测强度（概念中继放电经连接权重线性组合）
+            predicted: Dict[int, float] = {}
+            for out_nid in outputs_list:
+                pred = 0.0
+                for c_nid in concept_relay_fired:
+                    conn = self.snn.out_edges.get(c_nid, {}).get(out_nid)
+                    if conn is not None:
+                        pred += max(0.0, conn.weight)
+                predicted[out_nid] = pred
+
+            # 4. 预测概率分布
+            total_pred = sum(predicted.values())
+            if total_pred <= 0:
+                return result
+            pred_probs = {o: predicted[o] / total_pred for o in predicted}
+
+            # 5. 教师输出在预测分布中的概率（误差 = 1 - 教师预测概率）
+            teacher_prob = pred_probs.get(target_output, 0.0)
+            error = max(0.0, min(1.0, 1.0 - teacher_prob))
+
+            # 6. 学习率（保守，可 env 覆盖）
+            eta = float(getattr(self.snn, "pred_learning_rate", 0.005))
+            if eta <= 0:
+                return {"ok": False, "updated": 0, "reason": "pred_learning_disabled"}
+
+            # 7. 误差驱动更新：
+            #    教师输出巩固（error 大→强巩固，error 小→轻巩固）
+            #    预测非教师输出削弱（只削弱预测概率高的，防误伤）
+            updated = 0
+            for c_nid in concept_relay_fired:
+                # 巩固教师输出边
+                conn = self.snn.out_edges.get(c_nid, {}).get(target_output)
+                if conn is not None and conn.weight < self.snn.max_weight:
+                    # 巩固增量：error 大（预测差）→ 更强巩固
+                    conn.weight = min(
+                        self.snn.max_weight,
+                        conn.weight + eta * (1.0 + error))
+                    updated += 1
+                elif conn is None:
+                    # 概念中继→教师输出无连接：突触发生（建立预测路径）
+                    if c_nid < self.snn.num_neurons:
+                        self.snn.connect(c_nid, target_output,
+                                         weight=eta * 2.0, step=1)
+                        updated += 1
+
+                # 削弱预测非教师输出边（预测落空纠偏）
+                for out_nid, prob in pred_probs.items():
+                    if out_nid == target_output:
+                        continue
+                    if prob < 0.1:  # 预测概率低的不动
+                        continue
+                    conn = self.snn.out_edges.get(c_nid, {}).get(out_nid)
+                    if conn is not None and conn.weight > 0:
+                        # 削弱：预测错→减权重（只减正权重，保号）
+                        conn.weight = max(
+                            0.0,
+                            conn.weight - eta * error * prob * conn.weight)
+                        updated += 1
+
+            result = {
+                "ok": True,
+                "updated": updated,
+                "prediction_error": round(error, 4),
+                "teacher_prob": round(teacher_prob, 4),
+                "concept_relay_fired": len(concept_relay_fired),
+            }
+            self._stats["pred_learning_count"] = self._stats.get("pred_learning_count", 0) + 1
+            self._stats["pred_learning_error_last"] = round(error, 4)
+        except Exception as e:
+            result = {"ok": False, "updated": 0, "reason": f"error: {e}"}
+        return result
+
     def _decode_output(self, outputs: Dict[int, bool],
                         active: List[int],
                         window_fires: Optional[Dict[int, int]] = None) -> Optional[CognitionResult]:
@@ -2126,6 +2247,16 @@ class SNNRegion:
             target_output = self._ensure_dynamic_output_slot(correct_decision)
             if target_output is None:
                 return {"ok": False, "reason": f"未知决策类型: {correct_decision}"}
+
+        # P3 预测误差学习（自监督）：概念中继放电 → 预测输出层，
+        # 误差驱动概念中继→输出权重调整。只调预测层边，不碰核心区。
+        # 需要概念中继已放电（本训练调用前有推理），否则跳过。
+        try:
+            pred_learn = self._learn_prediction_error(signal, target_output, correct_decision)
+            if pred_learn.get("ok"):
+                self._stats["pred_learning_last"] = pred_learn
+        except Exception as e:
+            self._stats["pred_learning_last"] = {"ok": False, "reason": str(e)}
 
         # 目标导向强化:禁用 Hebbian LTD(被动削弱会磨弱新动作的探索连接)。
         # 只用 _reward_modulated_strengthen 做因果强化,不受被动 LTD 干扰。
