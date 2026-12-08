@@ -156,6 +156,10 @@ class Connection:
     #   theta_ref 是慢变量（跨推理周期持久化，保护已固化知识）；
     #   STP 是瞬时态（每次推理周期重置，反映"这条突触刚被用了多少次"）。
     # 不持久化：重启后从零开始，符合生物「短时程」语义。
+    # 记忆梯度（Phase 5）：0=fLTP（刚学，低保护）/ 1=sLTP（短时，中保护）/ 2=cLTP（永久，高保护）。
+    # 由 theta_ref（慢通道放电率）与 consolidate_now（快通道反馈确认）联合涌现，
+    # 替代单一 ewc_importance 标量——区分「刚学到」vs「持续巩固」vs「反馈固化」。
+    memory_stage: int = 0
     st_dep: float = 0.0        # 抑制累积 0~st_max_dep
     st_fac: float = 0.0        # 易化累积 0~st_max_fac
     st_last_fire: int = -1     # 上次放电的时间步
@@ -266,6 +270,10 @@ class Connection:
             self.theta_ref = min(1.0, self.theta_ref + 1.0 / tau_hot)
             self.fire_rate_ema = min(1.0, self.fire_rate_ema + 1.0 / tau_hot)
         self._last_ref_t = t
+        # 记忆梯度升级（Phase 5）：theta_ref 持续饱和 → 从 fLTP(0) 升 sLTP(1)。
+        # cLTP(2) 由 consolidate_now（反馈确认）单独触发，不在放电路径。
+        if self.memory_stage < 1 and self.theta_ref >= 0.5:
+            self.memory_stage = 1
         return self.theta_ref
 
     def inherent_importance(self) -> float:
@@ -292,6 +300,12 @@ class Connection:
             self.theta_ref = level
             # 注意：不动 _last_ref_t——快速固化不重置慢通道的衰减计时，
             # 否则该边"被冷落即遗忘"的时间会从固化点重新起算而被拖延。
+        # 记忆梯度升级（Phase 5）：快通道固化（反馈确认）→ 升 cLTP(2)。
+        # 这是「经人工反馈确认 + 高位」的最强保护档——永久记忆。
+        if level >= 0.9:
+            self.memory_stage = 2
+        elif level >= 0.5 and self.memory_stage < 2:
+            self.memory_stage = max(self.memory_stage, 1)
         return self.theta_ref
 
     def to_dict(self) -> dict:
@@ -305,6 +319,7 @@ class Connection:
             "tau_ref": self.tau_ref,
             "tau_cold_ref": self.tau_cold_ref,
             "receptor_type": self.receptor_type,
+            "memory_stage": self.memory_stage,
         }
 
 
@@ -1171,18 +1186,33 @@ class SNN:
                     (tgt < 40 or tgt >= self.concept_freeze_start)
                 ):
                     continue
-                # 保护重要连接:权重高或 EWC 重要性高
+                # 保护重要连接：权重高或 EWC 重要性高
                 ewc = self._ewc_importance.get((src, tgt), 0.0)
-                if conn.weight < self.homeostatic_prune_threshold and ewc < 1.0:
-                    candidates.append((src, tgt))
+                # 记忆梯度分级（Phase 5）：替代单一布尔豁免。
+                #   cLTP(2) 永久记忆：完全豁免（不可剪）；
+                #   sLTP(1) 短时：需权重更低才剪（更难剪）；
+                #   fLTP(0) 刚学：现有条件（可剪）。
+                if conn.memory_stage >= 2:
+                    continue  # cLTP 完全豁免
+                if conn.memory_stage >= 1:
+                    # sLTP：权重阈值更严（需跌破更低权重才剪）
+                    if conn.weight < self.homeostatic_prune_threshold * 0.5 and ewc < 0.5:
+                        candidates.append((src, tgt))
+                else:
+                    # fLTP：现有条件
+                    if conn.weight < self.homeostatic_prune_threshold and ewc < 1.0:
+                        candidates.append((src, tgt))
         # 按权重升序剪(最弱的先剪)
         candidates.sort(key=lambda x: self.out_edges[x[0]][x[1]].weight)
         for src, tgt in candidates:
             if pruned >= max_prune:
                 break
-            # 再检查一次权重保护
+            # 再检查一次权重保护（按记忆梯度分级）
             conn = self.out_edges.get(src, {}).get(tgt)
             if conn and conn.weight < self.homeostatic_prune_threshold:
+                # sLTP 需权重跌破更严阈值（threshold*0.5）才剪
+                if conn.memory_stage >= 1 and conn.weight >= self.homeostatic_prune_threshold * 0.5:
+                    continue
                 self.disconnect(src, tgt)
                 pruned += 1
 
@@ -2182,6 +2212,7 @@ class SNN:
                     "tau_ref": conn.tau_ref,
                     "tau_cold_ref": conn.tau_cold_ref,
                     "receptor_type": conn.receptor_type,
+                    "memory_stage": conn.memory_stage,
                 })
         return {
             "topology_version": self.TOPOLOGY_VERSION,
@@ -2398,6 +2429,8 @@ class SNN:
             _fc.tau_cold_ref = int(ed.get("tau_cold_ref", _fc.tau_cold_ref))
             # 受体亚型（Phase 4）：向后兼容，旧文件无此键时保持默认 none
             _fc.receptor_type = ed.get("receptor_type", "none")
+            # 记忆梯度（Phase 5）：向后兼容，旧文件无此键时保持默认 0（fLTP）
+            _fc.memory_stage = int(ed.get("memory_stage", 0))
         # 恢复 EWC 重要性（此前未持久化，重启/恢复即清零）
         if "ewc_importance" in data:
             net.load_ewc_importance(data.get("ewc_importance", {}))
