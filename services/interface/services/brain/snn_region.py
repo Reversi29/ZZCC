@@ -41,6 +41,7 @@ from services.brain.snn import SNN, NeuronType
 from services.brain.neuro_registry import (
     InputRegistry, OutputRegistry, ConceptRegistry,
 )
+from services.brain.cognitive_coder import _text_to_concepts
 
 logger = logging.getLogger("brain.snn_region")
 
@@ -111,6 +112,34 @@ def _in_declared_dead_zone(sig_type: str, payload: Optional[Dict[str, Any]]) -> 
     """
     key = (sig_type or "").lower()
     return key in _SCOPE_DEAD_ZONES and not _payload_has_amount(payload)
+
+
+# 文本信号中，SNN 现阶段有概念表征的语义。仅当文本编码出的概念完全属于
+# 这一类时，SNN 才自认有把握处理；否则视为"具体业务语义"，SNN 声明不负责。
+# 背景：SNN 尚未有文字的概念表征（lexeme 通路仍是语块/字符生成，非语义理解），
+# 报销/风险/查询等具体业务语义交给 rule/LLM/semantic 脑区，SNN 只保留纯聊天。
+_TEXT_SNN_HANDLED_CONCEPTS = frozenset({
+    "chitchat",
+})
+
+
+def _text_is_snn_business_scope(text: str) -> bool:
+    """文本是否超出 SNN 现阶段能力（具体业务语义）。
+
+    对 text 信号用 _text_to_concepts 编码，若概念含任何非 chitchat 的
+    业务语义（approval/danger/query/urgency/escalation/rejection/novelty
+    等），说明这是 SNN 尚无概念表征的具体业务问题 → 返回 True，SNN 应
+    声明 out_of_scope，由 rule/LLM/semantic 承接。
+    """
+    if not text:
+        return False
+    concepts = _text_to_concepts(text)
+    if not concepts:
+        # 无概念命中：可能是任意自然语言（SNN 无把握），视为业务范畴拦下，
+        # 避免 SNN 用 lexeme 通路对未知文本硬答"什么"。
+        return True
+    # 只要含任一非 chitchat 概念，即超出 SNN 现阶段能力
+    return any(k not in _TEXT_SNN_HANDLED_CONCEPTS for k in concepts)
 
 _OUTPUT_DECISION = {
     32: "auto_approve",
@@ -1581,6 +1610,31 @@ class SNNRegion:
         self._stats["reason_calls"] += 1
 
         try:
+            # 文本业务语义拦截（用户 2026-12-08）：SNN 尚无文字概念表征，
+            # 报销/风险/查询等具体业务语义不应由 SNN 硬答。对 text 信号
+            # 用 _text_to_concepts 判定：若含非 chitchat 业务概念（或无概念
+            # 命中），SNN 显式声明不负责，交由 rule/LLM/semantic 承接。
+            # 纯聊天（chitchat）仍留给 SNN。
+            sig_type_l = (signal.type or "").lower()
+            if sig_type_l == "text":
+                text = str((signal.payload or {}).get("text", ""))
+                if _text_is_snn_business_scope(text):
+                    self._record_out_of_scope(signal.type or "<empty>", True)
+                    return RegionResult(
+                        region="snn", ok=True, result=None,
+                        context={
+                            "input_neurons": [],
+                            "reason": "SNN 无文字概念表征，文本含具体业务语义，声明不负责",
+                            "scope": "declared_dead_zone",
+                            "signal_type_known": True,
+                            "text_business": True,
+                            "stats": self.snn.stats(),
+                            "exploration_rate": self._stats["exploration_rate"],
+                            "health": self.health(),
+                        },
+                        elapsed_ms=(time.time() - start) * 1000,
+                    )
+
             # 编码输入
             input_neurons = self._encode_signal(signal)
             strength = 2.0 + (signal.urgency / 100.0) * 3.0  # 0.0-3.0
