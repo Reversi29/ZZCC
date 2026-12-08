@@ -2086,6 +2086,12 @@ class SNNRegion:
         # _proliferation_pressure 卡 0.015 永远达不到 0.5 阈值→系统永不自主扩张。
         # 直接镜像当前 dict（已截断至 50 条，体积可控）。
         self._stats["out_of_scope_list"] = dict(self._out_of_scope)
+        # 立即落盘：reason() 不调 _auto_save，stats 只在这里更新，
+        # 不落盘则重启后 _out_of_scope 全丢（压力假饱和的另一半根因）。
+        try:
+            self._save_stats()
+        except Exception as _e:
+            logger.warning("snn: save out_of_scope stats failed: %s", str(_e))
         logger.info(
             "snn: out_of_scope signal_type=%r (known_type=%s, total=%d) — "
             "declared out of scope, not counted as failure",
