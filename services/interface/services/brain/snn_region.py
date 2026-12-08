@@ -651,9 +651,19 @@ class SNNRegion:
             rid = _SENTIENCE_RELAY_BASE + i
             self._ensure_dynamic_neuron(rid, NeuronType.EXCITATORY)
             if len(self.snn.out_edges.get(rid, ())) == 0:
+                # 受体分化（Phase 4）：同一调质信号对不同输出边产生分化效应。
+                # 促进维（threat/urgency——驱动 escalate）→ d1 受体；
+                # 抑制维（safety/familiarity——驱动批准）→ d2 受体。
+                # 默认因子 1.0（零行为变化），受控激活后才产生分化。
+                rec = "none"
+                if dim in ("threat", "urgency"):
+                    rec = "d1"
+                elif dim in ("safety", "familiarity"):
+                    rec = "d2"
                 for out_nid in _SENTIENCE_RELAY_OUT_TARGETS:
                     if out_nid < self.snn.num_neurons:
-                        self.snn.connect(rid, out_nid, weight=_SENTIENCE_RELAY_OUT_WEIGHT, step=1)
+                        self.snn.connect(rid, out_nid, weight=_SENTIENCE_RELAY_OUT_WEIGHT, step=1,
+                                         receptor_type=rec)
                 self.snn.neurons[rid].threshold = _SENTIENCE_RELAY_THRESHOLD
             if len(self.snn.out_edges.get(nid, ())) == 0:
                 self.snn.connect(nid, rid, weight=_SENTIENCE_RELAY_IN_WEIGHT, step=1)

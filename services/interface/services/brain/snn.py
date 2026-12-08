@@ -403,6 +403,8 @@ class SNN:
         conn._stp_max_fac = self.stp_max_fac
         conn._stp_tau_dep = self.stp_tau_dep
         conn._stp_tau_fac = self.stp_tau_fac
+        conn._receptor_d1_factor = self.receptor_d1_factor
+        conn._receptor_d2_factor = self.receptor_d2_factor
         self.out_edges[source][target] = conn
         self.in_edges[target][source] = conn
         return True
@@ -1481,6 +1483,12 @@ class SNN:
         # nmda_tau 给"准同步"一个容差：目标已因其他输入去极化时，
         # 即使 gap 略大于 step 仍算同步（NMDA 通道已打开）。
         self.nmda_tau: int = int(_os.environ.get("SNN_NMDA_TAU", "2"))
+        # ── 受体分化因子（Phase 4）──
+        # d1 促进传递（>1），d2 抑制传递（<1）。默认 1.0（无分化，零行为变化）。
+        # 激活时设为偏离 1.0（如 d1=1.05/d2=0.95）——受控验证后才启用，
+        # 避免破坏精确放电组合（12/12 eval）。
+        self.receptor_d1_factor: float = float(_os.environ.get("SNN_RECEPTOR_D1", "1.0"))
+        self.receptor_d2_factor: float = float(_os.environ.get("SNN_RECEPTOR_D2", "1.0"))
         # 已有边批量下推（新边由 connect() 下推）
         self._sync_stp_params_to_edges()
 
@@ -1555,6 +1563,8 @@ class SNN:
                 conn._stp_max_fac = self.stp_max_fac
                 conn._stp_tau_dep = self.stp_tau_dep
                 conn._stp_tau_fac = self.stp_tau_fac
+                conn._receptor_d1_factor = self.receptor_d1_factor
+                conn._receptor_d2_factor = self.receptor_d2_factor
 
     def reset_stp(self):
         """重置所有边的 STP 瞬时态（短时程可塑性）。
