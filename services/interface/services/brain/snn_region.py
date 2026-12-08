@@ -1448,6 +1448,79 @@ class SNNRegion:
         except Exception as e:
             logger.warning(f"snn_region: off-target suppress failed: {e}")
 
+    def _compute_prediction_error(self, outputs: Dict[int, bool]) -> Optional[Dict[str, Any]]:
+        """P3 预测编码：概念中继放电 → 预测输出层放电强度，与实际对比。
+
+        生成模型/预测编码的核心：概念层（220+ 经中继 230+）是高层表征，
+        应能预测核心输出层（32-37 + 动态输出槽）的期望激活。预测误差低 =
+        概念层能预测输出 = 网络内生自洽（替代外部 shadow 事后对比）。
+
+        预测模型：对每个输出神经元 o，预测强度 = Σ(概念中继 c 放电 × 连接权重)。
+        实际：输出神经元是否放电（last_fire_time>=0）。
+        预测误差 = 1 - (预测最强输出与实际放电输出的匹配度)。
+
+        不改决策，纯观测——记录到 _stats 供 readiness 内生 teacher_aligned。
+        """
+        try:
+            # 1. 概念中继实际放电（本窗口放过电）
+            concept_relay_fired = [
+                nid for nid in range(_CONCEPT_RELAY_BASE, self.snn.num_neurons)
+                if self.snn.neurons[nid].last_fire_time >= 0
+            ]
+            if not concept_relay_fired:
+                return None  # 无概念激活，无预测可算
+
+            # 2. 输出神经元全集（固定 32-37 + 动态注册槽）
+            outputs_list = list(self._OUTPUT_NEURONS)
+            for nid in self.output_registry.all_actions().values():
+                if nid not in outputs_list and nid < self.snn.num_neurons:
+                    outputs_list.append(nid)
+
+            # 3. 预测强度：概念中继放电经连接权重线性组合
+            predicted: Dict[int, float] = {}
+            for out_nid in outputs_list:
+                pred = 0.0
+                for c_nid in concept_relay_fired:
+                    conn = self.snn.out_edges.get(c_nid, {}).get(out_nid)
+                    if conn is not None:
+                        pred += max(0.0, conn.weight)
+                predicted[out_nid] = pred
+
+            # 4. 预测概率分布（softmax 归一化）
+            total_pred = sum(predicted.values())
+            if total_pred <= 0:
+                return None
+            pred_probs = {o: predicted[o] / total_pred for o in predicted}
+
+            # 5. 实际输出放电（one-hot）
+            actual_fired = [
+                nid for nid in outputs_list
+                if nid < len(self.snn.neurons) and self.snn.neurons[nid].last_fire_time >= 0
+            ]
+            if not actual_fired:
+                return None  # 无实际输出，预测误差不可算
+
+            # 6. 预测误差：预测概率分布 vs 实际 one-hot 的 1 - 匹配概率
+            #    匹配概率 = 实际放电输出在预测分布中的总概率
+            match_prob = sum(pred_probs.get(o, 0.0) for o in actual_fired)
+            prediction_error = max(0.0, min(1.0, 1.0 - match_prob))
+
+            # 7. 预测 top-1 与实际 top-1 是否一致（决策级匹配）
+            pred_top = max(pred_probs, key=pred_probs.get)
+            actual_top = max(actual_fired, key=lambda o: predicted.get(o, 0.0))
+            top_match = pred_top == actual_top
+
+            return {
+                "prediction_error": round(prediction_error, 4),
+                "concept_relay_fired": len(concept_relay_fired),
+                "pred_top": pred_top,
+                "actual_top": actual_top,
+                "top_match": top_match,
+                "match_prob": round(match_prob, 4),
+            }
+        except Exception:
+            return None
+
     def _decode_output(self, outputs: Dict[int, bool],
                         active: List[int],
                         window_fires: Optional[Dict[int, int]] = None) -> Optional[CognitionResult]:
@@ -1680,6 +1753,15 @@ class SNNRegion:
 
             # 记录探索率
             self._stats["exploration_rate"] = self.snn._exploration_rate
+
+            # P3 预测编码：概念中继放电 → 预测输出层，记录预测误差（内生对齐度）
+            # 预测误差低 = 概念层能预测输出 = 网络自洽，替代外部 shadow 事后对比。
+            pred_info = self._compute_prediction_error(outputs)
+            if pred_info is not None:
+                self._stats["prediction_error"] = pred_info["prediction_error"]
+                self._stats["prediction_top_match"] = pred_info["top_match"]
+                self._stats["prediction_match_prob"] = pred_info["match_prob"]
+                self._stats["prediction_concept_relay_fired"] = pred_info["concept_relay_fired"]
 
             active = [n.id for n in self.snn.neurons
                       if n.last_fire_time >= 0 and (self.snn.time - n.last_fire_time) <= 10]
@@ -2917,23 +2999,32 @@ class SNNRegion:
             weight_stability = 0.0
 
         # ── 指标 3: 教师分歧率 ─────────────────────────────
-        # shadow(学生副本)与主 SNN(教师)的 disagreement 占比。
-        # 分歧率高 → 学生还没学会教师判断;低 → 学生已吸收教师知识。
-        agree = float(s.get("agreement", 0))
-        dis = float(s.get("disagreement", 0))
-        # agreement/disagreement 只在 shadow region 的 _stats 里累加
-        # (ShadowSNNRegion.reason 写 self._stats)。主 region 自身不积累
-        # 对比统计 → 主 readiness 的 teacher_aligned 结构性恒为 0.0
-        # (权重 0.25 的最大单项永久归零)。回退读 shadow 对比统计，
-        # 让教师自主接管评分反映真实学生分歧。
-        # shadow 自身调用时已有值，不会触发回退。
-        if not (agree or dis):
-            agree, dis = self._load_shadow_compare_stats()
-        total_comp = agree + dis
-        if total_comp > 0:
-            teacher_align = 1.0 - (dis / total_comp)
+        # P3 预测编码：优先用内生预测误差（概念层预测输出层）。
+        # 预测误差低 = 网络自洽，无需外部 shadow 对比。
+        # 回退：无预测样本时用 shadow 事后对比（保留旧机制）。
+        pred_err = float(s.get("prediction_error", -1.0))
+        if pred_err >= 0:
+            # 预测误差 0~1，低=自洽。teacher_align = 1 - 预测误差。
+            # 加平滑：预测误差 0.5 时 teacher_align=0.5（中性）。
+            teacher_align = max(0.0, min(1.0, 1.0 - pred_err))
+            agree = 0
+            dis = 0  # 内生预测误差路径无外部对比统计
         else:
-            teacher_align = 0.0  # 无对比样本,视为未对齐
+            agree = float(s.get("agreement", 0))
+            dis = float(s.get("disagreement", 0))
+            # agreement/disagreement 只在 shadow region 的 _stats 里累加
+            # (ShadowSNNRegion.reason 写 self._stats)。主 region 自身不积累
+            # 对比统计 → 主 readiness 的 teacher_aligned 结构性恒为 0.0
+            # (权重 0.25 的最大单项永久归零)。回退读 shadow 对比统计，
+            # 让教师自主接管评分反映真实学生分歧。
+            # shadow 自身调用时已有值，不会触发回退。
+            if not (agree or dis):
+                agree, dis = self._load_shadow_compare_stats()
+            total_comp = agree + dis
+            if total_comp > 0:
+                teacher_align = 1.0 - (dis / total_comp)
+            else:
+                teacher_align = 0.0  # 无对比样本,视为未对齐
 
         # ── 指标 4: 固化度 ──────────────────────────────────
         # EWC 重要性均值:已锁定知识程度(0~10)。均值 ≥2 → 明显固化。
