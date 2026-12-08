@@ -2069,6 +2069,12 @@ class SNN:
                 self.inject_weighted(sustain_weights)
             outputs = self.step()
             active = self.get_active_neurons()
+            # 先累积窗口放电集，再记录帧——这样每帧能带上「截至本步的窗口累计」。
+            # active 是瞬时布尔（is_firing，放电后膜电位清零+不应期，下一步即 False），
+            # 单步只能抓到 3-5 个；窗口累计才是本次推理真实激活的神经元集合。
+            # 顺序关键：累积必须在帧 append 之前，否则末帧永远拿不到本步自身。
+            _fired_this_window.update(active)
+
             # 活动流记录（仅在有活动时记录，空步跳过省内存）
             if active:
                 mem_snap = {
@@ -2079,6 +2085,9 @@ class SNN:
                     "step": step,
                     "t": self.time,
                     "active": active,
+                    # 窗口累计集（截至本步所有放过电的神经元）——纯新增观测键，
+                    # 不改 active 的瞬时语义。消费方：反刍回放、SSE 面板。
+                    "window_fired": sorted(_fired_this_window),
                     "membrane": mem_snap,
                     "outputs": {str(k): bool(v) for k, v in outputs.items() if v},
                 })
@@ -2091,12 +2100,10 @@ class SNN:
             # 探索机制
             if active and self._explore(active):
                 boundary_detected = True
-            # EWC 累积集：本步放电的神经元必须立刻捕获——
-            # is_firing 只在放电的那一步为 True，下一步膜电位衰减后就 False。
-            # 若在循环结束后采样，信号已传播完，active 恒空 → EWC 永不累积
-            # （shadow ewc_count=0 的根因，主 SNN 的 2222 键全靠历史存量）。
-            if active:
-                _fired_this_window.update(active)
+            # EWC 累积集已在帧记录前累积（_fired_this_window.update(active)），
+            # 此处不再重复。历史：原实现在循环结束后才采样，
+            # is_firing 只在放电那一步为 True，信号传播完就变 False，
+            # 导致循环后采样恒空 → EWC 永不累积（shadow ewc_count=0 的根因）。
 
             # 如果输出已稳定，提前退出
             fired_outputs = [nid for nid, v in outputs.items() if v]

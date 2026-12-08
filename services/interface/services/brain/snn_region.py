@@ -2910,8 +2910,13 @@ class SNNRegion:
         if trace:
             output_set = set(getattr(self, "_OUTPUT_NEURONS", [32, 33, 34, 35, 36, 37]))
             active_union: list[int] = []
+            # 优先用窗口累计集（window_fired）：本次推理整个窗口内放过电的全部神经元。
+            # 瞬时口径（active）因放电后膜电位清零+不应期，每步只抓 3-5 个，
+            # 10 步合并仅 8 个 → 回放只能重放极少数神经元，内源活性几乎缺失。
+            # 向后兼容：旧 trace 无 window_fired 键时回退用 active。
             for f in trace:
-                for nid in f.get("active", []):
+                wf = f.get("window_fired")
+                for nid in (wf if wf is not None else f.get("active", [])):
                     # 排除输出层：回放是内源保持活性，不直接触发输出决策
                     # （输出层放电影响 _decode_output，回放不该产生决策）
                     if nid in output_set:
@@ -3480,18 +3485,28 @@ class SNNRegion:
         if not trace:
             return {"frames": [], "frame_count": 0, "active_union": []}
         active_union = sorted({nid for f in trace for nid in f.get("active", [])})
+        # 窗口累计并集：本次推理整个窗口内放过电的全部神经元。
+        # 比 active_union（瞬时并集）更能反映真实激活规模——
+        # 瞬时口径因放电后膜电位清零+不应期，每步只抓到 3-5 个。
+        # 向后兼容：旧 trace 无 window_fired 键时回退用 active 重建。
+        window_union: set = set()
+        for f in trace:
+            wf = f.get("window_fired")
+            window_union |= set(wf if wf is not None else f.get("active", []))
         frames = []
         for f in trace:
             frames.append({
                 "step": f.get("step"),
                 "t": f.get("t"),
                 "active": f.get("active", []),
+                "window_fired": f.get("window_fired", []),
                 "outputs": f.get("outputs", {}),
             })
         return {
             "frames": frames,
             "frame_count": len(frames),
             "active_union": active_union,
+            "window_union": sorted(window_union),
         }
 
     def connection_graph(self) -> dict:

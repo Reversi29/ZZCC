@@ -602,14 +602,18 @@ function renderLiveStream(body, data) {
   const astream = data.activity_stream || {};
   const frames = astream.frames || [];
   const activeUnion = astream.active_union || [];
+  // 窗口累计并集：本次推理整个窗口内放过电的全部神经元。
+  // 瞬时口径（active_union）因放电后膜电位清零+不应期，每步只抓到 3-5 个。
+  const windowUnion = astream.window_union || activeUnion;
   const shared = data.shared_neurons || [];
   const readiness = data.readiness || {};
   const health = data.health || {};
 
-  // 活动帧摘要
+  // 活动帧摘要：每步瞬时放电 + 窗口累计
   const frameInfo = frames.map(f => {
     const active = (f.active || []).map(String).join(', ');
-    return `step ${f.step ?? '?'}: [${active || '无放电'}]`;
+    const wf = (f.window_fired || []).map(String).join(', ');
+    return `step ${f.step ?? '?'}: 本步 [${active || '无放电'}] · 窗口累计 ${wf ? `[${wf}]` : '—'}`;
   }).join('<br>') || '<span style="color:var(--text-dim)">暂无帧（等待推理）</span>';
 
   // 共享神经元表格
@@ -626,7 +630,8 @@ function renderLiveStream(body, data) {
     <div class="grid" style="margin-bottom:8px">
       <div class="card"><div class="card-label">推送帧数</div><div class="card-value">${liveStreamFrameCount}</div></div>
       <div class="card"><div class="card-label">活动帧</div><div class="card-value">${astream.frame_count ?? 0}</div></div>
-      <div class="card"><div class="card-label">活跃神经元并集</div><div class="card-value">${activeUnion.length}</div></div>
+      <div class="card"><div class="card-label">活跃神经元（窗口）</div><div class="card-value">${windowUnion.length}</div></div>
+      <div class="card"><div class="card-label">活跃（瞬时）</div><div class="card-value sm">${activeUnion.length}</div></div>
       <div class="card"><div class="card-label">共享焦点</div><div class="card-value">${shared.length}</div></div>
       <div class="card"><div class="card-label">readiness</div><div class="card-value sm">${(readiness.score ?? 0).toFixed(3)}</div></div>
     </div>
