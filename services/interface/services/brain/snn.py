@@ -314,9 +314,9 @@ class SNN:
 
         # 待传播事件队列: (arrive_time, source, target, weight)
         self._pending_events: list = []  # heapq-based priority queue
-
-        # 学习参数
-        self.eta_plus: float = 0.2   # 同步放电增强率
+        # ── NMDA 电压门控（Phase 2）：记录信号到达时目标的膜电位 ──
+        # key=(src,tgt)，value=到达时刻目标的膜电位（在 add_input 前采样）。
+        # _hebbian_update 用此判断"目标是否充分去极化"，决定 LTP 窗口宽窄。
         self.eta_minus: float = 0.05 # 不同步减弱率
         self.weight_decay: float = 0.0  # 全局权重衰减
         self.max_weight: float = 3.0
@@ -544,6 +544,11 @@ class SNN:
         # 清除上一步的抑制输入
         self._inhibitory_inputs.clear()
 
+        # 清除上一推理周期的 NMDA 到达记录（若未清）
+        # 注意：NMDA 记录是单步瞬态，每步开始时清空，
+        # 只保留"本步到达"的门控信息（同步激活判据）
+        self._nmda_arrivals.clear()
+
         for _, src, tgt, weight in arrived:
             src_neuron = self.neurons[src]
             tgt_neuron = self.neurons[tgt]
@@ -551,6 +556,10 @@ class SNN:
             if src_neuron.neuron_type == NeuronType.INHIBITORY:
                 self._inhibitory_inputs[tgt] += abs(weight)
             else:
+                # NMDA 电压门控：采样目标在接收本信号前的膜电位。
+                # Mg²⁺ 阻塞解除需要目标充分去极化——高膜电位=通道打开。
+                # 记录到 _nmda_arrivals，供 _hebbian_update 用。
+                self._nmda_arrivals[(src, tgt)] = tgt_neuron.membrane
                 tgt_neuron.add_input(weight, t)
 
         # 2. 检查激活
@@ -608,6 +617,40 @@ class SNN:
 
     # ── 学习 ─────────────────────────────────────────────────
 
+    def _nmda_window_for(self, src_id: int, target_id: int, conn) -> int:
+        """NMDA 电压门控：返回 LTP 时间窗（额外步数，替换魔数 +2）。
+
+        Mg²⁺ 阻塞解除需要目标神经元充分去极化。目标膜电位越高，
+        通道打开越快，允许更长 gap 的"准同步"触发 LTP。
+
+        物理语义：
+        - target 在信号到达时膜电位 >= threshold（即将放电）
+          → 完全去极化，NMDA 全开，窗口 = nmda_tau（最宽）
+        - target 在信号到达时膜电位 = 0（静息）
+          → Mg²⁺ 阻塞，NMDA 关闭，窗口 = 0（仅传播延迟，完全同步才 LTP）
+        - 中间线性插值
+
+        Args:
+            src_id: 源神经元 ID
+            target_id: 目标神经元 ID
+            conn: 连接对象（含传播延迟 step）
+
+        Returns:
+            LTP 额外窗口步数（>=0）
+        """
+        # 信号到达时目标的膜电位（step() 里采样）
+        mem = self._nmda_arrivals.get((src_id, target_id))
+        if mem is None:
+            # 目标未在本步收到该信号（可能目标已被其他输入触发放电，
+            # 或该步无到达记录）——保守默认：仅同步传播延迟。
+            return 0
+        tgt = self.neurons[target_id]
+        thr = max(1e-6, tgt.threshold)
+        # 去极化比例：0=静息，1=达阈值（即将放电）
+        depol = min(1.0, max(0.0, mem / thr))
+        # 线性插值：静息→0 窗口，达阈值→nmda_tau 窗口
+        return int(round(self.nmda_tau * depol))
+
     def _hebbian_update(self, t: int, fired_now: set[int]):
         """STDP (Spike-Timing-Dependent Plasticity) 学习
 
@@ -628,7 +671,17 @@ class SNN:
 
                 if src_fire_t >= 0 and tgt_fire_t > src_fire_t:
                     gap = tgt_fire_t - src_fire_t
-                    if gap <= conn.step + 2:
+                    # ── NMDA 电压门控（Phase 2）──
+                    # 替换硬编码魔数 +2：LTP 窗口从"目标是否充分去极化"涌现。
+                    # Mg²⁺ 阻塞解除需要目标膜电位高——高膜电位→窗口更宽。
+                    # 语义：gap 不仅取决于传播延迟 conn.step，还取决于
+                    # 目标在信号到达时的去极化程度。
+                    #   膜电位>=threshold（将放电）→ 窗口最宽（nmda_tau）
+                    #   膜电位=0（静息）→ 窗口最窄（仅传播延迟，完全同步才 LTP）
+                    # 中间线性插值。未记录（目标未在到达步采样）→ 保守默认 step。
+                    nmda_window = self._nmda_window_for(
+                        src_id, target_id, conn)
+                    if gap <= conn.step + nmda_window:
                         # STDP LTP:源先激活,目标在窗口内跟随
                         # EWC 感知：移植突触（ewc 高）更新量缩放，防固化知识被打穿
                         # 用 _ewc_importance 而非 conn.ewc——后者从未从 EWC 表填充，恒为 0，
@@ -1252,6 +1305,12 @@ class SNN:
 
         # 待传播事件队列: (arrive_time, source, target, weight)
         self._pending_events: list = []  # heapq-based priority queue
+        # ── NMDA 电压门控（Phase 2）：记录信号到达时目标的膜电位 ──
+        # key=(src,tgt)，value=到达时刻目标的膜电位（在 add_input 前采样）。
+        # _hebbian_update 用此判断"目标是否充分去极化"，决定 LTP 窗口宽窄。
+        # 注意：SNN 类体有两个 __init__（298 死代码 / 本处生效），
+        # 必须在生效的 __init__ 里初始化，否则 step() 采样时报 AttributeError。
+        self._nmda_arrivals: dict[tuple[int, int], float] = {}
 
         # 学习参数
         self.eta_plus: float = 0.2   # 同步放电增强率
@@ -1379,6 +1438,13 @@ class SNN:
         self.stp_max_fac: float = float(_os.environ.get("SNN_STP_MAX_FAC", "0.60"))
         self.stp_tau_dep: int = int(_os.environ.get("SNN_STP_TAU_DEP", "2"))
         self.stp_tau_fac: int = int(_os.environ.get("SNN_STP_TAU_FAC", "8"))
+        # ── NMDA 电压门控参数（Phase 2）──
+        # nmda_tau：目标充分去极化时的最大 LTP 额外窗口（步数）。
+        # 生产 dt=10 模式，源放电后目标在 conn.step 延迟后收到信号，
+        # 若目标恰好同步放电（gap≈conn.step），这是"同时激活"。
+        # nmda_tau 给"准同步"一个容差：目标已因其他输入去极化时，
+        # 即使 gap 略大于 step 仍算同步（NMDA 通道已打开）。
+        self.nmda_tau: int = int(_os.environ.get("SNN_NMDA_TAU", "2"))
         # 已有边批量下推（新边由 connect() 下推）
         self._sync_stp_params_to_edges()
 
