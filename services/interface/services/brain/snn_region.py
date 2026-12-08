@@ -1941,33 +1941,6 @@ class SNNRegion:
                       if n.last_fire_time >= 0 and (self.snn.time - n.last_fire_time) <= 10]
             result = self._decode_output(outputs, active, window_fires=window_fires)
 
-            # ── 开放集识别门（2026-12-09）───────────────────
-            # 根因（假饱和）：未知类型经 _ensure_dynamic_input_slot 建立弱随机
-            # 探索连接，必然激活隐藏层→总有输出→result 永不 None→下方
-            # out_of_scope 分支永不执行→_out_of_scope 清单永不累积→
-            # _proliferation_pressure 卡 0.015 达不到 0.5 阈值→永不自主扩张。
-            #
-            # 真正的判别信号是**概念通道是否激活**：已知类型有语义先验
-            # （费用→approval 概念、风险→danger 概念）驱动概念中继 230+；
-            # 未知类型无先验，只有随机探索通路驱动。
-            #
-            # 判据：未知类型 + 概念中继未放电 → 真不认识→置 result=None，
-            # 走下方 out_of_scope 分支。已知类型不受影响（保持原决策，
-            # 不误伤已知业务）。位置必须在 log_decision 之前，让决策日志
-            # 也记录 None（SNN 声明不认识，而非硬塞某个输出）。
-            if result is not None and (signal.type or "").lower() not in _SIGNAL_TO_NEURON:
-                _concept_fired = any(
-                    self.snn.neurons[nid].last_fire_time >= 0
-                    for nid in range(_CONCEPT_RELAY_BASE, len(self.snn.neurons))
-                )
-                if not _concept_fired:
-                    result = None
-                    logger.info(
-                        "snn_region: unknown type %r recognized as out-of-set "
-                        "(no concept relay activation) → declared out_of_scope",
-                        signal.type,
-                    )
-
             elapsed = (time.time() - start) * 1000
 
             # 记录决策日志
