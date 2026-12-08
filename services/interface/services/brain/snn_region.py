@@ -3001,8 +3001,19 @@ class SNNRegion:
         # ── 指标 3: 教师分歧率 ─────────────────────────────
         # P3 预测编码：优先用内生预测误差（概念层预测输出层）。
         # 预测误差低 = 网络自洽，无需外部 shadow 对比。
-        # 回退：无预测样本时用 shadow 事后对比（保留旧机制）。
+        # 内存无样本时回退读磁盘 stats（服务重启后仍能恢复），
+        # 最后回退 shadow 事后对比（保留旧机制）。
         pred_err = float(s.get("prediction_error", -1.0))
+        if pred_err < 0:
+            # 服务进程可能未触发概念放电，回退读主网络 stats 文件
+            try:
+                main_stats_path = os.path.join(
+                    _default_brain_config_dir(), "snn_network_stats.json")
+                with open(main_stats_path, "r", encoding="utf-8") as f:
+                    main_stats = json.load(f)
+                pred_err = float(main_stats.get("prediction_error", -1.0))
+            except Exception:
+                pred_err = -1.0
         if pred_err >= 0:
             # 预测误差 0~1，低=自洽。teacher_align = 1 - 预测误差。
             # 加平滑：预测误差 0.5 时 teacher_align=0.5（中性）。
