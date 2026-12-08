@@ -1941,6 +1941,26 @@ class SNNRegion:
                       if n.last_fire_time >= 0 and (self.snn.time - n.last_fire_time) <= 10]
             result = self._decode_output(outputs, active, window_fires=window_fires)
 
+            # ── 开放集识别门（2026-12-09 第四次，安全版）─────────
+            # 目标：让未知信号类型（weather_alert 等）也能累积到
+            # _out_of_scope，使 _proliferation_pressure 能突破 0.5 触发扩容。
+            #
+            # 生产实测（2026-12-09 容器内）：text 与 weather_alert 解码结果
+            # 完全相同（都 chat 0.426），输出侧无法区分。
+            # 前三个版本（概念中继全局/窗口判据、无条件 force None）均失败或
+            # 误伤 text 聊天，已 revert（见 7709996）。
+            #
+            # 本版判据：排除 sig_type == "text"（它有独立的 declared_dead_zone
+            # 分支 1839 行处理，无需本门）。其余未知类型 → result=None，
+            # 走下方 out_of_scope 分支。
+            _st_l = (signal.type or "").lower()
+            if result is not None and _st_l not in _SIGNAL_TO_NEURON and _st_l != "text":
+                result = None
+                logger.info(
+                    "snn_region: unknown signal type %r → declared out_of_scope",
+                    signal.type,
+                )
+
             elapsed = (time.time() - start) * 1000
 
             # 记录决策日志
