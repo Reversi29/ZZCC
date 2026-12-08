@@ -513,6 +513,13 @@ class SNNRegion:
         # out_of_scope 事件抬升，随时间（PROLIFERATION_REQUEST_DECAY_S）衰减。
         self._proliferation_request = 0.0
         self._proliferation_request_ts = 0.0  # 最近请求的 wall-clock 时间戳
+        # P6 tonic/phasic：跨推理保留的基线兴奋性水平（tonic_levels）。
+        # 生物调质有 tonic（基线持续）和 phasic（突发脉冲）两种模式。
+        # tonic 是持续基线（跨推理保留，持久化），phasic 是瞬时偏差（单步脉冲）。
+        # key=neuron_id，value=tonic 基线强度（EMA 平滑，持久化到 stats）。
+        self._tonic_levels: Dict[int, float] = {}
+        # tonic/phasic 分离开关（生产默认关，观测验证后再开）
+        self._tonic_phasic_enabled = False
 
     def _register_signal_type(self, sig_type: str) -> int:
         """注册信号类型到动态输入槽(新类型有新槽,不挤占旧槽)。
@@ -1870,6 +1877,33 @@ class SNNRegion:
                 nid: w for nid, w in cont_weights.items()
                 if _SENTIENCE_BASE <= nid < _SENTIENCE_BASE + len(_SENTIENCE_DIM_ORDER)
             }
+            # P6 tonic/phasic 分离：连续通道强度分基线（tonic，跨推理保留）
+            # 与瞬时偏差（phasic，单步脉冲）。生物调质 tonic（基线持续）与
+            # phasic（突发）两种模式。当前实现仅持续注入感受通道，P6 把
+            # 连续通道 200/201 的 tonic 基线也纳入持续注入（跨推理保留），
+            # phasic 偏差保留一次性注入（cont_weights）。
+            # 开关默认关（观测验证后再开）——开启后连续通道跨推理保留基线，
+            # 可能改变决策（持续兴奋），须先受控验证 eval 12/12。
+            if self._tonic_phasic_enabled:
+                for nid, w in cont_weights.items():
+                    if not (0 <= nid < self.snn.num_neurons):
+                        continue
+                    # P6 关键约束：tonic 基线只作用于感受通道（202-207），
+                    # 这些已经速率编码（sustain_weights）且连输出层不连隐藏层——
+                    # 提高基线不破坏档位槽→隐藏层精确放电组合。连续通道
+                    # 200/201（mag/urgency）连隐藏层，持续注入会破坏 AND 门
+                    # （实测 eval 12/12→6/12），故 tonic 不覆盖它们。
+                    if not (_SENTIENCE_BASE <= nid < _SENTIENCE_BASE + len(_SENTIENCE_DIM_ORDER)):
+                        continue
+                    prev = self._tonic_levels.get(nid, 0.0)
+                    # EMA：tonic 缓慢追踪当前强度（alpha=0.1，10 次推理收敛）
+                    new_tonic = prev * 0.9 + w * 0.1
+                    self._tonic_levels[nid] = new_tonic
+                # tonic 基线纳入持续注入（截到 1.0，防累积超阈值破坏决策）
+                tonic_weights = {
+                    nid: min(1.0, t) for nid, t in self._tonic_levels.items()
+                }
+                sustain_weights = {**sustain_weights, **tonic_weights}
             outputs, boundary_detected, window_fires, activity_trace = self.snn.step_with_learning(
                 input_neurons, strength, weights=cont_weights, sustain_weights=sustain_weights or None
             )
