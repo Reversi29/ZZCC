@@ -68,6 +68,151 @@ function chatUpload(path, file) {
   });
 }
 
+// ── 群聊模式（三方：用户 / SNN / LLM 老师）─────────────────────
+// 用户 2026-12-10：SNN 群聊里和 LLM 老师交流，用户参与，
+// SNN 世界观/价值观在对话中社会性形成。
+// 后端：/api/v1/brain/chat/*（group_chat.py）。SNN 用 lexeme 语块表达
+// （牙牙学语是正常的），LLM 老师评判+引导，反馈回灌塑造价值观。
+let chatMode = 'dm';   // 'dm' 一对一 | 'group' 三方群聊
+
+let groupState = {
+  sessionId: null,
+  messages: [],   // [{sender, text, ts, meta}]
+  loading: false,
+  verdictCount: { correct: 0, wrong: 0 },
+};
+
+const GROUP_META = {
+  user: { avatar: '🧑', name: '我', side: 'msg-right' },
+  snn: { avatar: '🤖', name: 'SNN', side: 'msg-left' },
+  llm: { avatar: '🎓', name: 'LLM 老师', side: 'msg-left' },
+};
+
+function groupMessageHTML(m) {
+  const meta = GROUP_META[m.sender] || { avatar: '💬', name: m.sender, side: 'msg-left' };
+  const side = meta.side;
+  const time = m.ts ? fmtTime(String(m.ts).replace(' ', 'T')) : '';
+  let extra = '';
+  if (m.sender === 'snn' && m.meta && m.meta.state) {
+    const st = m.meta.state;
+    const lex = m.meta.lexeme_id ? ' · 语块 <code>' + esc(m.meta.lexeme_id) + '</code>' : '';
+    extra = '<div class="group-meta">🧠 ' + esc(st.decision || '?')
+      + (typeof st.confidence === 'number' ? ' · conf=' + st.confidence.toFixed(2) : '')
+      + lex + '</div>';
+  }
+  // LLM 老师的评判结果标记（反馈已回灌 = SNN 价值观被塑造的证据）
+  if (m.sender === 'llm' && m.meta && m.meta.verdict !== undefined) {
+    const ok = m.meta.verdict === true;
+    extra = '<div class="group-meta">' + (ok ? '✅ SNN 说对了' : '❌ SNN 说偏了（反馈已回灌）') + '</div>';
+  }
+  // LLM 回复里的 [SNN_VERDICT:xxx] 是回灌协议标记，不展示给用户
+  const body = m.sender === 'llm'
+    ? String(m.text || '').replace(/\[SNN_VERDICT:(?:correct|wrong)\]/g, '').replace(/\n{3,}/g, '\n\n').trim()
+    : m.text;
+  return '<div class="chat-row ' + side + '">\n'
+    + '  <div class="chat-avatar">' + meta.avatar + '</div>\n'
+    + '  <div class="chat-bubble-wrap">\n'
+    + '    <div class="chat-name">' + esc(meta.name) + '</div>\n'
+    + '    <div class="chat-bubble"><div class="chat-text">' + esc(body).replace(/\n/g, '<br>') + '</div>' + extra + '</div>\n'
+    + '    <div class="chat-time">' + time + '</div>\n'
+    + '  </div>\n</div>';
+}
+
+function renderGroupMessages() {
+  const list = document.getElementById('chat-msg-list');
+  if (!list || chatMode !== 'group') return;
+  list.innerHTML = groupState.messages.map(groupMessageHTML).join('') ||
+    '<div style="text-align:center;color:#6c7690;padding:20px;">开始群聊：SNN 会与 LLM 老师一起回应你的发言</div>';
+  list.scrollTop = list.scrollHeight;
+}
+
+function updateGroupStats() {
+  const el = document.getElementById('group-stats');
+  if (!el) return;
+  el.textContent = '会话 ' + (groupState.sessionId || '无') +
+    ' · 反馈 ' + groupState.verdictCount.correct + '✓ / ' + groupState.verdictCount.wrong + '✗';
+}
+
+// 切换聊天模式（DM / 群聊），切后重渲染
+async function switchChatMode(mode) {
+  chatMode = mode;
+  // 切到群聊时停掉 DM 轮询（否则 pollMessages 每 3s 把 DM 消息覆盖回列表）
+  if (mode === 'group') stopPolling();
+  else startPolling();
+  document.querySelectorAll('.chat-mode-tab').forEach(t => {
+    t.classList.toggle('active', t.dataset.mode === mode);
+  });
+  const statsEl = document.getElementById('group-stats');
+  if (statsEl) statsEl.style.display = mode === 'group' ? 'block' : 'none';
+  if (mode === 'group') {
+    await groupEnsureSession();
+    renderGroupMessages();
+    updateGroupStats();
+  } else {
+    renderMessages();
+  }
+}
+
+async function groupEnsureSession() {
+  if (groupState.sessionId) return groupState.sessionId;
+  try {
+    const res = await chatPost('/brain/chat/session', {});
+    groupState.sessionId = (res.session && (res.session.id || res.session.session_id)) || null;
+    if (groupState.sessionId) {
+      const h = await chatFetch('/brain/chat/history?session_id=' + groupState.sessionId);
+      groupState.messages = (h.session && h.session.messages) || [];
+    }
+  } catch (e) {
+    console.warn('群聊会话创建失败', e);
+  }
+  return groupState.sessionId;
+}
+
+// 群聊发送：用户发言 → SNN 表达 → LLM 老师回应
+async function groupSendText() {
+  const input = document.getElementById('chat-input');
+  const text = (input ? input.value : '').trim();
+  if (!text || groupState.loading) return;
+  if (input) input.value = '';
+  groupState.loading = true;
+  // 1. 本地先显示用户消息（乐观更新）
+  groupState.messages.push({ sender: 'user', text, ts: new Date().toISOString(), meta: {} });
+  renderGroupMessages();
+  showChatTyping(true);
+  try {
+    const res = await chatPost('/brain/chat/message', {
+      text, session_id: groupState.sessionId,
+    });
+    groupState.sessionId = res.session_id || groupState.sessionId;
+    // 2. 取 SNN + LLM 回应（跳过已本地添加的 user）
+    for (const m of (res.messages || [])) {
+      if (m.sender === 'user') continue;
+      groupState.messages.push(m);
+      if (m.sender === 'llm' && m.meta && m.meta.verdict !== undefined) {
+        groupState.verdictCount[m.meta.verdict ? 'correct' : 'wrong']++;
+      }
+    }
+    updateGroupStats();
+  } catch (e) {
+    groupState.messages.push({
+      sender: 'llm', text: '⚠️ 群聊请求失败: ' + e.message,
+      ts: new Date().toISOString(), meta: {},
+    });
+  } finally {
+    groupState.loading = false;
+    showChatTyping(false);
+    renderGroupMessages();
+  }
+}
+
+function showChatTyping(on) {
+  const box = document.getElementById('chat-typing');
+  if (!box) return;
+  box.style.display = on ? 'block' : 'none';
+  box.textContent = on ? 'SNN 与 LLM 老师正在回应...' : 'SNN 智能体正在输入...';
+}
+
+// ── 工具 ──
 function fmtTime(ts) {
   const d = new Date(ts);
   const now = new Date();
@@ -215,6 +360,8 @@ function messageHTML(m) {
 }
 
 function renderMessages() {
+  // 群聊模式下不渲染 DM 消息（DM 轮询 pollMessages 会覆盖群聊列表）
+  if (chatMode !== 'dm') return;
   const list = document.getElementById('chat-msg-list');
   if (!list) return;
   list.innerHTML = chatState.messages.map(messageHTML).join('');
@@ -224,6 +371,8 @@ function renderMessages() {
 
 // ── 消息发送 ──
 async function sendText() {
+  // 群聊模式：走三方群聊（用户+SNN+LLM老师）
+  if (chatMode === 'group') return groupSendText();
   const input = document.getElementById('chat-input');
   const text = (input.value || '').trim();
   if (!text) return;
@@ -420,6 +569,11 @@ async function renderSnnChat(container) {
         </div>
       </div>
       <div class="chat-main">
+        <div class="chat-mode-tabs">
+          <button class="chat-mode-tab active" data-mode="dm" onclick="switchChatMode('dm')">💬 一对一</button>
+          <button class="chat-mode-tab" data-mode="group" onclick="switchChatMode('group')">👥 三方群聊</button>
+          <span id="group-stats" class="group-stats" style="display:none"></span>
+        </div>
         <div class="chat-header">
           <div class="chat-header-title">SNN 智能体 <span class="chat-header-badge">AI</span></div>
           <div class="chat-header-actions">
