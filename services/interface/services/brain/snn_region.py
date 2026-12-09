@@ -614,6 +614,18 @@ class SNNRegion:
                 for nid in nids:
                     if nid not in neurons:
                         neurons.append(nid)
+                # ── 语义域统计学习(阶段C) ──
+                # 字源结构激活后：观察共现（统计语义域），并激活语义域神经元。
+                # 不查 _RADICAL_SEMANTIC（二次查表禁用），SNN 自己统计。
+                if nids and self._has_semantic_domain():
+                    try:
+                        self._semantic_domain.observe(nids)
+                        dom_nids = self._semantic_domain.active_domains(nids)
+                        for dnid in dom_nids:
+                            if dnid not in neurons:
+                                neurons.append(dnid)
+                    except Exception:
+                        pass
             except Exception:
                 pass
 
@@ -635,6 +647,23 @@ class SNNRegion:
             return True
         except Exception:
             self._etymology_disabled = True
+            return False
+
+    def _has_semantic_domain(self) -> bool:
+        """懒加载语义域学习器(失败返回 False 并禁用,不阻断推理)。"""
+        if getattr(self, "_semantic_domain", None) is not None:
+            return True
+        if getattr(self, "_semantic_domain_disabled", False):
+            return False
+        try:
+            from services.brain.semantic_domain import SemanticDomainLearner
+            # 与 neuro_registry 同模式：放 save_path 同目录（生产=config_dir，测试=临时目录）
+            persist = os.path.join(
+                os.path.dirname(self.save_path), "semantic_domain.json")
+            self._semantic_domain = SemanticDomainLearner(self, persist)
+            return True
+        except Exception:
+            self._semantic_domain_disabled = True
             return False
 
     # ── 连续调制通道(v4) ─────────────────────────────────────

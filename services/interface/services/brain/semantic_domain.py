@@ -1,0 +1,257 @@
+# -*- coding: utf-8 -*-
+"""semantic_domain.py — 语义域统计学习（阶段C）。
+
+定位：让 SNN **自己**从字形结构统计出语义域，而非查 `_RADICAL_SEMANTIC`
+（查表=二次查表，用户 2026-12-09 裁定禁用）。
+
+与字源通道（etymology_channel）的关系
+------------------------------------
+字源通道（阶段B）只做「结构特征 → 输入神经元」编码，是**认字**。
+本模块做**语义域统计**：从「共享部首/声符的字反复共现」统计出语义簇，
+是 SNN 理解「自己在说什么」的第二步。
+
+为什么不查 `_RADICAL_SEMANTIC`
+-----------------------------
+`radical_semantic("水")→"water"` 是人工预设的语义映射。若把「水→water」
+喂给 SNN，SNN 只学会查表，永远学不会自己判断。真方向：SNN 从结构共现
+统计语义域——「江/河/湖/海」共享 `rad:水`，反复共现后应聚成一簇。
+
+核心机制（共现 Hebbian，非查表）
+--------------------------------
+1. **共现累积**：每次字源结构神经元集激活时，统计该集合的**共现频率**。
+   「江」= {rad:水, sheng:工, 形声}，「河」= {rad:水, sheng:可, 形声}。
+   `rad:水` 与「形声类型」常共现（水旁字多为形声），
+   `rad:水` 与 `sheng:工/可/奇...` 各自低频共现。
+2. **语义域神经元**：当某结构神经元（如 `rad:水`）出现足够多次，为其
+   创建**语义域神经元**——一个代表「所有带水旁的字」的表征。
+   同一部首/声符 → 一个语义域神经元（共享概念簇）。
+3. **泛化**：新字「汊」=水+叉，虽然从未见过，但激活 `rad:水` → 语义域
+   神经元应被激活。SNN 据此泛化：没见过的新字，也能归到已知语义域。
+
+语义域神经元如何接入 SNN
+------------------------
+- 语义域输入神经元（ID 260+）：承载「语义域激活」信号，与字源结构
+  神经元并列。
+- 语义域 → 隐藏层：亚阈值调制（同概念通道），不破坏 AND 门。
+- 语义域 → 决策：靠 STDP/反馈学习收敛，不硬编码语义映射。
+
+ID 区：语义域输入神经元从当前 num_neurons 动态分配（字源结构无上限增长，
+固定 base 会撞——rad:水 实测已到 490，语义域若固定 260 必冲突）。
+实际落点：当前网络末端（num_neurons 起），永不与字源结构/概念/感受区重叠。
+"""
+
+from __future__ import annotations
+
+import os
+import json
+import logging
+import time
+from typing import Dict, List, Optional, Set, Tuple
+
+logger = logging.getLogger(__name__)
+
+# ── ID 区 ──────────────────────────────────────────────────
+# 语义域神经元不固定 base——字源结构动态注册无上限（rad:水 实测已到 490），
+# 固定 base 会撞。改为从当前 num_neurons 动态分配，永不冲突。
+_DOMAIN_NEURON_BASE = 260        # 语义域输入神经元起点（仅作初始参考，实际动态分配）
+_DOMAIN_RELAY_BASE = 270         # 语义域中继神经元起点（同上）
+# 语义域 → 隐藏层（亚阈值调制，同概念通道，不触发 AND 门）
+_RELAY_HIDDEN_TARGETS = (17, 18, 20, 21, 26)
+_DOMAIN_RELAY_THRESHOLD = 0.95   # 中继阈值（大强度放电）
+_DOMAIN_RELAY_IN_WEIGHT = 0.4    # 语义域 → 中继
+_DOMAIN_RELAY_OUT_WEIGHT = 0.25  # 中继 → 既有隐藏层（亚阈值调制）
+
+# ── 统计参数 ──────────────────────────────────────────────
+# 语义域创建阈值：结构神经元累计出现次数 ≥ 此值才建域
+_DOMAIN_FORM_THRESHOLD = 3
+# 共现窗口：只统计最近 N 次共现（滑动窗口，避免永久积累）
+_COOCCUR_WINDOW = 50
+# 语义域激活阈值：结构神经元激活强度 × 贡献权重 ≥ 此值
+_DOMAIN_ACTIVATE_THRESHOLD = 0.5
+# 语义域 → 决策融合权重上限
+_DOMAIN_W_CEIL = 1.5
+
+
+class SemanticDomainLearner:
+    """语义域统计学习者：从结构共现统计语义簇。
+
+    用法：
+        learner = SemanticDomainLearner(region)
+        learner.observe(struct_nids)      # 每次字源结构激活后统计
+        domain_nids = learner.active_domains(struct_nids)  # 当前激活的语义域
+    """
+
+    def __init__(self, region, persist_path: Optional[str] = None):
+        self._region = region
+        # 结构神经元 ID → 语义域神经元 ID 映射
+        self._struct_to_domain: Dict[int, int] = {}
+        # 语义域神经元 ID → 结构神经元集（域成员）
+        self._domain_members: Dict[int, Set[int]] = {}
+        # 结构神经元 → 累计激活次数（用于创建语义域）
+        self._struct_count: Dict[int, int] = {}
+        # 结构神经元 → 最近共现窗口（滑动窗口）
+        self._cooccur: Dict[int, List[Set[int]]] = {}
+        self._next_domain = _DOMAIN_NEURON_BASE
+        self._next_relay = _DOMAIN_RELAY_BASE
+        self._stats = {
+            "observed": 0,
+            "domains_formed": 0,
+            "domains_activated": 0,
+        }
+        self._persist_path = persist_path
+        self._load()
+
+    # ── 持久化 ────────────────────────────────────────────
+    def _load(self) -> None:
+        if not self._persist_path or not os.path.exists(self._persist_path):
+            return
+        try:
+            with open(self._persist_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            self._struct_to_domain = {
+                int(k): int(v) for k, v in data.get("struct_to_domain", {}).items()
+            }
+            self._domain_members = {
+                int(k): set(int(x) for x in v)
+                for k, v in data.get("domain_members", {}).items()
+            }
+            self._struct_count = {
+                int(k): int(v) for k, v in data.get("struct_count", {}).items()
+            }
+            self._next_domain = int(data.get("next_domain", _DOMAIN_NEURON_BASE))
+            self._next_relay = int(data.get("next_relay", _DOMAIN_RELAY_BASE))
+            self._stats.update(data.get("stats", {}))
+            logger.info("semantic_domain: 加载持久化状态 (%d 域)", len(self._domain_members))
+        except Exception as e:
+            logger.warning("semantic_domain: 加载失败(%s)", e)
+
+    def save(self) -> None:
+        if not self._persist_path:
+            return
+        try:
+            os.makedirs(os.path.dirname(self._persist_path), exist_ok=True)
+            data = {
+                "struct_to_domain": {str(k): v for k, v in self._struct_to_domain.items()},
+                "domain_members": {str(k): list(v) for k, v in self._domain_members.items()},
+                "struct_count": {str(k): v for k, v in self._struct_count.items()},
+                "next_domain": self._next_domain,
+                "next_relay": self._next_relay,
+                "stats": self._stats,
+            }
+            with open(self._persist_path, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+        except Exception as e:
+            logger.warning("semantic_domain: 保存失败(%s)", e)
+
+    # ── 核心：共现观察 ─────────────────────────────────────
+    def observe(self, struct_nids: List[int]) -> None:
+        """观察一次字源结构激活集，累计共现。
+
+        struct_nids: 本次激活的字源结构神经元（如 [rad:水, sheng:工, 形声]）。
+        """
+        if not struct_nids:
+            return
+        struct_set = set(struct_nids)
+        self._stats["observed"] += 1
+        # 累计每个结构神经元的激活次数
+        for nid in struct_set:
+            self._struct_count[nid] = self._struct_count.get(nid, 0) + 1
+        # 滑动窗口共现
+        for nid in struct_set:
+            window = self._cooccur.setdefault(nid, [])
+            window.append(struct_set)
+            if len(window) > _COOCCUR_WINDOW:
+                window.pop(0)
+        # 创建新语义域（达到阈值即建）
+        self._maybe_form_domains(struct_set)
+        self.save()
+
+    def _maybe_form_domains(self, struct_set: Set[int]) -> None:
+        """为达到阈值的结构神经元创建语义域。"""
+        for nid in struct_set:
+            if nid in self._struct_to_domain:
+                continue  # 已有域
+            if self._struct_count.get(nid, 0) < _DOMAIN_FORM_THRESHOLD:
+                continue  # 未达阈值
+            self._form_domain(nid)
+
+    def _form_domain(self, struct_nid: int) -> int:
+        """为一个结构神经元创建语义域神经元。
+
+        语义域神经元代表「所有共享该结构的字」。同部首/声符 → 一个域。
+        """
+        if struct_nid in self._struct_to_domain:
+            return self._struct_to_domain[struct_nid]
+        # 动态分配：从当前 num_neurons 起（字源结构无上限增长，固定 base 会撞）
+        region = getattr(self, "_region", None)
+        if region is not None:
+            start = region.snn.num_neurons
+        else:
+            start = max(_DOMAIN_NEURON_BASE, self._next_domain)
+        domain_nid = start
+        relay_nid = start + 1
+        self._next_domain = start + 2
+        self._next_relay = start + 3
+        self._struct_to_domain[struct_nid] = domain_nid
+        self._domain_members[domain_nid] = {struct_nid}
+        # 确保神经元存在并建立中继子网（仅当有 region 时）
+        if region is not None:
+            self._ensure_domain_neurons(domain_nid, relay_nid)
+        self._stats["domains_formed"] += 1
+        logger.info(f"semantic_domain: 形成语义域 {domain_nid} ← 结构 {struct_nid} "
+                    f"(累计 {self._struct_count.get(struct_nid, 0)} 次)")
+        return domain_nid
+
+    def _ensure_domain_neurons(self, domain_nid: int, relay_nid: int) -> None:
+        """确保语义域输入 + 中继神经元存在并接入隐藏层。"""
+        try:
+            from services.brain.snn import NeuronType
+            region = self._region
+            # 语义域输入神经元
+            if domain_nid >= region.snn.num_neurons:
+                region.snn.add_neuron(domain_nid, NeuronType.INPUT, threshold=0.5)
+            # 语义域中继神经元
+            if relay_nid >= region.snn.num_neurons:
+                region.snn.add_neuron(relay_nid, NeuronType.EXCITATORY, threshold=0.5)
+            region.snn.neurons[relay_nid].threshold = _DOMAIN_RELAY_THRESHOLD
+            # 语义域 → 中继
+            if len(region.snn.out_edges.get(domain_nid, ())) == 0:
+                region.snn.connect(domain_nid, relay_nid,
+                                   weight=_DOMAIN_RELAY_IN_WEIGHT, step=1)
+            # 中继 → 既有隐藏层（亚阈值调制，不触发 AND 门）
+            if len(region.snn.out_edges.get(relay_nid, ())) == 0:
+                for hid in _RELAY_HIDDEN_TARGETS:
+                    if hid < region.snn.num_neurons:
+                        region.snn.connect(relay_nid, hid,
+                                           weight=_DOMAIN_RELAY_OUT_WEIGHT, step=1)
+        except Exception as e:
+            logger.warning(f"semantic_domain: 神经元建立失败({e})")
+
+    # ── 语义域激活 ─────────────────────────────────────────
+    def active_domains(self, struct_nids: List[int]) -> List[int]:
+        """返回当前激活的语义域神经元列表。
+
+        语义域激活条件：其成员结构神经元有激活（简单激活，非加权阈值）。
+        后续可加加权（结构贡献 × 激活强度）。
+        """
+        if not struct_nids:
+            return []
+        struct_set = set(struct_nids)
+        active: List[int] = []
+        for domain_nid, members in self._domain_members.items():
+            if members & struct_set:
+                active.append(domain_nid)
+        if active:
+            self._stats["domains_activated"] += 1
+        return active
+
+    # ── 状态 ──────────────────────────────────────────────
+    def status(self) -> Dict[str, object]:
+        return {
+            "domains_formed": self._stats["domains_formed"],
+            "domains_activated": self._stats["domains_activated"],
+            "observed": self._stats["observed"],
+            "struct_to_domain": len(self._struct_to_domain),
+            "next_domain": self._next_domain,
+            "next_relay": self._next_relay,
+        }
