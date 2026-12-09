@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import random
 from collections import defaultdict
 from typing import Dict, List, Optional, Set, Tuple
@@ -100,6 +101,115 @@ _DEFAULT_PARAMS = {
 }
 
 
+# ── 硬件算力感知（方案 B：max_proliferate 动态绑定设备算力）────
+# 用户 2026-12-09：max_proliferate 不写死，绑定设备算力上限百分比（默认 70%，用户可控）。
+# 设计：神经元数 = 算力预算 ÷ 每神经元成本，而非固定常量。
+# 锚点：8 核 / 8GB → 200 神经元（当前默认值），成本参数由此校准。
+_HW_BASELINE_CPU_CORES = 8.0
+_HW_BASELINE_MEM_MB = 8192.0
+_HW_BASELINE_MAX_PROLIFERATE = 200.0
+_HW_MIN_MAX_PROLIFERATE = 40          # 下限（核心不动，但动态区至少留出空间）
+_HW_DETECT_MIN_INTERVAL = 60.0        # 硬件探测最小间隔（秒，防每 tick 重读 /proc）
+_HW_CPU_WEIGHT = 0.5                  # CPU 在算力预算中的权重
+_HW_MEM_WEIGHT = 0.5                 # 内存权重
+
+
+def detect_hardware() -> Dict:
+    """探测宿主机/容器当前算力资源。
+
+    只读 /proc 与 os.cpu_count，无外部依赖（psutil 可能未装）。
+    容器内看不到宿主机全部内存时，用容器可见上限（更真实反映可用算力）。
+
+    返回:
+        {"cpu_cores", "mem_available_mb", "load_avg"}
+    """
+    info: Dict = {"cpu_cores": os.cpu_count() or 1, "mem_available_mb": 0.0,
+                  "load_avg": 0.0}
+    # 1) CPU 核数
+    try:
+        ncpu = os.cpu_count()
+        if ncpu:
+            info["cpu_cores"] = ncpu
+    except Exception:
+        pass
+    # 2) 内存基准（稳定，避免 MemAvailable 瞬时波动导致上限剧烈跳动）
+    #    优先 cgroup 限制（容器配额），无限制则用 MemTotal（宿主机共享，稳定）。
+    #    不用 MemAvailable——它是瞬时值（随负载波动），会破坏算力绑定的稳定性。
+    try:
+        mem_total_kb = 0.0
+        # 2a) cgroup 内存上限（容器配额，稳定）
+        cgroup_limit = None
+        for cg in ("/sys/fs/cgroup/memory.max",
+                   "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
+            try:
+                with open(cg, "r") as f:
+                    v = f.read().strip()
+                if v.isdigit() and int(v) > 0:
+                    cgroup_limit = int(v)
+                    break
+            except Exception:
+                pass
+        # 2b) MemTotal（宿主机共享，稳定）
+        with open("/proc/meminfo", "r") as f:
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    mem_total_kb = int(line.split()[1])
+                    break
+        # 有 cgroup 限制（且合理）用限制，否则用 MemTotal
+        if cgroup_limit and 0 < cgroup_limit < 1 << 60:  # <1PB 合理
+            info["mem_available_mb"] = cgroup_limit / 1024.0 / 1024.0
+        else:
+            info["mem_available_mb"] = mem_total_kb / 1024.0
+    except Exception:
+        pass
+    # 3) 系统负载（loadavg 1 分钟值，归一化到每核）
+    try:
+        with open("/proc/loadavg", "r") as f:
+            info["load_avg"] = float(f.read().split()[0])
+    except Exception:
+        pass
+    return info
+
+
+def compute_max_proliferate(hw: Dict, cpu_ratio: float = 0.7,
+                           mem_ratio: float = 0.7) -> int:
+    """硬件算力 → 神经元增殖上限映射。
+
+    算力预算 = (CPU 可用核 × cpu_ratio + 内存基准 × mem_ratio) 校准到基线，
+    再乘负载因子（负载高→收缩，算力真紧张；负载低→放宽）。
+    默认 cpu_ratio/mem_ratio=0.7 —— 70% 设备算力供 SNN，30% 留给他用（系统/其他服务）。
+    用户可通过 BRAIN_SNN_HW_CPU_RATIO / BRAIN_SNN_HW_MEM_RATIO 覆盖（用户可控）。
+
+    Args:
+        hw: detect_hardware() 的结果（cpu_cores / mem_available_mb 稳定基准 / load_avg）
+        cpu_ratio: CPU 算力分配比例 0~1（默认 0.7）
+        mem_ratio: 内存分配比例 0~1（默认 0.7）
+
+    返回:
+        max_proliferate 上限（≥ _HW_MIN_MAX_PROLIFERATE，取整到 10 的倍数）
+    """
+    cpu_cores = float(hw.get("cpu_cores") or 1)
+    mem_mb = float(hw.get("mem_available_mb") or _HW_BASELINE_MEM_MB)
+    load = float(hw.get("load_avg") or 0.0)
+    # 归一化比例到 0~1（防超配/欠配）
+    cpu_r = max(0.0, min(1.0, float(cpu_ratio)))
+    mem_r = max(0.0, min(1.0, float(mem_ratio)))
+    # CPU 预算：可用核数 / 基线核数 × 分配比例
+    cpu_budget = (cpu_cores / _HW_BASELINE_CPU_CORES) * cpu_r
+    # 内存预算：可用基准 / 基线基准 × 分配比例
+    mem_budget = (mem_mb / _HW_BASELINE_MEM_MB) * mem_r
+    # 取两者中较小者（短板约束），乘以基线上限
+    scale = min(cpu_budget, mem_budget)
+    # 负载因子：load/核 >1 表示算力紧张，收缩上限（最低 0.5 倍，平滑不过度）
+    # load=0 → 1.0，load=核数 → 0.5（半收缩），load=2×核数 → 0.5（下限钳制）
+    load_ratio = load / cpu_cores if cpu_cores > 0 else 0.0
+    load_factor = max(0.5, 1.0 - 0.5 * min(1.0, load_ratio))
+    cap = _HW_BASELINE_MAX_PROLIFERATE * scale * load_factor
+    # 下限保护（核心不动，但动态区至少留出空间）+ 取整到 10
+    cap = max(_HW_MIN_MAX_PROLIFERATE, cap)
+    return int(cap // 10 * 10)
+
+
 class DevelopmentDriver:
     """发育式结构形成驱动器。
 
@@ -112,6 +222,14 @@ class DevelopmentDriver:
         self.p = dict(_DEFAULT_PARAMS)
         if params:
             self.p.update(params)
+        # 硬件算力绑定状态（方案 B）
+        self._hw_last_detect = 0.0
+        self._hw_info: Dict = {}
+        self._hw_cap = 0          # 当前生效的算力上限（0=未探测）
+        self._hw_ratio_cpu = float(
+            os.environ.get("BRAIN_SNN_HW_CPU_RATIO", "0.7"))
+        self._hw_ratio_mem = float(
+            os.environ.get("BRAIN_SNN_HW_MEM_RATIO", "0.7"))
         self.stage = "embryo"        # embryo / proliferating / exploring / differentiated
         self.stage_history: List[str] = []
         self._stats = {
@@ -770,6 +888,64 @@ class DevelopmentDriver:
             "output_chain_edges": self._stats.get("output_chain_edges", 0),
             "step_evolve_events": self._stats.get("step_evolve_events", 0),
             "params": self.p,
+            # 方案 B：硬件算力绑定状态（可观测）
+            "hw": self.hw_status(),
+        }
+
+    def set_max_proliferate(self, new_max: int) -> int:
+        """热调整增殖上限（方案 B：运行中自适应）。
+
+        用户 2026-12-09：max_proliferate 动态绑定设备算力。
+        运行中负载变化时，SNN 可收缩/放宽增殖上限（护栏，防神经元无度膨胀）。
+
+        Args:
+            new_max: 新增殖上限（≥ 下限保护，取整到 10 的倍数）
+
+        Returns:
+            实际生效的上限
+        """
+        new_max = max(_HW_MIN_MAX_PROLIFERATE, int(new_max))
+        new_max = int(new_max // 10 * 10)
+        self.p["max_proliferate"] = new_max
+        return new_max
+
+    def _sync_hw_cap(self, force: bool = False) -> int:
+        """按当前硬件算力同步增殖上限（动态绑定）。
+
+        每 _HW_DETECT_MIN_INTERVAL 秒探测一次硬件（防每 tick 重读 /proc），
+        算力上限 = compute_max_proliferate(hw, ratio)。
+        若算力上限变化，热调整 max_proliferate。
+
+        Args:
+            force: True 时忽略探测间隔强制同步（首次/手动调用）
+
+        Returns:
+            当前生效的算力上限
+        """
+        import time as _t
+        now = _t.time()
+        if force or (now - self._hw_last_detect) >= _HW_DETECT_MIN_INTERVAL:
+            self._hw_info = detect_hardware()
+            self._hw_cap = compute_max_proliferate(
+                self._hw_info, self._hw_ratio_cpu, self._hw_ratio_mem)
+            self._hw_last_detect = now
+            # 若算力上限与当前参数不一致，热调整（护栏）
+            if self._hw_cap != self.p.get("max_proliferate"):
+                logger.info(
+                    f"development: hw cap sync max_proliferate "
+                    f"{self.p.get('max_proliferate')} -> {self._hw_cap} "
+                    f"(cpu_ratio={self._hw_ratio_cpu}, mem_ratio={self._hw_ratio_mem})")
+                self.set_max_proliferate(self._hw_cap)
+        return self._hw_cap
+
+    def hw_status(self) -> Dict:
+        """硬件算力绑定状态（/brain/dev/status 可观测）。"""
+        return {
+            "hw_info": self._hw_info,
+            "hw_cap": self._hw_cap,
+            "hw_ratio_cpu": self._hw_ratio_cpu,
+            "hw_ratio_mem": self._hw_ratio_mem,
+            "hw_last_detect": self._hw_last_detect,
         }
 
     def run_development_cycle(self, time: int = 0, pressure: float = 0.0) -> Dict:
@@ -782,6 +958,8 @@ class DevelopmentDriver:
             time: 时间步
             pressure: 内部增殖压力 0~1，超过 0.5 时自主突破基础上限增殖
         """
+        # 硬件算力绑定（方案 B）：增殖前同步算力上限（护栏，防无度膨胀）
+        self._sync_hw_cap(force=not bool(self._hw_cap))
         # 增殖（若动态区未满；压力感知：SNN 觉得神经元不够时自主突破上限）
         effective_max = self._effective_max_proliferate(pressure)
         if self._stats["proliferated"] < effective_max:

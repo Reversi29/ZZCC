@@ -1407,6 +1407,41 @@ async def dev_status():
         return {"ok": False, "error": str(e)}
 
 
+@router.get("/dev/hw")
+async def dev_hw():
+    """硬件算力绑定状态（方案 B：max_proliferate 动态绑定设备算力）。
+
+    用户 2026-12-09：max_proliferate 不写死，绑定设备算力上限百分比（默认 70%）。
+    返回当前硬件信息 / 算力上限 / 分配比例（用户可通过环境变量覆盖）。
+    """
+    try:
+        return {"ok": True, **snn_mod.snn_region.dev_driver.hw_status()}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+@router.post("/dev/hw")
+async def dev_hw_set(req: Request):
+    """运行时调整硬件算力分配比例（用户可控）。
+
+    用户 2026-12-09：max_proliferate 绑定设备算力，百分比用户可控。
+    Body: {"cpu_ratio": 0.7, "mem_ratio": 0.7}（缺省保留现有值）。
+    调整后立即重算算力上限并热更新 max_proliferate。
+    """
+    try:
+        body = await req.json()
+        drv = snn_mod.snn_region.dev_driver
+        if "cpu_ratio" in body:
+            drv._hw_ratio_cpu = max(0.0, min(1.0, float(body["cpu_ratio"])))
+        if "mem_ratio" in body:
+            drv._hw_ratio_mem = max(0.0, min(1.0, float(body["mem_ratio"])))
+        # 强制重算（忽略探测间隔，立即生效）
+        cap = drv._sync_hw_cap(force=True)
+        return {"ok": True, "hw_cap": cap, **drv.hw_status()}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
 @router.post("/dev/tick")
 async def dev_tick():
     """手动触发一次发育循环（增殖→突触探索→自发分簇→修剪）。
