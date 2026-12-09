@@ -1127,6 +1127,18 @@ def _text_to_concepts(text: str) -> Dict[str, float]:
     # 子类型概念叠加在 query 之上，供 SNN 选专属语块。
     if any(k in t for k in ("天气", "气温", "温度", "预报", "weather", "temperature")):
         concepts["query_weather"] = max(concepts.get("query_weather", 0.0), 0.75)
+    # 城市/地点识别（2026-12-10）：SNN 要表达含地点的天气（LLM 老师持续引导
+    # 「补城市」），必须先感知到具体地点——此前 _text_to_concepts 完全不识别
+    # 城市，「北京今天天气怎么样」与「今天天气怎么样」概念完全相同，SNN 无从
+    # 区分，永远只能回无地点语块「今天多云转晴」。开放集概念 city:<名> +
+    # 通用 location，供 SNN 经群聊反馈学会选含地点语块。
+    for _city in ("北京", "上海", "广州", "深圳", "成都", "杭州", "武汉",
+                  "西安", "南京", "重庆", "天津", "苏州", "青岛", "厦门",
+                  "长沙", "郑州", "沈阳", "大连", "宁波", "佛山", "杭州"):
+        if _city in text:
+            concepts[f"city:{_city}"] = 0.8
+            concepts["location"] = max(concepts.get("location", 0.0), 0.7)
+            break
     if any(k in t for k in ("会议", "开会", "日程", "议程", "meeting", "schedule", "calendar")):
         concepts["query_meeting"] = max(concepts.get("query_meeting", 0.0), 0.75)
     if any(k in t for k in ("几点", "时间", "什么时候", "何时", "time", "when", "钟")):
