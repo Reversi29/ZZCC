@@ -120,6 +120,16 @@ def _in_declared_dead_zone(sig_type: str, payload: Optional[Dict[str, Any]]) -> 
 # 报销/风险/查询等具体业务语义交给 rule/LLM/semantic 脑区，SNN 只保留纯聊天。
 _TEXT_SNN_HANDLED_CONCEPTS = frozenset({
     "chitchat",
+    # 通用结构化逻辑（非业务特化）：SNN 能处理算术意图。
+    # 数学是通用逻辑，与报销/审批等单个业务实例无关。
+    # 用户 2026-12-09：业务逻辑太特化，SNN 不该碰；通用计算可以。
+    "arithmetic",
+    "math_add",
+    "math_sub",
+    "math_mul",
+    "math_div",
+    "math_sqrt",
+    "math_compare",
 })
 
 

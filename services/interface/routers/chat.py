@@ -1182,7 +1182,24 @@ async def snn_reply(
                 lexeme_text = _a.reason or _a.params.get("reply_text")
                 lexeme_id = _a.params.get("lexeme_id")
                 break
-        if lexeme_text:
+        # ── 通用算术题（用户 2026-12-09）：SNN 识别算术意图，规则层精确计算 ──
+        # 算术是通用结构化逻辑（非业务特化），SNN 是脉冲网络不做数值运算。
+        # SNN 识别意图（arithmetic 概念），本层执行精确计算返回结果。
+        # 算术题优先于 lexeme 回复（确定性通用逻辑，计算结果应覆盖退化语块）。
+        _arith_reply = None
+        try:
+            _q_text = str((signal.payload or {}).get("text", "")) or str((request.question or ""))
+            from services.brain.arithmetic import solve as _arith_solve
+            _math_ok, _math_r = _arith_solve(_q_text)
+            if _math_ok:
+                _arith_reply = _math_r
+        except Exception:
+            _arith_reply = None
+        if _arith_reply is not None:
+            reply_text = f"结果是 {_arith_reply}"
+        # 优先从 cognition.actions 取 chat_reply 的 reason（语块真实文本），
+        # 这是 SNN 自己学会的回复，不再用 JSON 结构化字符。
+        elif lexeme_text:
             reply_text = lexeme_text
         else:
             mu = getattr(cognition, "memory_updates", {}) or {}
@@ -1205,6 +1222,18 @@ async def snn_reply(
             # 模态时序
             activation_order = concepts_info.get("activation_order", {}) if isinstance(concepts_info, dict) else {}
             modal_dict = {k: float(v) for k, v in activation_order.items()}
+            # ── 通用算术题（用户 2026-12-09）：SNN 识别算术意图，规则层精确计算 ──
+            # SNN 是脉冲网络，不做数值运算；算术是通用结构化逻辑（非业务特化），
+            # SNN 识别意图（arithmetic 概念），本层执行精确计算返回结果。
+            _q_text = str((signal.payload or {}).get("text", "")) or str((request.question or ""))
+            _math_solved = None
+            try:
+                from services.brain.arithmetic import solve as _arith_solve
+                _math_ok, _math_r = _arith_solve(_q_text)
+                if _math_ok:
+                    _math_solved = _math_r
+            except Exception:
+                _math_solved = None
             # SNN 真实输出编码：JSON（机器可读，前端结构化渲染）
             snn_output = {
                 "dominant_concepts": dom_list,
@@ -1215,6 +1244,13 @@ async def snn_reply(
                 "confidence": round(conf, 3),
                 "signal_id": cognition.signal_id,
             }
+            # 算术结果：SNN 识别到算术意图且计算成功，用计算结果作回复
+            if _math_solved is not None and any(
+                k in cvec_dict for k in ("arithmetic", "math_add", "math_sub",
+                                         "math_mul", "math_div", "math_sqrt", "math_compare")
+            ):
+                reply_text = f"结果是 {_math_solved}"
+                snn_output["arithmetic"] = {"result": _math_solved, "expression": _q_text}
             # 对外求知（curiosity_request）：SNN 遇到不认识的信号类型时主动向外求
             # 知，把 unknown_types 附到回复体，前端渲染为“求知提示”块。
             # 此前缺口：动作只被 executor 记录，用户侧完全看不到 SNN 在“我不认
@@ -1226,7 +1262,8 @@ async def snn_reply(
                     "unknown_types": _c.params.get("unknown_types", []),
                     "reason": _c.reason or "",
                 }
-            reply_text = json.dumps(snn_output, ensure_ascii=False)
+            if _math_solved is None:
+                reply_text = json.dumps(snn_output, ensure_ascii=False)
     else:
         decision = None
         conf = 0.0

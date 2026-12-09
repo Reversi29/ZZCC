@@ -1153,6 +1153,32 @@ def _text_to_concepts(text: str) -> Dict[str, float]:
                            "谢谢", "感谢", "多谢", "拜拜", "再见", "嗯嗯", "好的")):
         concepts["chitchat"] = 0.7
 
+    # ── 通用结构化逻辑：数学计算（非业务特化，用户 2026-12-09）──
+    # 数学是通用逻辑，与报销/审批等单个业务实例无关。
+    # SNN 识别「这是算术题」意图（通用），精确计算由规则层执行。
+    # 子类型：add/sub/mul/div/sqrt/compare，供 SNN 区分算子意图。
+    import re as _re
+    _m_nums = _re.findall(r"\d+(?:\.\d+)?", t)
+    _m_ops = [op for op in ("+", "-", "*", "/", "×", "÷", "加", "减", "乘", "除",
+                           "乘以", "除以", "等于", "平方根", "开方", "大于", "小于") if op in t]
+    if _m_nums and _m_ops:
+        concepts["arithmetic"] = max(concepts.get("arithmetic", 0.0), 0.85)
+        # 算子子类型（概念名，供 SNN 子类型区分）
+        if any(op in t for op in ("+", "加", "加上")):
+            concepts["math_add"] = 0.85
+        if any(op in t for op in ("-", "减", "减去")):
+            concepts["math_sub"] = 0.85
+        if any(op in t for op in ("*", "×", "乘", "乘以")):
+            concepts["math_mul"] = 0.85
+        if any(op in t for op in ("/", "÷", "除", "除以")):
+            concepts["math_div"] = 0.85
+        if any(op in t for op in ("平方根", "开方", "sqrt", "根号")):
+            concepts["math_sqrt"] = 0.85
+        if any(op in t for op in ("大于", "小于", "比较", ">", "<")):
+            concepts["math_compare"] = 0.85
+        # 算术题是明确的通用查询意图，不应同时归 chitchat
+        concepts.pop("chitchat", None)
+
     # ── 组合极性调制（推理路径）──
     # 字典规则无法表达组合语义：「我不喜欢」与「我喜欢」原始命中相同。
     # 用否定/程度结构对已提取概念做保守调制——组合语义的推理侧通路，
@@ -1247,6 +1273,28 @@ def _text_to_features(text: str) -> Dict[str, float]:
     import re
     if re.search(r"\d", text):
         feats["has_number"] = 0.6
+    # ── 通用结构化逻辑：数学计算（非业务特化）──
+    # 数学是通用逻辑，不依赖任何业务实例。SNN 识别「这是算术题」意图，
+    # 精确计算由规则层执行（SNN 是脉冲网络，不适合做数值精度运算）。
+    # 特征：有数字 + 运算符/算式句式 → 数学意图信号。
+    _nums = re.findall(r"\d+(?:\.\d+)?", text)
+    _math_ops = [op for op in ("+", "-", "*", "/", "×", "÷", "加", "减", "乘", "除", "乘以", "除以", "等于", "多少", "平方根", "开方", "大于", "小于", "比较") if op in t]
+    _math_signal = bool(_nums) and bool(_math_ops)
+    if _math_signal:
+        feats["math_marker"] = 0.85
+        # 运算符子类型（供 SNN 区分加/减/乘/除/比较）
+        if any(op in t for op in ("+", "加", "加上")):
+            feats["math_add"] = 0.9
+        if any(op in t for op in ("-", "减", "减去")):
+            feats["math_sub"] = 0.9
+        if any(op in t for op in ("*", "×", "乘", "乘以")):
+            feats["math_mul"] = 0.9
+        if any(op in t for op in ("/", "÷", "除", "除以")):
+            feats["math_div"] = 0.9
+        if any(op in t for op in ("平方根", "开方", "sqrt", "根号")):
+            feats["math_sqrt"] = 0.9
+        if any(op in t for op in ("大于", "小于", "比较", ">", "<", "是否")):
+            feats["math_compare"] = 0.9
     return feats
 
 
