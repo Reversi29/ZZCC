@@ -202,14 +202,23 @@ class CompositionGenerator:
             [{"text", "rule", "radical"/"phonetic", "roots"}, ...]
         """
         intent_roots = _INTENT_ROOTS.get(intent, set())
+        all_cands = self._shared_radical_pairs() + self._shared_phonetic_pairs()
         if not intent_roots:
             # 无意图种子：返回全部结构组合（候选池）
-            candidates = self._shared_radical_pairs() + self._shared_phonetic_pairs()
+            candidates = all_cands
         else:
-            candidates = [
-                p for p in (self._shared_radical_pairs() + self._shared_phonetic_pairs())
+            # 优先：两字**都是**意图字根（意图内共享结构，如 chat 意图
+            # 里「你/好」若同部/同声则组合，语义最贴切）
+            in_intent = [
+                p for p in all_cands
+                if all(c in intent_roots for c in p["text"])
+            ]
+            # 其次：含至少一个意图字根（如 approval 意图「同意」中 同/意 共享结构）
+            has_intent = [
+                p for p in all_cands
                 if any(c in intent_roots for c in p["text"])
             ]
+            candidates = in_intent + [p for p in has_intent if p not in in_intent]
         # 去重（text 唯一）
         seen: Set[str] = set()
         result: List[dict] = []

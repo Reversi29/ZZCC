@@ -666,6 +666,29 @@ class SNNRegion:
             self._semantic_domain_disabled = True
             return False
 
+    def _has_composition(self) -> bool:
+        """懒加载组合生成器(失败返回 False 并禁用,不阻断推理)。
+
+        组合生成在 _attach_lexeme_reply 的降级路径作为兜底——
+        当 SNN 未学会语块、预置候选无法产出文本时，用字根按字源
+        结构组合出可解释表达(用户方案「字根组合生成」)。
+        既有预置候选优先，只在兜底时启用 → 零回归。
+        """
+        if getattr(self, "_composition", None) is not None:
+            return True
+        if getattr(self, "_composition_disabled", False):
+            return False
+        try:
+            from services.brain.composition import CompositionGenerator
+            comp = CompositionGenerator(ety=self.lexeme.ety
+                                         if self.lexeme is not None else None)
+            comp.load_roots()
+            self._composition = comp
+            return True
+        except Exception:
+            self._composition_disabled = True
+            return False
+
     # ── 连续调制通道(v4) ─────────────────────────────────────
     def _has_edges(self, source: int) -> bool:
         """判断神经元是否已有出边(SNN 内部用 out_edges 邻接表)。"""
@@ -1211,6 +1234,27 @@ class SNNRegion:
                 if candidates:
                     lexeme_id = candidates[0]
                     text = self.lexeme.text_of(lexeme_id)
+                # 组合生成兜底：SNN 未学会语块、预置候选无法产出文本时，
+                # 用字根按字源结构组合出可解释表达（用户方案「字根组合生成」）。
+                # 既有预置候选优先，仅在兜底时启用 → 零回归。
+                # 产出结构可解释表达，非语义正确的自然语言（架构边界）。
+                if not text and self._has_composition():
+                    try:
+                        comp = self._composition
+                        comp_phrases = comp.compose(intent or "chat", max_phrases=3)
+                        if comp_phrases:
+                            p = comp_phrases[0]
+                            text = p["text"]
+                            lexeme_id = None  # 组合生成，非预置语块
+                            # 附加组合字源注释供学习/字源注释
+                            self._composition_used = {
+                                "rule": p.get("rule"),
+                                "radical": p.get("radical"),
+                                "phonetic": p.get("phonetic"),
+                                "roots": p.get("roots", []),
+                            }
+                    except Exception as e:
+                        logger.debug("snn_region: composition fallback failed(%s)", e)
             if not text:
                 return
             # 语块真实放电 = SNN 学会「意图→语块」= 闲聊意图。
@@ -1232,6 +1276,9 @@ class SNNRegion:
                     "reply_text": text,
                     "lexeme_id": lexeme_id,
                     "lexeme_roots": gen.get("roots", {}),
+                    # 组合生成兜底时，附加字根组合的字源结构注释
+                    # （SNN 知道每个字由什么构字部件组成、为什么这样组合）
+                    "composition": getattr(self, "_composition_used", None),
                 },
             )]
             self._stats["lexeme_replies"] = self._stats.get("lexeme_replies", 0) + 1
