@@ -1618,3 +1618,48 @@ def _fill_spiral(nodes: list, cx: float, cy: float, radius: float,
         a = i * golden_angle
         r = local_r * (i + 1) ** 0.5
         out[nid] = [round(cx + _math.cos(a) * r, 2), round(cy + _math.sin(a) * r, 2)]
+
+
+# ── SNN-LLM-用户三方群聊（2026-12-10）────────────────────────
+class GroupChatCreateRequest(BaseModel):
+    session_id: Optional[str] = Field(None, description="会话 ID（无则创建）")
+
+
+class GroupChatMessageRequest(BaseModel):
+    text: str = Field(..., min_length=1, description="用户发言")
+    session_id: Optional[str] = Field(None, description="会话 ID（无则创建）")
+
+
+@router.post("/chat/session")
+async def group_chat_create(req: GroupChatCreateRequest = None):
+    """创建群聊会话。"""
+    from services.brain.group_chat import create_session
+    req = req or GroupChatCreateRequest()
+    session = create_session(req.session_id)
+    return {"ok": True, "session": session}
+
+
+@router.post("/chat/message")
+async def group_chat_message(req: GroupChatMessageRequest):
+    """用户发言 → SNN 表达 → LLM 回应 → 反馈回灌。返回一轮三方消息。"""
+    from services.brain import reasoning as rsn
+    from services.brain.group_chat import run_round
+    result = await run_round(rsn.engine, req.text, req.session_id)
+    return {"ok": True, **result}
+
+
+@router.get("/chat/history")
+async def group_chat_history(session_id: str):
+    """查看群聊会话历史。"""
+    from services.brain.group_chat import get_session
+    session = get_session(session_id)
+    if session is None:
+        raise HTTPException(404, f"会话不存在: {session_id}")
+    return {"ok": True, "session": session}
+
+
+@router.get("/chat/sessions")
+async def group_chat_sessions():
+    """列出所有群聊会话。"""
+    from services.brain.group_chat import list_sessions
+    return {"ok": True, "sessions": list_sessions()}
