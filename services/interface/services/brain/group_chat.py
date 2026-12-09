@@ -28,13 +28,79 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import time
 from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger("brain.group_chat")
 
-# ── 会话存储（MVP：内存，重启丢失） ──────────────────────
+# ── 会话存储（JSON 文件持久化，重启不丢） ─────────────────
+# 生产数据落在 /app/config_data（= 宿主机 interface/data 挂载），
+# 与 snn_network.json 等同目录。多路径候选兼容容器/宿主机。
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_SESSIONS_CANDIDATE_DIRS = [
+    os.environ.get("BRAIN_DATA_DIR", ""),   # 显式配置优先
+    "/app/config_data",                      # 容器：宿主 interface/data 挂载点
+    os.path.join(_HERE, "..", "..", "..", "data"),  # 宿主机 interface/data
+    os.path.join(_HERE, "..", "..", "data"),         # 容器 /app/data
+]
+_SESSIONS_DIR = None
+for _d in _SESSIONS_CANDIDATE_DIRS:
+    if _d and os.path.isdir(os.path.abspath(_d)):
+        _SESSIONS_DIR = os.path.abspath(_d)
+        break
+if _SESSIONS_DIR is None:
+    _SESSIONS_DIR = os.path.abspath(os.path.join(_HERE, "..", "..", "..", "data"))
+_SESSIONS_PATH = os.path.join(_SESSIONS_DIR, "group_chat_sessions.json")
+
+# 会话上限：保留最近 N 个，超限淘汰最旧（防文件无限膨胀）
+_MAX_SESSIONS = 100
+
 _sessions: Dict[str, Dict[str, Any]] = {}
+
+# 会话 ID 唯一性：同毫秒并发可能撞时间戳，用递增计数器保底
+_sid_counter = 0
+
+
+def _load_sessions() -> None:
+    """启动时从文件加载已持久化会话。"""
+    global _sessions
+    try:
+        if os.path.exists(_SESSIONS_PATH):
+            with open(_SESSIONS_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                _sessions = data
+                logger.info("group_chat: loaded %d sessions from %s",
+                            len(_sessions), _SESSIONS_PATH)
+    except Exception as e:
+        logger.warning("group_chat: sessions load failed (%s)", e)
+
+
+def _save_sessions() -> None:
+    """原子写（tmp + rename），避免写一半损坏。"""
+    try:
+        os.makedirs(_SESSIONS_DIR, exist_ok=True)
+        tmp = _SESSIONS_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(_sessions, f, ensure_ascii=False, default=str)
+        os.replace(tmp, _SESSIONS_PATH)
+    except Exception as e:
+        logger.warning("group_chat: sessions save failed (%s)", e)
+
+
+def _trim_sessions() -> None:
+    """保留最近 _MAX_SESSIONS 个会话（按 _created_ts 淘汰最旧）。"""
+    if len(_sessions) <= _MAX_SESSIONS:
+        return
+    ordered = sorted(_sessions.keys(),
+                     key=lambda sid: _sessions[sid].get("_created_ts", 0))
+    for sid in ordered[:len(_sessions) - _MAX_SESSIONS]:
+        _sessions.pop(sid, None)
+
+
+# 启动加载一次
+_load_sessions()
 
 
 def _now() -> str:
@@ -43,13 +109,21 @@ def _now() -> str:
 
 def create_session(session_id: Optional[str] = None) -> Dict[str, Any]:
     """创建群聊会话。返回会话对象。"""
-    sid = session_id or f"group_{int(time.time() * 1000)}"
+    global _sid_counter
+    if session_id:
+        sid = session_id
+    else:
+        _sid_counter += 1
+        # 时间戳 + 计数器，确保唯一（同毫秒不撞）
+        sid = f"group_{int(time.time() * 1000)}_{_sid_counter}"
     session = {
         "id": sid,
         "created_at": _now(),
+        "_created_ts": int(time.time() * 1000),  # 毫秒精度，淘汰排序用
         "messages": [],  # [{sender, text, ts, meta}]
     }
     _sessions[sid] = session
+    _save_sessions()
     return session
 
 
@@ -68,9 +142,11 @@ def list_sessions() -> List[Dict[str, Any]]:
 
 def _append(session: Dict[str, Any], sender: str, text: str,
             meta: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """追加一条消息。"""
+    """追加一条消息并持久化。"""
     msg = {"sender": sender, "text": text, "ts": _now(), "meta": meta or {}}
     session["messages"].append(msg)
+    _trim_sessions()
+    _save_sessions()
     return msg
 
 
@@ -172,12 +248,6 @@ async def run_round(engine, user_text: str, session_id: Optional[str] = None) ->
             "confidence": getattr(result, "confidence", 0.0),
             "reasoning": getattr(result, "reasoning", None),
         }
-    except Exception as e:
-        logger.warning("group_chat SNN reason failed: %s", e)
-        snn_text = f"(SNN 暂时无法表达：{e})"
-    except Exception as e:
-        logger.warning("group_chat SNN reason failed: %s", e)
-        snn_text = f"(SNN 暂时无法表达：{e})"
     except Exception as e:
         logger.warning("group_chat SNN reason failed: %s", e)
         snn_text = f"(SNN 暂时无法表达：{e})"
