@@ -248,6 +248,28 @@ class DevelopmentDriver:
         # v2 修复：显式跟踪已增殖神经元 ID（不依赖 neuron_type 判断，
         # 因为 add_neuron 填充的中间神经元默认 EXCITATORY，会污染计数）
         self._proliferated_ids: Set[int] = set()
+        # 回填容量预算：从网络实际物理节点数重建 _stats["proliferated"]
+        # （_stats 不持久化，重启后归零；必须诚实反映物理节点数，
+        #   否则 proliferated=0 < effective_max → 每次重启都重新增殖到上限）
+        self._backfill_capacity()
+
+    def _backfill_capacity(self) -> None:
+        """从网络物理节点回填容量预算（重启后状态恢复）。
+
+        只更新 _stats["proliferated"]（容量预算），**不动**
+        _proliferated_ids（候选集合）——若回填候选集会把 40-199 全标为
+        "已增殖"，使 candidates 为空直接跳扩展区（破坏动态区增殖语义）。
+        used_count 取两者最大值，两者一致即无副作用。
+        """
+        n = self.snn.num_neurons
+        physical = 0
+        for nid in list(range(_DEV_START, _DEV_END + 1)):
+            if nid < n:
+                physical += 1
+        for nid in range(_EXTENSION_START, _EXTENSION_START + _EXTENSION_CAP):
+            if nid < n:
+                physical += 1
+        self._stats["proliferated"] = physical
 
     # ── Stage 1: 增殖期 ──────────────────────────────────
     def _effective_max_proliferate(self, pressure: float = 0.0) -> int:
@@ -291,10 +313,11 @@ class DevelopmentDriver:
         created = 0
         # 有效上限：压力感知（基础 max_proliferate，压力>0.5 突破）
         effective_max = self._effective_max_proliferate(pressure)
-        # 已增殖数不超上限：用 _proliferated_ids 实际长度（神经元数目调控），
-        # 而非 _stats["proliferated"]——后者重启后归零但 _proliferated_ids 已回填，
+        # 已增殖数不超上限：取候选集合长度与容量预算（物理节点数）的较大值。
+        # _stats["proliferated"] 由 _backfill_capacity 从物理节点重建（重启不归零），
         # 用错会导致剩余额度虚高（误判还有 200 额度，实际 40-199 已满）。
-        used_count = len(self._proliferated_ids)
+        used_count = max(len(self._proliferated_ids),
+                          self._stats.get("proliferated", 0))
         remaining = max(0, effective_max - used_count)
         if remaining <= 0:
             return 0
@@ -324,6 +347,8 @@ class DevelopmentDriver:
             else:
                 self.snn.neurons[nid].neuron_type = NeuronType.EXCITATORY
                 self.snn.neurons[nid].threshold = 1.2
+            # 若该 ID 曾被回收，清除回收标记（允许重新增殖/回收）
+            self.snn._recycled.discard(nid)
             self._proliferated_ids.add(nid)
             created += 1
         if created:
@@ -332,6 +357,76 @@ class DevelopmentDriver:
             self._last_proliferate_time = time
             logger.info(f"development: proliferated {created} neurons (total {self._stats['proliferated']})")
         return created
+
+    # ── Stage 1b: 丰度轴减侧——零度神经元回收 ──────────────────────
+    def recycle_zero_neurons(self, time: int = 0,
+                             batch: Optional[int] = None) -> int:
+        """回收零度神经元（丰度轴减侧，双向闭环）。
+
+        与 proliferate（加侧）对称：增殖加神经元，回收减零度神经元。
+        构成「压力信号增 ↔ 零度回收减」的双向平衡——SNN 既能自主扩张
+        （不认识新类型→增殖），也能自主收缩（无用神经元→回收）。
+
+        安全边界：
+        - 只收真正零度节点（无入边无出边），绝不误伤有连接的功能节点
+        - 考察期保护：注册未满 recycle_grace 步不回收（防误伤刚增殖）
+        - 只扫动态区(40-199)+扩展区(240+)，避开专用槽(200-239 概念/连续/感受)
+        - 核心区(0-39)完全不动
+        - 每轮 batch 限制（防一次性过猛，破坏结构）
+
+        Args:
+            time: 当前时间步（用于考察期判定）
+            batch: 本轮回回收上限（默认 2，防过猛）
+
+        Returns:
+            回收的神经元数量
+        """
+        snn = self.snn
+        if not getattr(snn, "homeostatic_zero_recycle", True):
+            return 0
+        batch = batch if batch is not None else 2
+        recycle_grace = getattr(snn, "homeostatic_recycle_grace", 100)
+        recycled = 0
+        # 扫描区域：动态区 40-199 + 扩展区 240+（避开专用槽 200-239）
+        region_ids = (list(range(_DEV_START, _DEV_END + 1)) +
+                      list(range(_EXTENSION_START, _EXTENSION_START + _EXTENSION_CAP)))
+        # 优先回收最老的零度节点（先注册先回收，保持 ID 空间清爽）
+        zero_candidates = []
+        for nid in region_ids:
+            if nid >= snn.num_neurons:
+                continue
+            if nid in snn._recycled:
+                continue
+            # 考察期保护：新注册未满 grace 不回收（防误伤刚增殖）
+            reg_at = getattr(snn, "_registered_at", {}).get(nid, 0)
+            if reg_at and (time - reg_at) < recycle_grace:
+                continue
+            # 零度判定：无入边无出边
+            in_deg = len(snn.in_edges.get(nid, {}))
+            out_deg = len(snn.out_edges.get(nid, {}))
+            if in_deg == 0 and out_deg == 0:
+                zero_candidates.append((reg_at or 0, nid))
+        # 按注册时间升序（先注册先回收），batch 限制
+        zero_candidates.sort(key=lambda x: x[0])
+        for _reg_at, nid in zero_candidates[:batch]:
+            try:
+                snn.remove_neuron(nid)
+                snn._recycled.add(nid)
+                # 丰度轴反馈：从已增殖集合移除，ID 槽可复用（重新增殖）
+                self._proliferated_ids.discard(nid)
+                recycled += 1
+            except Exception as exc:
+                logger.warning("development: recycle zero neuron %d failed: %s", nid, exc)
+        if recycled:
+            # 注意：不减 _stats["proliferated"]——它是容量规模（历史增殖总量），
+            # 回收是结构优化（清理零度浪费），不侵蚀容量预算。若减，会导致
+            # 「回收→proliferated<上限→下轮增殖回同槽位→又零度→又回收」的震荡。
+            # _proliferated_ids 已移除（诚实反映物理节点），容量预算保持。
+            self._stats["recycled_neurons"] = self._stats.get("recycled_neurons", 0) + recycled
+            logger.info(
+                f"development: recycled {recycled} zero-degree neurons "
+                f"(total {self._stats.get('recycled_neurons', 0)})")
+        return recycled
 
     def _used_dev_slots(self) -> Set[int]:
         """动态区已占用神经元 ID 集合（用显式增殖跟踪）。"""
@@ -874,15 +969,24 @@ class DevelopmentDriver:
             for tgt in self.snn.out_edges[src]
             if _DEV_START <= src <= _DEV_END and _DEV_START <= tgt <= _DEV_END
         ]
+        # dev_neurons 诚实反映物理节点数（与 _backfill_capacity 一致）：
+        # _proliferated_ids 重启后为空（不持久化），若只用它会误报 0。
+        n = self.snn.num_neurons
+        physical_dev = sum(
+            1 for nid in list(range(_DEV_START, _DEV_END + 1)) +
+            list(range(_EXTENSION_START, _EXTENSION_START + _EXTENSION_CAP))
+            if nid < n and nid not in self.snn._recycled
+        )
         return {
             "stage": self.stage,
             "stage_history": self.stage_history,
-            "dev_neurons": len(dev_neurons),
+            "dev_neurons": physical_dev,
             "dev_edges": len(dev_edges),
             "dev_neuron_ids": dev_neurons[:50],
             "proliferated": self._stats["proliferated"],
             "explored_edges": self._stats["explored_edges"],
             "pruned_edges": self._stats["pruned_edges"],
+            "recycled_neurons": self._stats.get("recycled_neurons", 0),
             "clusters": self._stats["clusters"],
             "zone_explored": self._stats.get("zone_explored", {}),
             "output_chain_edges": self._stats.get("output_chain_edges", 0),
@@ -962,6 +1066,12 @@ class DevelopmentDriver:
         self._sync_hw_cap(force=not bool(self._hw_cap))
         # 增殖（若动态区未满；压力感知：SNN 觉得神经元不够时自主突破上限）
         effective_max = self._effective_max_proliferate(pressure)
+        # 丰度轴减侧：零度神经元回收（双向闭环）
+        # 已达上限（proliferated >= effective_max）时优先回收零度节点——
+        # 增殖加侧与回收减侧构成双向平衡：容量饱和时先回收无用节点，
+        # 再考虑增殖（避免“长而不剪”：只增不减导致结构膨胀）
+        if self._stats["proliferated"] >= effective_max:
+            self.recycle_zero_neurons(time=time)
         if self._stats["proliferated"] < effective_max:
             self.proliferate(time=time, pressure=pressure)
         # 突触探索（边数上限内）

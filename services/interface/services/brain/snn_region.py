@@ -409,11 +409,19 @@ class SNNRegion:
         # 用户 2026-11-26: 增殖分化的网络骨架需形成。
         # DevelopmentDriver 包装 SNN，只在动态区(40-199)生长，核心区不动。
         from services.brain.development import DevelopmentDriver
+        from services.brain.development import _EXTENSION_START, _EXTENSION_CAP
         self.dev_driver = DevelopmentDriver(self.snn)
         # v2 修复：加载现有网络时，把动态区(40-199)已有神经元同步到
         # _proliferated_ids，避免重载后 dev_neurons 只计新增增殖（丢失已形成骨架）。
+        # v3（双向闭环）：扩展区(240+)也应回填——否则重启后 used_count=160
+        # < effective_max=200，误判还有 40 额度，每次重启都继续增殖到扩展区
+        # （生产 280 = 160动态区 + 120扩展区持续膨胀的根源）。
         for _n in self.snn.neurons:
             if 40 <= _n.id <= 199 and _n.neuron_type.value != "unused":
+                self.dev_driver._proliferated_ids.add(_n.id)
+            elif (_EXTENSION_START <= _n.id <
+                  _EXTENSION_START + _EXTENSION_CAP and
+                  _n.neuron_type.value != "unused"):
                 self.dev_driver._proliferated_ids.add(_n.id)
         # 神经元数目调控：同步增殖计数到实际已占用动态区/扩展区数量，
         # 修复 _stats["proliferated"]=0 导致的剩余额度误判（_effective_max_proliferate
@@ -2239,9 +2247,12 @@ class SNNRegion:
         # 主动增殖请求（神经元数目调控）：遇到不认识的新类型（known_type=False），
         # 直接抬升增殖请求信号——"SNN 不认识这类信号 → 需要新神经元来学"。
         # 已知类型（有先验却未学会）是学习问题不是容量问题，不请求增殖。
+        # 敏感性增强（双向闭环）：单次 +0.45（原 0.3）——单次陌生类型
+        # 产生 req_p=0.45×0.35=0.1575 压力，需 3-4 次持续陌生才达 0.5 阈值
+        # （防单次误报过激），比原 0.105/次（需 5 次）更敏感但仍保守。
         if not known_type:
             import time as _t
-            self._proliferation_request = min(1.0, self._proliferation_request + 0.3)
+            self._proliferation_request = min(1.0, self._proliferation_request + 0.45)
             self._proliferation_request_ts = _t.time()
             self._stats["proliferation_requests"] = self._stats.get("proliferation_requests", 0) + 1
         # 持久化镜像：_out_of_scope 随 stats 落盘，重启后 _load_stats 恢复。
