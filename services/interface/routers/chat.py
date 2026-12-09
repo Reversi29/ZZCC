@@ -1074,6 +1074,7 @@ async def snn_reply(
         from services.brain import reasoning as _rsn, memory as _mem
         from services.brain.broker import broker as _broker
         from services.brain.reasoning_v2 import ReasoningEngineV2
+        from services.brain import snn_region as _snn_mod
     except Exception as exc:
         raise HTTPException(500, f"brain service unavailable: {exc}")
 
@@ -1119,6 +1120,46 @@ async def snn_reply(
             await _broker.remember_signal_and_cognition(
                 db, signal.to_dict(), cognition.to_dict(), []
             )
+            # LLM 教师蒸馏（聊天路径补接）：LLM 对比 SNN 决策，一致→强化 / 分歧→纠偏。
+            # 此前 _llm_teach_snn 只在 /brain/ask(v1) 调用，聊天(v2)缺——用户最常走的路径无教师。
+            # v2 对 chitchat 强制禁用 LLM（SNN 唯一回复源，用户 2026-12-01 设计），
+            # 但教师蒸馏是学习信号非生成信号——这里单独调 LLM 作纯教师（不进决策）。
+            # 2026-12-09：补接聊天路径 LLM 蒸馏。LLM key 未配置时 llm_decision=None 自动跳过。
+            try:
+                _log.info("chat llm_teach: engine_key=%s llm_region_has=%s",
+                          bool(getattr(_rsn.engine, "llm_api_key", None)),
+                          any(isinstance(_r, dict) and _r.get("region") == "llm" and _r.get("has_result")
+                              for _r in ((cognition.memory_updates or {}).get("coordinator", {}) or {}).get("results", []) or []))
+                _coord = (cognition.memory_updates or {}).get("coordinator", {}) or {}
+                _results = _coord.get("results", []) or []
+                _llm_dec = None
+                _snn_dec = None
+                for _r in _results:
+                    if not isinstance(_r, dict):
+                        continue
+                    if _r.get("region") == "llm" and _r.get("has_result"):
+                        _llm_dec = _r.get("decision")
+                    if _r.get("region") == "snn" and _r.get("has_result"):
+                        _snn_dec = _r.get("decision")
+                # 聊天路径 LLM 被禁用（v2 chitchat）→ 单独调一次作纯教师（不进决策）
+                if _llm_dec is None and getattr(_rsn.engine, "llm_api_key", None):
+                    _llm_teach_res = await _rsn.engine._llm_reasoning(
+                        signal, [], memory_context or {}, intent="chitchat",
+                    )
+                    if _llm_teach_res is not None:
+                        _llm_dec = _llm_teach_res.decision
+                if _llm_dec:
+                    _was_correct = (_snn_dec == _llm_dec)
+                    _train = _snn_mod.snn_region.train_from_feedback(
+                        signal=signal,
+                        correct_decision=_llm_dec,
+                        was_correct=_was_correct,
+                        wrong_decision=_snn_dec or _llm_dec,
+                    )
+                    _log.info("chat llm_teach: snn=%s llm=%s correct=%s train=%s",
+                              _snn_dec, _llm_dec, _was_correct, _train.get("ok"))
+            except Exception as _exc:
+                _log.warning("chat llm_teach failed: %s", _exc)
             await db.commit()
     except Exception as exc:
         _log.warning("snn_reply inference failed: %s", exc)

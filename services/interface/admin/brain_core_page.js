@@ -75,6 +75,24 @@ function drawBrainCore(container, status, snnStatus) {
   }).join('');
 
   container.innerHTML = `
+    <!-- LLM 教师配置：让外部记录 api_key 的 LLM 参与教师标注（知识蒸馏） -->
+    <div class="panel" style="margin-bottom:16px">
+      <div class="panel-title">🤖 LLM 教师配置 <span style="font-size:12px;color:var(--text-dim);font-weight:400">（蒸馏标注：LLM 对比 SNN 决策，一致→强化 / 分歧→纠偏）</span></div>
+      <div class="panel-body" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;min-height:auto">
+        <input id="llm-teach-key" type="password" placeholder="API Key${cfg.has_api_key ? '（已配置，留空不修改）' : ''}" style="width:260px;background:var(--bg);border:1px solid var(--border);border-radius:6px;color:var(--text);padding:6px 10px;font-size:12px">
+        <select id="llm-teach-proto" style="background:var(--bg);border:1px solid var(--border);border-radius:6px;color:var(--text);padding:6px 8px;font-size:12px">
+          <option value="openai" ${cfg.protocol === 'openai' ? 'selected' : ''}>OpenAI</option>
+          <option value="anthropic" ${cfg.protocol === 'anthropic' ? 'selected' : ''}>Anthropic</option>
+          <option value="gemini" ${cfg.protocol === 'gemini' ? 'selected' : ''}>Gemini</option>
+        </select>
+        <input id="llm-teach-base" placeholder="API Base${cfg.api_base ? ' (' + cfg.api_base + ')' : '（默认）'}" value="${cfg.api_base || ''}" style="width:280px;background:var(--bg);border:1px solid var(--border);border-radius:6px;color:var(--text);padding:6px 10px;font-size:12px">
+        <input id="llm-teach-model" placeholder="模型${cfg.model ? '（当前: ' + cfg.model + '）' : ''}" value="${cfg.model || ''}" style="width:200px;background:var(--bg);border:1px solid var(--border);border-radius:6px;color:var(--text);padding:6px 10px;font-size:12px">
+        <button class="btn btn-primary" onclick="llmTeachSave()">💾 保存</button>
+        <button class="btn" onclick="llmTeachTest()">🔌 测试连接</button>
+        <span id="llm-teach-status" style="font-size:12px;color:var(--text-dim)">${cfg.has_api_key ? '✅ LLM 已配置' : '⚠️ 未配置 LLM（蒸馏跳过）'}</span>
+      </div>
+    </div>
+
     <!-- 控制条 -->
     <div class="panel" style="margin-bottom:16px">
       <div class="panel-title">控制</div>
@@ -177,7 +195,7 @@ function drawBrainCore(container, status, snnStatus) {
           <div class="mech-flow">
             <div class="mech-col">
               <div class="mech-node mech-learn-node">LLM 蒸馏<br><span class="mech-sub">_llm_teach_snn</span></div>
-              <div class="mech-node mech-learn-node">用户反馈<br><span class="mech-sub">/brain/feedback</span></div>
+              <div class="mech-node mech-learn-node">用户反馈<br><span class="mech-sub">/brain/learn</span></div>
               <div class="mech-node mech-learn-node">手动<br><span class="mech-sub">/snn/train</span></div>
             </div>
             <div class="mech-arrow">→</div>
@@ -318,6 +336,43 @@ function rdStageDesc(stage) {
     student_led: '学生自主：教师仅异常/低置信时介入',
     autonomous: '完全自主：教师只做定期抽查',
   }[stage] || '';
+}
+
+// LLM 教师配置：保存 key/模型/端点到 /brain/config
+async function llmTeachSave() {
+  const key = document.getElementById('llm-teach-key').value.trim();
+  const proto = document.getElementById('llm-teach-proto').value;
+  const base = document.getElementById('llm-teach-base').value.trim();
+  const model = document.getElementById('llm-teach-model').value.trim();
+  const body = { protocol: proto };
+  if (key) body.api_key = key;
+  if (base) body.api_base = base;
+  if (model) body.model = model;
+  const st = document.getElementById('llm-teach-status');
+  st.textContent = '保存中...';
+  try {
+    const res = await apiPost('/brain/config', body);
+    if (res.ok) {
+      st.textContent = '✅ 已保存' + (res.config?.has_api_key ? '（LLM 已配置）' : '（仍无 key）');
+      document.getElementById('llm-teach-key').value = '';
+    } else {
+      st.textContent = '❌ 保存失败：' + JSON.stringify(res);
+    }
+  } catch (e) {
+    st.textContent = '❌ 请求失败：' + e.message;
+  }
+}
+
+// 测试 LLM 连接（/brain/config/test）
+async function llmTeachTest() {
+  const st = document.getElementById('llm-teach-status');
+  st.textContent = '测试中...';
+  try {
+    const res = await apiPost('/brain/config/test', {});
+    st.textContent = res.ok ? '✅ 连接正常' : '❌ ' + (res.error || res.detail || '连接失败');
+  } catch (e) {
+    st.textContent = '❌ 测试失败：' + e.message;
+  }
 }
 
 registerPage('braincore', {

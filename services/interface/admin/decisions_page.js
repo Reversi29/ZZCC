@@ -3,6 +3,52 @@
 
 let decisionState = { page: 1, limit: 20, total: 0, filter: '' };
 
+// 教师反馈标注 UI（用户标注决策对/错 → /brain/learn）
+// 已有 outcome 的显示已标注状态；无则显示 ✓正确 / ✗错误 按钮。
+// 2026-12-09：教师闭环从“只展示”改为“可标注”，让 SNN 有外部纠错信号。
+function decisionFeedbackCell(d) {
+  const sigId = d.signal_id || d.id || '';
+  const outcome = d.outcome || '';
+  if (outcome === 'correct') {
+    return `<span style="color:#4caf7d;font-size:12px;">✓ 正确</span>`;
+  }
+  if (outcome === 'incorrect') {
+    return `<span style="color:#e57373;font-size:12px;">✗ 错误</span>`;
+  }
+  return `<span style="white-space:nowrap">
+    <button class="btn" style="padding:2px 6px;font-size:11px;" onclick="decMark('${sigId}', true, this)" title="标注为正确">✓ 正确</button>
+    <button class="btn" style="padding:2px 6px;font-size:11px;margin-left:4px;" onclick="decMark('${sigId}', false, this)" title="标注为错误">✗ 错误</button>
+  </span>`;
+}
+
+// 调用 /brain/learn 标注，成功后刷新决策历史
+async function decMark(signalId, correct, btn) {
+  if (!signalId) { alert('缺少 signal_id，无法标注'); return; }
+  btn.disabled = true;
+  btn.textContent = '标注中...';
+  try {
+    const res = await apiPost('/brain/learn', {
+      signal_id: signalId,
+      correct: correct,
+      feedback: correct ? '用户标注正确' : '用户标注错误',
+    });
+    const ok = res && (res.ok || res.snn?.ok || res.updated);
+    if (ok) {
+      btn.closest('td').innerHTML = correct
+        ? '<span style="color:#4caf7d;font-size:12px;">✓ 正确</span>'
+        : '<span style="color:#e57373;font-size:12px;">✗ 错误</span>';
+    } else {
+      alert('标注失败：' + JSON.stringify(res));
+      btn.disabled = false;
+      btn.textContent = correct ? '✓ 正确' : '✗ 错误';
+    }
+  } catch (e) {
+    alert('标注请求失败：' + e.message);
+    btn.disabled = false;
+    btn.textContent = correct ? '✓ 正确' : '✗ 错误';
+  }
+}
+
 async function renderDecisions(container) {
   container.innerHTML = '<div class="loading">加载中...</div>';
   try {
@@ -33,7 +79,7 @@ function drawDecisions(container, decs) {
       <div class="panel-body" style="overflow-x:auto">
         <table>
           <thead>
-            <tr><th>时间</th><th>信号类型</th><th>决策</th><th>置信度</th><th>层级</th><th>推理</th></tr>
+            <tr><th>时间</th><th>信号类型</th><th>决策</th><th>置信度</th><th>层级</th><th>推理</th><th>标注</th></tr>
           </thead>
           <tbody>
             ${filtered.map(d => `
@@ -44,7 +90,8 @@ function drawDecisions(container, decs) {
                 <td>${d.confidence ?? '-'}</td>
                 <td>L${d.reasoning_level ?? '-'}</td>
                 <td style="max-width:300px;color:var(--text-dim);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="${(d.reasoning || '').replace(/"/g, '&quot;')}">${d.reasoning || '-'}</td>
-              </tr>`).join('') || '<tr><td colspan="6">暂无决策</td></tr>'}
+                <td style="white-space:nowrap">${decisionFeedbackCell(d)}</td>
+              </tr>`).join('') || '<tr><td colspan="7">暂无决策</td></tr>'}
           </tbody>
         </table>
       </div>
