@@ -1122,6 +1122,18 @@ def _text_to_concepts(text: str) -> Dict[str, float]:
                             "何时", "什么时候", "哪里", "哪", "为什么", "原因",
                             "汇报", "报告", "总结", "summary", "report", "list")):
         concepts["query"] = max(concepts.get("query", 0.0), 0.7)
+    # ── query 子类型（2026-12-09）：同一 query 意图下的主题区分 ──
+    # 天气/会议/时间/状态都是 query，但应回复不同语块。
+    # 子类型概念叠加在 query 之上，供 SNN 选专属语块。
+    if any(k in t for k in ("天气", "气温", "温度", "预报", "weather", "temperature")):
+        concepts["query_weather"] = max(concepts.get("query_weather", 0.0), 0.75)
+    if any(k in t for k in ("会议", "开会", "日程", "议程", "meeting", "schedule", "calendar")):
+        concepts["query_meeting"] = max(concepts.get("query_meeting", 0.0), 0.75)
+    if any(k in t for k in ("几点", "时间", "什么时候", "何时", "time", "when", "钟")):
+        concepts["query_time"] = max(concepts.get("query_time", 0.0), 0.75)
+    if any(k in t for k in ("进度", "进展", "状态", "完成", "写完", "finished", "done",
+                            "progress", "status", "报告", "report", "总结", "summary")):
+        concepts["query_status"] = max(concepts.get("query_status", 0.0), 0.75)
     # P3 回复质量：疑问评估句式（能报吗/合理吧/是否/能否）→ query。
     # 不用裸"吗"（会误伤 chitchat "在吗"），用更精确的疑问评估标记。
     if any(k in t for k in ("能否", "是否", "能报", "报吗", "合理", "可以吗",

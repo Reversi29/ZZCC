@@ -1068,7 +1068,10 @@ class SNNRegion:
                 # 业务动作（应决定语块）。紧急输入 cv={urgency:1, escalation:1}
                 # 应选 escalation（业务）而非 urgency（抽象）。
                 _BIZ_PRIORITY = ("escalation", "approval", "danger",
-                                 "rejection", "query", "novelty")
+                                 "rejection",
+                                 "query_weather", "query_meeting",
+                                 "query_time", "query_status",
+                                 "query", "novelty")
                 # 标准意图概念白名单：只有这些能作 cv_intent。
                 # 业务名词概念（开放集：合同/项目/订单 等）是领域实体非意图——
                 # “这个合同要签吗” cv={合同:0.75} 若选合同 → 无语块 → escalate。
@@ -1081,10 +1084,21 @@ class SNNRegion:
                 intent_cv = [(k, float(v or 0)) for k, v in cv.items()
                              if k in _INTENT_CONCEPTS]
                 if intent_cv:
-                    # 业务概念优先，否则取最强意图概念
+                    # 业务概念优先，否则取最强意图概念。
+                    # 2026-12-09：query 子类型（query_weather 等）优先于通用 query。
+                    # 原因：v2 引擎把通用 query 强化到 1.0，子类型仅 0.75，
+                    # max(分数) 会选通用 query → 总回「我来查查这个」。
+                    # 改为按 _BIZ_PRIORITY 顺序取第一个存在的概念（子类型排最前）。
                     biz = [(k, v) for k, v in intent_cv if k in _BIZ_PRIORITY]
                     if biz:
-                        strongest = max(biz, key=lambda kv: kv[1])
+                        strongest = None
+                        for _k in _BIZ_PRIORITY:
+                            _v = dict(biz).get(_k)
+                            if _v is not None and _v > 0.05:
+                                strongest = (_k, _v)
+                                break
+                        if strongest is None:
+                            strongest = max(biz, key=lambda kv: kv[1])
                     else:
                         strongest = max(intent_cv, key=lambda kv: kv[1])
                     cv_intent = strongest[0]
