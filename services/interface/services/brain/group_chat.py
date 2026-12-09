@@ -208,10 +208,19 @@ async def run_round(engine, user_text: str, session_id: Optional[str] = None) ->
     snn_lexeme_id = None
     snn_state: Dict[str, Any] = {}
     try:
+        # 概念向量注入（2026-12-10）：群聊信号此前未注入 _concept_vector，
+        # SNN 对「今天天气怎么样」只能回通用 query 语块「我来查查这个」，
+        # 而非 query_weather 预置候选「今天天气怎么样」——意图子类型永远
+        # 无法激活，语义域塑造无法进行。用 _text_to_concepts 从用户文本
+        # 生成概念向量（与 /brain/ask 路径一致），让 SNN 看到 query_weather
+        # 等子意图概念，才能学会「天气→查天气应用」而非「打招呼」。
+        from services.brain.cognitive_coder import _text_to_concepts
+        cv = _text_to_concepts(user_text)
         signal = NeuralSignal(
             type="user_request",
             modality="text",
-            payload={"text": user_text, "question": user_text},
+            payload={"text": user_text, "question": user_text,
+                     "_concept_vector": cv},
             source="group_chat",
             urgency=50,
         )

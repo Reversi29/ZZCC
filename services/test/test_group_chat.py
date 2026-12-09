@@ -46,9 +46,11 @@ class MockEngine:
         self.llm_reply = llm_reply
         self.reason_called = 0
         self.llm_called = 0
+        self.last_signal = None  # 捕获最近一次 reason 的信号
 
     async def reason(self, signal, working_memory, db, memory_context=None):
         self.reason_called += 1
+        self.last_signal = signal
         return self.result
 
     async def _call_llm(self, prompt, timeout=30.0):
@@ -153,6 +155,28 @@ def test_llm_verdict_parse():
     )
     result = asyncio.run(gc.run_round(engine, "你好"))
     assert result["snn_verdict"] is True
+
+
+def test_run_round_injects_concept_vector():
+    """run_round 注入 _concept_vector：SNN 能识别 query_weather 子意图。
+
+    2026-12-10 修复：群聊信号此前未注入概念向量，SNN 对「今天天气怎么样」
+    只能回通用 query 语块「我来查查这个」，而非 query_weather 预置候选
+    「今天天气怎么样」——意图子类型永远无法激活，语义域塑造无法进行。
+    注入后 SNN 才能学会「天气→查天气应用」而非「打招呼」。
+    """
+    engine = MockEngine(
+        result=_snn_chat_reply(),
+        llm_reply="[SNN_VERDICT:correct]",
+    )
+    asyncio.run(gc.run_round(engine, "今天天气怎么样"))
+    # 捕获信号含概念向量，且 query_weather 子意图已识别
+    sig = engine.last_signal
+    assert sig is not None
+    cv = (sig.payload or {}).get("_concept_vector")
+    assert cv is not None, "群聊信号应注入 _concept_vector"
+    assert cv.get("query_weather", 0) > 0, "天气文本应激活 query_weather 子意图"
+    assert cv.get("query", 0) > 0, "天气文本也应激活通用 query"
 
 
 def test_run_round_creates_session_when_none():
