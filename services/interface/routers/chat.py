@@ -1174,6 +1174,17 @@ async def snn_reply(
                 "confidence": round(conf, 3),
                 "signal_id": cognition.signal_id,
             }
+            # 对外求知（curiosity_request）：SNN 遇到不认识的信号类型时主动向外求
+            # 知，把 unknown_types 附到回复体，前端渲染为“求知提示”块。
+            # 此前缺口：动作只被 executor 记录，用户侧完全看不到 SNN 在“我不认
+            # 识这个”。生物对应：未知刺激 → 主动询问，应让用户感知到。
+            _curiosity = [a for a in (cognition.actions or []) if a.type == "curiosity_request"]
+            if _curiosity:
+                _c = _curiosity[0]
+                snn_output["curiosity"] = {
+                    "unknown_types": _c.params.get("unknown_types", []),
+                    "reason": _c.reason or "",
+                }
             reply_text = json.dumps(snn_output, ensure_ascii=False)
     else:
         decision = None

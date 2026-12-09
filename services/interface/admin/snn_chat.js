@@ -138,6 +138,24 @@ function renderSnnCognitionCard(obj) {
   const decision = obj.decision || obj.decision_label || 'chat';
   const conf = typeof obj.confidence === 'number' ? obj.confidence : 0;
 
+  // 对外求知提示块：SNN 主动声明“我不认识这个”，请求外部判断依据。
+  // 生物对应：未知刺激 → 主动询问。用户可见即可审查。
+  const curiosity = obj.curiosity || null;
+  let curiosityHTML = '';
+  if (curiosity) {
+    const unknown = (curiosity.unknown_types || [])
+      .map(u => `${esc(u.type || '?')}${u.known === false ? '(未知)' : ''}`)
+      .join('、');
+    curiosityHTML = `<div style="margin-top:6px;padding:6px 8px;background:#2a2333;
+        border:1px solid #4a3a55;border-radius:8px;">
+        <div style="color:#c9a8e8;font-size:11px;font-weight:600;">🔍 SNN 主动求知</div>
+        <div style="color:#aab3c5;font-size:11px;margin-top:2px;">
+          遇到不认识的类型：${unknown || '(无)'}
+        </div>
+        ${curiosity.reason ? `<div style="color:#8a93a6;font-size:10px;margin-top:2px;">${esc(curiosity.reason)}</div>` : ''}
+      </div>`;
+  }
+
   return `<div class="chat-cog-card" style="background:#1c2333;border:1px solid #2a3040;border-radius:10px;
       padding:8px 10px;font-size:12px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;">
       ${row('🧠 主导概念', domDesc)}
@@ -145,6 +163,7 @@ function renderSnnCognitionCard(obj) {
       ${row('⏱ 模态时序', modalDesc)}
       ${row('🌈 感受', sentDesc)}
       ${row('🎯 决策', `${esc(decision)}(conf=${conf.toFixed(2)})`)}
+      ${curiosityHTML}
     </div>`;
 }
 
