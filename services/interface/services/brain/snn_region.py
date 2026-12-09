@@ -598,7 +598,44 @@ class SNNRegion:
                 neurons.append(39)
 
         # 类型映射已在顶部处理:固定槽或动态注册槽
+
+        # ── 字源结构通道(阶段B) ──────────────────────────
+        # payload 文本中的汉字 → 结构特征(部首/声符/六书)输入神经元。
+        # 纯结构,不给语义标签——SNN 从「江河湖海共享 rad:水」自己统计
+        # 语义域。这是让 SNN 认字(字级表征)的第一步。
+        text = ""
+        for k in ("text", "question", "content", "message"):
+            v = payload.get(k)
+            if isinstance(v, str) and v:
+                text += v
+        if text and self._has_etymology():
+            try:
+                nids = self._etymology_ch.encode_text(text)
+                for nid in nids:
+                    if nid not in neurons:
+                        neurons.append(nid)
+            except Exception:
+                pass
+
         return neurons or [10]  # 默认 noise
+
+    def _has_etymology(self) -> bool:
+        """懒加载字源通道(失败返回 False 并禁用,不阻断推理)。"""
+        if getattr(self, "_etymology_ch", None) is not None:
+            return True
+        if getattr(self, "_etymology_disabled", False):
+            return False
+        try:
+            from services.brain.etymology_channel import EtymologyChannel
+            self._etymology_ch = EtymologyChannel(self)
+            try:
+                self._etymology_ch.ensure_relay()
+            except Exception:
+                pass
+            return True
+        except Exception:
+            self._etymology_disabled = True
+            return False
 
     # ── 连续调制通道(v4) ─────────────────────────────────────
     def _has_edges(self, source: int) -> bool:
