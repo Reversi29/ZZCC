@@ -5,7 +5,7 @@
 高维/连续参数空间比穷举网格更高效, 每次迭代收敛到更优区域。
 
 目标(同网格调优器):
-  1. eval 保持 12/12 (硬约束)
+  1. 网络状态健康 (硬约束, 见 snn_health)
   2. 动态区演化活跃 (优化目标: 步长多样化 + 通断)
 
 参数空间(连续/离散混合):
@@ -42,7 +42,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "interface"))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
 
-from eval_cases import EVAL_CASES, run as eval_run  # noqa: E402
+from snn_health import static_health, is_static_healthy  # noqa: E402
 
 # ── 动态区定义 ────────────────────────────────────────────
 DYNAMIC_MIN = 40
@@ -215,19 +215,20 @@ def measure_evolution(region: Any) -> dict:
 
 
 def evaluate(params: dict, rounds: int = 3) -> dict:
-    """评估一个参数点: 蒙特卡洛 + eval 硬约束 + 演化度量。"""
+    """评估一个参数点: 蒙特卡洛 + 网络状态健康硬约束 + 演化度量。"""
     region = build_region(params)
     for _ in range(rounds):
         simulate_feedback(region, rounds=rounds)
-    ok, fails = eval_run(region)
+    h = static_health(region.snn.to_dict())
+    h["healthy"] = is_static_healthy(h)
     evo = measure_evolution(region)
-    viable = (ok == len(EVAL_CASES))
-    # 目标分: 可行优先, 再按演化活跃度。不可行给负分(按掉分程度)
+    viable = h["healthy"]
+    # 目标分: 健康优先, 再按演化活跃度。不健康按死亡边占比给负分
     if viable:
         score = 100.0 + evo["dyn_step_spread"] * 2 + evo["dyn_edges"] * 0.1
     else:
-        score = -100.0 * (len(EVAL_CASES) - ok)
-    return {"params": params, "eval": ok, "fails": fails,
+        score = -100.0 * float(h.get("dead_ratio", 0))
+    return {"params": params, "health": h,
             "evolution": evo, "viable": viable, "score": score}
 
 
@@ -253,7 +254,8 @@ def bayesian_optimize(iters: int, init_n: int, rounds: int,
         gp.add(to_vec(p), r["score"])
         results.append(r)
         tag = "✓" if r["viable"] else "✗"
-        print(f"  [{tag}] {p} → eval {r['eval']}/12, 分 {r['score']:.1f}")
+        print(f"  [{tag}] {p} → 死亡比={r['health'].get('dead_ratio')} "
+              f"分 {r['score']:.1f}")
 
     # 2. 迭代: EI 最大化选下一候选
     for it in range(iters):
@@ -266,7 +268,8 @@ def bayesian_optimize(iters: int, init_n: int, rounds: int,
         gp.add(to_vec(best_cand), r["score"])
         results.append(r)
         tag = "✓" if r["viable"] else "✗"
-        print(f"  iter {it+1}: [{tag}] {best_cand} → eval {r['eval']}/12, "
+        print(f"  iter {it+1}: [{tag}] {best_cand} → "
+              f"死亡比={r['health'].get('dead_ratio')}, "
               f"分 {r['score']:.1f}")
 
     # 排序: 可行优先, 再按分
@@ -296,16 +299,18 @@ def main():
         best = viable[0]
         print("最优:")
         print(f"  {best['params']}")
-        print(f"    → eval {best['eval']}/12, 演化 {best['evolution']}, "
+        print(f"    → 死亡比={best['health'].get('dead_ratio')}, "
+              f"演化 {best['evolution']}, "
               f"分 {best['score']:.1f}")
         print("Top 5:")
         for r in viable[:5]:
-            print(f"  {r['params']} → {r['eval']}/12, 步长展布"
+            print(f"  {r['params']} → 死亡比={r['health'].get('dead_ratio')}, "
+                  f"步长展布"
                   f"{r['evolution']['dyn_step_spread']}")
     else:
         print("⚠️ 无可行组合 — 需放宽核心区冻结或降演化速率。")
-        best = max(results, key=lambda r: r["eval"])
-        print(f"最接近: {best['params']} → eval {best['eval']}/12")
+        best = min(results, key=lambda r: r["health"].get("dead_ratio", 1))
+        print(f"最接近: {best['params']} → 死亡比={best['health'].get('dead_ratio')}")
 
 
 if __name__ == "__main__":

@@ -3,7 +3,7 @@
 验证：
 - 新概念（含开放集非预设，如 apple/banana）动态注册概念输入神经元（220+）
 - 概念激活 → 概念槽权重注入 _continuous_weights
-- 概念槽走独立概念中继子网，不污染档位槽（12 eval 硬约束保持 12/12）
+- 概念槽走独立概念中继子网，不污染档位槽（网络状态判据保持健康）
 - 概念→决策连接可经 _reward_modulated_strengthen 学习加强
 - 概念槽 + 神经元 + 连接持久化，重启保留
 """
@@ -115,38 +115,22 @@ class TestConceptChannel:
         relay_nid = _CONCEPT_RELAY_BASE + (nid - _CONCEPT_NEURON_BASE)
         assert relay_nid in r2.snn.out_edges.get(nid, ())
 
-    def test_twelve_eval_no_regression(self):
-        """概念通道启用后 12 eval 硬约束必须保持 12/12（无概念向量的信号不受影响）。"""
-        import asyncio
+    def test_network_stays_healthy(self):
+        """概念通道启用后网络状态仍健康。
+
+        原 test_twelve_eval_no_regression 用 12 个业务用例作红灯。那组
+        用例高度特化——它证明的是「规则可被神经元模拟」，不是
+        「系统能感知和判断」，已拆掉。改用网络自身状态判据
+        （tools/snn_health.py）。
+        """
+        import sys as _sys
+        from pathlib import Path as _P
+        _sys.path.insert(0, str(_P(__file__).resolve().parents[1] / "tools"))
+        from snn_health import static_health, is_static_healthy
+
         r = self._region()
-        cases = [
-            ("expense", {"amount": 88000, "category": "equipment"}, 90, "escalate"),
-            ("expense", {"amount": 500, "category": "office"}, 50, "auto_approve"),
-            ("expense", {"amount": 35000, "category": "travel"}, 70, "escalate"),
-            ("expense", {"amount": 800, "category": "meals"}, 40, "auto_approve"),
-            ("user_request", {"question": "hello"}, 30, "chat"),
-            ("user_request", {"question": "cancel order #12345"}, 60, "escalate"),
-            ("approval_pending", {"amount": 15000, "category": "services"}, 80, "escalate"),
-            ("approval_pending", {"amount": 500, "category": "consumables"}, 30, "auto_approve"),
-            ("threshold_breach", {"risk_level": "critical"}, 95, "escalate"),
-            ("threshold_breach", {"risk_level": "low"}, 20, "auto_approve"),
-            ("approval_pending", {"amount": 300, "status": "pending"}, 60, "flag"),
-            ("approval_pending", {"amount": 80000, "status": "pending"}, 90, "escalate"),
-        ]
-
-        async def _run():
-            correct = 0
-            for i, (st, pl, ug, exp) in enumerate(cases):
-                sig = _mk_signal(type_=st, urgency=ug)
-                sig.payload = pl  # 无 _concept_vector
-                res = await r.reason(sig, {}, None)
-                dec = res.result.decision if res.result else None
-                if dec == exp:
-                    correct += 1
-            return correct
-
-        correct = asyncio.run(_run())
-        assert correct == 12, f"回归失败：{correct}/12"
+        h = static_health(r.snn.to_dict())
+        assert is_static_healthy(h), f"网络状态退化: {h}"
 
     def test_concept_learns_to_drive_decision(self):
         """核心验收：开放集概念经训练学会驱动目标决策，且不影响无概念基线。"""

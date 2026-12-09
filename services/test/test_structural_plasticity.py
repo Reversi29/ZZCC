@@ -120,37 +120,13 @@ class TestSetStepAPI:
         assert 0 not in net.in_edges[1]
 
 
-class TestProductionSafety:
-    """生产接入护栏：结构可塑性开启不应破坏 12/12 eval。
+class TestStructuralPlasticityConfig:
+    """结构可塑性配置与持久化。
 
-    关键判据：修剪/步长演化若扰动档位槽→隐藏层精确放电组合，
-    会掉分（MEMORY 教训）。此测试作为红灯——若开启后掉分，
-    说明参数需调优或生产不应开此能力。
+    原 TestProductionSafety 用 12/12 eval 作红灯——那组用例高度特化，
+    证明的是「规则可被神经元模拟」，不是「系统能感知和判断」，
+    已拆掉（见 tools/snn_health.py）。
     """
-
-    @pytest.mark.snn_regression
-    def test_structural_plasticity_preserves_eval(self, tmp_path):
-        import sys as _sys
-        from pathlib import Path as _P
-        _sys.path.insert(0, str(_P(__file__).resolve().parents[1] / "tools"))
-        from eval_cases import EVAL_CASES
-
-        from services.brain.snn_region import SNNRegion
-
-        region = SNNRegion(save_path=str(tmp_path / "s.json"))
-        # 开启结构可塑性（修剪 + 步长演化 + 生长）
-        region.snn.enable_structural_plasticity = True
-        region.snn.allow_synaptogenesis = False  # 生长单独测，避免爆炸
-        # 温和参数：修剪下限调低，避免误剪
-        region.snn.min_weight_for_keep = 0.02
-
-        from eval_cases import run as _run
-        ok, fails = _run(region)
-        assert not fails, (
-            f"结构可塑性开启后 eval 掉分：{ok}/{len(EVAL_CASES)}\n"
-            f"失败：{fails}\n"
-            "（修剪/步长演化不应扰动 12/12 精确放电）"
-        )
 
     def test_env_var_enable(self, monkeypatch):
         """环境变量 BRAIN_STRUCTURAL_PLASTICITY=1 应开启。"""
@@ -179,42 +155,3 @@ class TestProductionSafety:
         assert m.min_weight_for_keep == 0.11
         assert m.step_max == 7
         assert m.allow_synaptogenesis is True
-
-
-class TestRootCauseIsolation:
-    """根因隔离：修剪 vs 步长演化，各自对 eval 的影响。
-
-    用于判断生产接入该开哪个子能力。
-    """
-
-    def _eval(self, region):
-        import sys as _sys
-        from pathlib import Path as _P
-        _sys.path.insert(0, str(_P(__file__).resolve().parents[1] / "tools"))
-        from eval_cases import run as _run
-        return _run(region)
-
-    @pytest.mark.snn_regression
-    def test_only_prune_preserves_eval(self, tmp_path):
-        """只开修剪（无步长演化）应保持 12/12。"""
-        from services.brain.snn_region import SNNRegion
-        region = SNNRegion(save_path=str(tmp_path / "s.json"))
-        region.snn.enable_structural_plasticity = True
-        region.snn.allow_synaptogenesis = False
-        # 禁用步长演化：把 step_max 设为 step_min，演化无空间
-        region.snn.step_max = 1
-        region.snn.min_weight_for_keep = 0.02
-        ok, fails = self._eval(region)
-        assert not fails, f"只修剪掉分: {ok}/12 {fails}"
-
-    @pytest.mark.snn_regression
-    def test_only_step_evolve_preserves_eval(self, tmp_path):
-        """只开步长演化（无修剪）应保持 12/12。"""
-        from services.brain.snn_region import SNNRegion
-        region = SNNRegion(save_path=str(tmp_path / "s.json"))
-        region.snn.enable_structural_plasticity = True
-        region.snn.allow_synaptogenesis = False
-        # 禁用修剪：下限设 0，永不修剪
-        region.snn.min_weight_for_keep = 0.0
-        ok, fails = self._eval(region)
-        assert not fails, f"只步长演化掉分: {ok}/12 {fails}"

@@ -2,7 +2,7 @@
 
 验证 snn_structural_guard 核心逻辑:
 - is_evolution_active: 动态区是否演化过(修剪/生长/步长)
-- 判据: eval 掉分 且 演化活跃 → 结构可塑性嫌疑
+- 判据: 网络状态退化(snn_health) 且 演化活跃 → 结构可塑性嫌疑
 - 回退逻辑(JSON 层面): 禁用 enable_structural_plasticity
 """
 import importlib.util
@@ -37,22 +37,31 @@ class TestEvolutionActive:
             "dyn_pruned_total": 0, "dyn_grown_total": 0, "dyn_step_spread": 7}) is True
 
 
-class TestJudgement:
-    def test_healthy_evolution(self):
-        """eval 12/12 + 演化活跃 → 健康(不触发)。"""
-        dyn = {"dyn_pruned_total": 1, "dyn_grown_total": 0, "dyn_step_spread": 3}
-        active = sg.is_evolution_active(dyn)
-        assert active is True
-        # 判据: 12/12 → 不触发
-        assert 12 >= sg.EVAL_THRESHOLD
+class TestHealthJudgement:
+    """判据已改为网络状态健康度(snn_health)，不依赖业务 eval。"""
 
-    def test_drift_suspicion(self):
-        """eval < 12 + 演化活跃 → 嫌疑(触发回退)。"""
+    def test_healthy_network(self):
+        """网络状态健康 → 不触发回退。"""
+        from snn_health import is_static_healthy
+        assert is_static_healthy({
+            "neurons": 280, "saturated_ratio": 0.001,
+            "dead_ratio": 0.02, "edge_density": 17.0}) is True
+
+    def test_degraded_network(self):
+        """网络状态退化(活跃坍塌) → 判不健康。"""
+        from snn_health import is_static_healthy
+        assert is_static_healthy({
+            "neurons": 280, "saturated_ratio": 0.9,
+            "dead_ratio": 0.95, "edge_density": 0.2}) is False
+
+    def test_evolution_active_with_degrade(self):
+        """网络状态退化 且 演化活跃 → 结构可塑性嫌疑。"""
         dyn = {"dyn_pruned_total": 2, "dyn_grown_total": 0, "dyn_step_spread": 5}
-        active = sg.is_evolution_active(dyn)
-        assert active is True
-        # 判据: 10/12 掉分且演化 → 嫌疑
-        assert 10 < sg.EVAL_THRESHOLD
+        assert sg.is_evolution_active(dyn) is True
+        from snn_health import is_static_healthy
+        degraded = {"neurons": 280, "saturated_ratio": 0.9,
+                    "dead_ratio": 0.95, "edge_density": 0.2}
+        assert is_static_healthy(degraded) is False
 
 
 class TestRollback:

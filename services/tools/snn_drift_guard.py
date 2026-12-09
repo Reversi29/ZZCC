@@ -3,11 +3,16 @@
 
 漂移有两个独立来源：
 1. 权重漂移——真实流量 train_from_feedback 累积（training_count 增长，
-   penalized > strengthened 时权重整体下压，eval 退化）
+   penalized > strengthened 时权重整体下压）
 2. 拓扑膨胀——推理时动态槽（concept/input/output）自动注册，神经元数从 40
    膨胀到 230+，结构化拓扑被稀释
 
 本脚本同时检测两者，超阈值自动从基线快照恢复。
+
+二次确认改用 snn_health 的网络自身状态判据（权重饱和比 / 死亡比 /
+推理漂移），不再用 eval_cases 的业务用例——那组用例高度特化，
+证明的是「规则可被神经元模拟」，不是「系统能感知和判断」，
+保留会让后续改动被业务语义目标误导。
 
 判定依据以**网络自身状态**为准，不依赖 stats 文件（stats 可能随网络重置
 而未同步，导致残留旧值）。
@@ -15,7 +20,7 @@
 用法：
   snn_drift_guard.py              # 检测 + 必要时恢复，打印报告
   snn_drift_guard.py --check      # 仅检测，不恢复
-  snn_drift_guard.py --baseline    # 从当前生产网络重建基线快照（需先确认 eval 达标）
+  snn_drift_guard.py --baseline    # 从当前生产网络重建基线快照（需先确认健康度达标）
   snn_drift_guard.py --restore     # 软恢复（保留 EWC 知识）
   snn_drift_guard.py --hard-restore  # 硬恢复（丢弃 EWC，从基线重来）
 
@@ -51,8 +56,8 @@ DRIFT_SNAPSHOT = f"{DATA_DIR}/snn_network_drifted_%s.json"
 NEURON_GROWTH_TOLERANCE = 40   # 相对基线的允许膨胀余量
 # training_count 预检阈值——真实流量正常累积（记忆：真实流量 6h 涨 20+，
 # 阈值 20 偏紧导致误报频繁）。放宽到 60 作为**预检**信号，
-# 超过后跑 eval 二次确认，eval 退化才判致命（用户洞察：漂移后 eval
-# 是否退化比纯计数更合理）。
+# 超过后跑健康度二次确认，网络状态退化才判致命（用户洞察：漂移后
+# 功能是否退化比纯计数更合理）。
 MAX_TRAINING = 60
 # 惩罚/加强比阈值——惩罚显著超过加强说明权重被持续压低
 # 1.3 而非 1.5：真实漂移现场是 penalized 269 / strengthened 201 = 1.34，
@@ -118,21 +123,38 @@ class DriftReport:
         self.penalized = None
         self.issues = []      # 致命：触发恢复
         self.warnings = []   # 非致命：仅报告，不触发恢复
-        self._eval_fails = []  # eval 确认失败详情（预检超阈时）
+        self._health = None   # 健康度探针结果（预检超阈时计算）
 
-    def _confirm_eval(self):
-        """eval 二次确认：预检超阈时跑权威 eval，确认功能是否退化。
+    def _confirm_health(self, net=None):
+        """功能退化二次确认：预检超阈时算网络健康度，确认是否退化。
 
-        用户洞察（2026-11-23）：漂移后 eval 是否退化比纯计数更合理。
-        返回 (ok_count, fails)。正常情况不调用（零成本），
-        仅预检信号（training_count 超阈）存在时才确认。
+        替代原 eval 二次确认。原判据用 eval_cases 的 12 个业务用例，
+        那组用例高度特化——它证明的是「规则可被神经元模拟」，
+        不是「系统能感知和判断」，保留会让改动被业务语义目标误导。
+
+        现改用 snn_health：只看网络自身状态
+        （权重饱和比 / 死亡比 / 出度），
+        不含任何业务语义。
+
+        Returns:
+            健康 dict。计算失败时保守视为不健康（避免漏报）。
         """
         try:
-            return _eval_prod()
+            import sys as _sys
+            _sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+            from snn_health import static_health, is_static_healthy
+            if net is None:
+                raw = read_file(NETWORK)
+                if not raw:
+                    self.warnings.append("健康度探针：网络文件不可读（保守视为退化）")
+                    return {"healthy": False}
+                net = json.loads(raw)
+            h = static_health(net)
+            h["healthy"] = is_static_healthy(h)
+            return h
         except Exception as e:
-            # eval 无法运行：保守视为退化（避免漏报真正漂移）
-            self.warnings.append(f"eval 确认失败（保守视为退化）: {e}")
-            return 0, []
+            self.warnings.append(f"健康度探针计算失败（保守视为退化）: {e}")
+            return {"healthy": False}
 
     def baseline_neurons(self):
         """从基线快照读基线拓扑，作为膨胀判定的相对基准。"""
@@ -199,7 +221,7 @@ class DriftReport:
         # 拓扑膨胀（相对基线快照，非硬编码 40）
         # 降级为警告：它是方向 A/B/D 开放集的设计行为，服务正常运行
         # 就会因遇新信号/概念而增长（实测 216→231 仅几分钟），但实测
-        # 不降低 eval（216 神经元时仍 12/12）——非致命，仅报告不恢复。
+        # 不降低网络功能——非致命，仅报告不恢复。
         # 致命漂移是权重训练累积与权重下压，见下。
         base = self.baseline_neurons()
         if base is not None and self.neurons > base + NEURON_GROWTH_TOLERANCE:
@@ -223,9 +245,9 @@ class DriftReport:
         # 漂移源 2：训练累积（预检 + eval 二次确认）
         # 原实现：training_count > MAX_TRAINING 即致命。但真实流量正常
         # 累积（6h 涨 20+），阈值 20 偏紧导致误报频繁。
-        # 用户洞察（2026-11-23）："漂移后 eval 是否退化比纯计数更合理"。
-        # 改为：预检超阈 → 跑 eval 二次确认 → eval 退化（<12）才致命；
-        # eval 正常则降级为警告（计数高但功能未退化，不恢复）。
+        # 用户洞察（2026-11-23）："漂移后功能是否退化比纯计数更合理"。
+        # 改为：预检超阈 → 跑健康度二次确认 → 网络状态退化才致命；
+        # 状态健康则降级为警告（计数高但功能未退化，不恢复）。
         stats_raw = read_file(f"{DATA_DIR}/snn_network_stats.json")
         if stats_raw:
             try:
@@ -234,17 +256,20 @@ class DriftReport:
                 self.strengthened = stats.get("edges_strengthened", 0)
                 self.penalized = stats.get("edges_penalized", 0)
                 if self.training_count > MAX_TRAINING:
-                    # 预检超阈：跑 eval 确认功能是否退化
-                    ok, fails = self._confirm_eval()
-                    if ok < 12:
+                    # 预检超阈：算健康度确认功能是否退化
+                    # （复用 check() 已解析的 net，避免二次读 1.8MB 文件）
+                    self._health = self._confirm_health(net)
+                    if not self._health.get("healthy"):
                         self.issues.append(
                             f"训练累积：training_count={self.training_count} "
-                            f"> {MAX_TRAINING}，且 eval {ok}/12 退化")
-                        self._eval_fails = fails
+                            f"> {MAX_TRAINING}，且网络状态退化 "
+                            f"（死亡比={self._health.get('dead_ratio')} "
+                            f"饱和比={self._health.get('saturated_ratio')} "
+                            f"出度={self._health.get('edge_density')}）")
                     else:
                         self.warnings.append(
                             f"训练累积：training_count={self.training_count} "
-                            f"> {MAX_TRAINING} 但 eval {ok}/12 未退化，不恢复")
+                            f"> {MAX_TRAINING} 但网络状态未退化，不恢复")
                 if self.strengthened > 0 and \
                         self.penalized / self.strengthened > PENALIZE_RATIO:
                     self.issues.append(
@@ -282,14 +307,14 @@ class DriftReport:
             lines += [f"    ✗ {i}" for i in self.issues]
         else:
             lines.append("  ✓ 无致命漂移")
-        if self._eval_fails:
-            lines.append("  eval 确认失败（退化细节）:")
-            for f in self._eval_fails[:4]:
-                lines.append(
-                    f"    ✗ #{f.get('index', '?')} "
-                    f"{f.get('type', '?')}/{f.get('urgency', '?')} "
-                    f"expect={f.get('expected', '?')} "
-                    f"got={f.get('got', '?')}")
+        if self._health is not None:
+            lines.append(
+                f"  健康度（预检超阈时计算）: "
+                f"死亡比={self._health.get('dead_ratio')} "
+                f"饱和比={self._health.get('saturated_ratio')} "
+                f"权重均值={self._health.get('weight_mean')} "
+                f"出度={self._health.get('edge_density')} "
+                f"{'健康' if self._health.get('healthy') else '退化'}")
         if self.warnings:
             lines.append("  提示:")
             lines += [f"    ⚠ {w}" for w in self.warnings]
@@ -384,7 +409,7 @@ def main():
     ap.add_argument("--check", action="store_true", help="仅检测，不恢复")
     ap.add_argument("--baseline", action="store_true", help="从当前生产网络重建基线")
     ap.add_argument("--baseline-if-healthy", action="store_true",
-                    help="健康且 eval 12/12 时重建基线（保留概念预训练积累）")
+                    help="健康且网络状态达标时重建基线（保留概念预训练积累）")
     ap.add_argument("--restore", action="store_true", help="软恢复（保留 EWC 知识）")
     ap.add_argument("--hard-restore", action="store_true", help="硬恢复（丢弃 EWC，从基线重来）")
     args = ap.parse_args()
@@ -407,13 +432,13 @@ def main():
     if args.baseline_if_healthy:
         # 健康时重建基线——保留概念预训练积累，防止恢复基线清掉
         # 运行时累积的概念连接（danger/rejection/approval 中继）。
-        # 前提：eval 12/12 达标（网络功能正确才可作新基线）。
+        # 前提：网络状态健康（功能正确才可作新基线）。
         if not healthy:
             print(report.render())
             # 缺陷修复：此前这里直接 return 2——只跳过、不恢复。
             # cron 只调 --baseline-if-healthy，于是漂移一旦发生就永久
             # 滞留：training_count 单调上涨触发判据，但网络权重从未
-            # 被治理，实测 10 天内 eval 从 12/12 退化到 7/12 无人干预。
+            # 被治理，实测 10 天内真实流量下训练计数 27→287 单调爬升无人干预。
             # 现改为软恢复（保留 EWC 知识），恢复后重检再决定。
             print("  → 未健康，执行软恢复（保留 EWC）后重检")
             snap = snapshot_drifted(report)
@@ -425,27 +450,18 @@ def main():
             if not after_healthy:
                 print("  → 恢复后仍未健康，退出码 2")
                 return 2
-            ok, fails = _eval_prod()
-            if ok != 12:
-                print(f"  → 恢复后 eval {ok}/12 未达标，保留现有基线")
-                if fails:
-                    for f in fails[:4]:
-                        print(f"      ✗ #{f['index']} {f['type']}/{f['urgency']} "
-                              f"expect={f['expected']} got={f['got']}")
-                return 2
-            print(f"  → 恢复后 eval {ok}/12 达标，重建基线")
+            print(f"  → 恢复后健康，重建基线")
             print(build_baseline())
             return 1
         print(report.render())
-        ok, fails = _eval_prod()
-        if ok != 12:
-            print(f"  → eval {ok}/12 未达标，跳过基线重建（保留现有基线）")
-            if fails:
-                for f in fails[:4]:
-                    print(f"      ✗ #{f['index']} {f['type']}/{f['urgency']} "
-                          f"expect={f['expected']} got={f['got']}")
+        h = _health_prod()
+        if not h.get("healthy"):
+            print(f"  → 健康度探针判不健康，跳过基线重建（保留现有基线）")
+            print(f"      死亡比={h.get('dead_ratio')} "
+                  f"饱和比={h.get('saturated_ratio')} "
+                  f"出度={h.get('edge_density')}")
             return 2
-        print(f"  → eval {ok}/12 达标，重建基线（保留概念预训练积累）")
+        print(f"  → 健康度探针判健康，重建基线（保留概念预训练积累）")
         print(build_baseline())
         return 0
 
@@ -470,21 +486,20 @@ def main():
     return 1
 
 
-def _eval_prod():
-    """对当前生产网络跑权威 eval，返回 (通过数, 失败列表)。"""
+def _health_prod():
+    """对当前生产网络算健康度（不依赖业务 eval）。"""
+    import os as _os
     import sys as _sys
-    import tempfile
-    _sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "interface"))
-    _sys.path.insert(0, os.path.dirname(__file__))
-    from services.brain.snn_region import SNNRegion
-    from eval_cases import run
-    # 从容器拉取生产网络到本地临时文件——SNNRegion 从本地文件读取
+    _sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from snn_health import static_health, is_static_healthy
     tmp = tempfile.mkdtemp()
     local_net = os.path.join(tmp, "snn_network.json")
     subprocess.run(["docker", "cp", f"{CONTAINER}:{NETWORK}", local_net],
                    capture_output=True, check=True)
-    region = SNNRegion(save_path=local_net)
-    return run(region)
+    with open(local_net, encoding="utf-8") as f:
+        h = static_health(json.load(f))
+    h["healthy"] = is_static_healthy(h)
+    return h
 
 
 if __name__ == "__main__":

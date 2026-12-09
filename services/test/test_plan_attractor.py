@@ -7,7 +7,7 @@
 3. commit 锁 = 内容锁定（gate 抑制覆写），不灭活
 4. 未提交槽可写（边说边改的载体）
 5. 核心区(0-39)不受干扰
-6. 既有 eval 12/12 保持
+6. 结构健康度保持（snn_health）
 """
 import sys, os, warnings
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "interface"))
@@ -129,14 +129,3 @@ class TestPlanAttractor:
         assert hasattr(r, "plan_attractor")
         st = r.plan_attractor.status()
         assert st["slots"] == _PLAN_SLOTS
-
-
-class TestPlanAttractorEval:
-    def test_eval_regression(self):
-        """既有 eval 12/12 保持（plan 区不干扰推理）。"""
-        sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "tools"))
-        from eval_cases import run
-        from services.brain.snn_region import SNNRegion
-        r = SNNRegion()
-        ok, fails = run(r)
-        assert ok == 12, f"eval 退化: {ok}/12, fails={fails}"

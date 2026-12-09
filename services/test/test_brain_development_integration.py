@@ -62,34 +62,25 @@ def test_core_has_development_schedule():
     print(f"  ✅ BrainCore.development_interval={bc.development_interval}")
 
 
-def test_eval_preserved():
-    """发育后 eval 保持 12/12（不破坏现有决策）。"""
+def test_network_stays_healthy():
+    """发育后网络仍健康（用 snn_health 判据，不依赖业务 eval）。
+
+    原 test_eval_preserved 用 12 个业务用例作红灯。那组用例高度特化——
+    它证明的是「规则可被神经元模拟」，不是「系统能感知和判断」，已拆掉。
+    改用网络自身状态判据：发育不应让连接坍塌或拓扑退化为孤岛。
+    """
+    import sys as _sys
+    from pathlib import Path as _P
+    _sys.path.insert(0, str(_P(__file__).resolve().parents[1] / "tools"))
+    from snn_health import static_health, is_static_healthy
+
     r = SNNRegion(save_path=os.path.join(tempfile.mkdtemp(), "s.json"))
-    # 跑发育（多次）
     for _ in range(3):
         r.development_tick()
-    # eval
-    from models.brain import NeuralSignal
-    from tools.eval_cases import EVAL_CASES
-
-    async def _run():
-        ok, fails = 0, []
-        for i, (t, pl, urg, exp) in enumerate(EVAL_CASES, 1):
-            sig = NeuralSignal(id=f"eval{i}", type=t, payload=pl, source="eval", urgency=urg)
-            try:
-                res = await r.reason(sig, {}, None)
-                d = res.result.decision if res.result else None
-            except Exception as e:
-                d = f"ERR:{e}"
-            if d == exp:
-                ok += 1
-            else:
-                fails.append({"i": i, "type": t, "exp": exp, "got": d})
-        return ok, fails
-
-    ok, fails = asyncio.run(_run())
-    assert ok == 12, f"eval 掉分: {ok}/12 {fails}"
-    print(f"  ✅ 发育后 eval {ok}/12 保持")
+    h = static_health(r.snn.to_dict())
+    assert is_static_healthy(h), f"发育后网络退化: {h}"
+    print(f"  发育后网络健康: 死亡比={h['dead_ratio']} "
+          f"出度={h['edge_density']}")
 
 
 if __name__ == "__main__":

@@ -71,7 +71,7 @@ class TestEvaluate:
         params = {"min_weight_for_keep": 0.05, "step_max": 8,
                   "step_evolve_rate": 0.05, "allow_synaptogenesis": 0}
         r = bt.evaluate(params, rounds=1)
-        for k in ("params", "eval", "fails", "evolution", "viable", "score"):
+        for k in ("params", "health", "evolution", "viable", "score"):
             assert k in r, f"缺失字段 {k}"
         assert r["viable"] in (True, False)
         assert isinstance(r["evolution"], dict)

@@ -1,4 +1,6 @@
-"""实验: 在 snn_iterate 中启用 Hebbian 后, eval 是否回归
+"""实验: 在 snn_iterate 中启用 Hebbian 后, 网络状态是否退化
+
+用 snn_health 静态判据（权重饱和比/死亡比/出度）而非业务 eval。
 
 结论决定第三组(hebbian_readiness_annealing)的实现范围。
 """
@@ -11,7 +13,7 @@ os.environ["BRAIN_CONFIG_DIR"] = tempfile.mkdtemp()
 
 import importlib.util
 
-spec = importlib.util.spec_from_file_location("eval_cases", "tools/eval_cases.py")
+spec = importlib.util.spec_from_file_location("snn_health", "tools/snn_health.py")
 ec = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ec)
 
@@ -24,9 +26,9 @@ def _edge_count(net):
     return sum(len(v) for v in net.out_edges.values())
 
 
-def eval_of(region):
-    ok, fails = ec.run(region)
-    return ok, fails
+def health_of(region):
+    h = ec.static_health(region.snn.to_dict())
+    return h
 
 
 def make_region():
@@ -47,7 +49,7 @@ def run_experiments():
         ("迭代200次 hebbian=True", 200, True),
     ]
 
-    print(f"{'实验':<34}{'eval':>8}{'边数':>8}{'总放电':>10}")
+    print(f"{'实验':<34}{'死亡比':>8}{'出度':>10}{'总放电':>10}")
     print("-" * 62)
     for name, n_iter, hebbian in cases:
         r = make_region()
@@ -64,11 +66,14 @@ def run_experiments():
                 [202], 1.5
             )  # 内源弱脉冲(同 snn_iterate)
         post_edges = _edge_count(r.snn)
-        ok, fails = eval_of(r)
+        h = health_of(r)
         fires = r.snn.stats()["total_fires"]
-        flag = "" if ok == 12 else f"  ← 回归 fails={fails}"
+        healthy = ec.is_static_healthy(h)
+        flag = "" if healthy else "  ← 状态退化"
         print(
-            f"{name:<34}{ok:>6}/12{post_edges:>8}{fires:>10}"
+            f"{name:<34}"
+            f"{h.get('dead_ratio', 0):>8}"
+            f"{h.get('edge_density', 0):>10}{fires:>10}"
             f"  (边{base_edges}→{post_edges}){flag}"
         )
 
