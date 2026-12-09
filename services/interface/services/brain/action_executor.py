@@ -92,6 +92,23 @@ async def _exec_reply(action: Action, cognition: CognitionResult, db) -> dict:
     }
 
 
+async def _exec_curiosity_request(action: Action, cognition: CognitionResult, db) -> dict:
+    """对外求知请求：SNN 遇到不认识的信号类型，主动向外部寻求判断依据。
+
+    生物对应：未知刺激 → 定向注意 → 主动探索/询问。
+    不替用户做决定，只诚实声明“我不知道这个”并请求外部回应。
+    """
+    unknown = action.params.get("unknown_types", [])
+    return {
+        "ok": True,
+        "action": "curiosity_request",
+        "unknown_types": unknown,
+        "message": action.reason or "SNN 主动求知：遇到不认识的信号类型",
+        "reasoning": cognition.reasoning,
+        "executed_at": _executed_at(),
+    }
+
+
 async def _exec_approve(action: Action, cognition: CognitionResult, db) -> dict:
     """批准/自动通过。仅记录决策，实际业务变更需外部集成。"""
     return {
@@ -207,6 +224,7 @@ register_executor("send_notification", _exec_send_notification)
 register_executor("trigger_flow", _exec_trigger_flow)
 register_executor("chat_reply", _exec_chat_reply)
 register_executor("reply", _exec_reply)
+register_executor("curiosity_request", _exec_curiosity_request)
 
 
 # ═══════════════════════════════════════════════════════════

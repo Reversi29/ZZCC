@@ -492,6 +492,29 @@ class RegionCoordinator:
                     seen_actions.add(key)
                     all_actions.append(a)
 
+        # 对外求知（curiosity）：SNN 声明能力边界（out_of_scope）时，
+        # 主动向协调层发出“我不知道这个，谁能告诉我”的求知请求。
+        # 生物对应：未知刺激 → 定向注意 → 主动探索/询问，而非静默记录。
+        # 此前缺口：snn_scope 只进 merged_memory（审计），从未生成动作，
+        # “记录完就断”——SNN 遇到不认识的类型没有向外的求知通路。
+        # 这里把 snn_scope 转成可执行的 curiosity_request 动作，
+        # 由 rule/LLM/用户侧回应（不是替用户做决定，是诚实声明+请求）。
+        if snn_scope and not any(a.type == "curiosity_request" for a in all_actions):
+            _curiosity = Action(
+                type="curiosity_request",
+                params={
+                    "unknown_types": [
+                        {"type": s.get("signal_type"),
+                         "known": s.get("signal_type_known"),
+                         "scope": s.get("scope")}
+                        for s in snn_scope
+                    ],
+                },
+                reason="SNN 遇到不认识的信号类型，主动向外求知：无法自行判定，请求外部（规则/LLM/用户）提供判断依据",
+                priority=4,
+            )
+            all_actions.append(_curiosity)
+
         # 合并 risks
         all_risks: List[str] = []
         seen_risks: set = set()
