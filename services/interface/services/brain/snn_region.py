@@ -995,12 +995,23 @@ class SNNRegion:
                 if not fired:
                     continue
                 # 竞争强度：概念中继（230+）前驱的驱动分（权重×drive）
+                # 关键修复（2026-12-09）：必须只累加**窗口内真正放电**的
+                # 概念中继前驱，而非所有 out_edges 里的概念中继边。
+                # 旧代码不检查源放电状态 → 未放电的概念中继（如库存 240
+                # 在 query 输入时 last_fire_time=-1）也把其→语块边权重
+                # 计入 score → 槽 147「我来查查这个」恒得 1.585+2.856=4.441
+                # 恒胜槽 119「什么」2.795 → 所有输入回「我来查查这个」。
                 score = 0.0
                 for src_nid, conns in self.snn.out_edges.items():
                     conn = conns.get(nid)
                     if conn is None:
                         continue
                     if src_nid >= _CONCEPT_RELAY_BASE:
+                        # 只计窗口内放电的概念中继（与 active 判定一致）
+                        if src_nid < len(self.snn.neurons):
+                            _src_lft = self.snn.neurons[src_nid].last_fire_time
+                            if not (_src_lft >= 0 and (cur_time - _src_lft) <= 10):
+                                continue
                         drive = 2.0 * _CONCEPT_DRIVE_BOOST
                         if conn.weight > _CONCEPT_PRETRAIN_CONN_WEIGHT:
                             drive *= _CONCEPT_LEARNED_DRIVE_BONUS
