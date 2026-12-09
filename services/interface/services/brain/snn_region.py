@@ -1245,7 +1245,22 @@ class SNNRegion:
                         if comp_phrases:
                             p = comp_phrases[0]
                             text = p["text"]
-                            lexeme_id = None  # 组合生成，非预置语块
+                            # 组合短语注册为语块（幂等，只增候选不改既有放电）
+                            # → SNN 可经 train_from_lexeme_feedback 学会选它
+                            #   （主动学习组合的通路：候选→反馈学习→选它）。
+                            # 预置候选仍优先（追加到意图候选尾部，不改头部）。
+                            try:
+                                cid = self.lexeme.register(text, source="composition")
+                                if cid and self.lexeme is not None:
+                                    lexeme_id = cid
+                                    # 追加到意图候选（预置优先，组合在后）
+                                    self.lexeme._intent_lexemes.setdefault(
+                                        intent or "chat", []).append(cid)
+                                else:
+                                    lexeme_id = None
+                            except Exception as e:
+                                logger.debug("snn_region: composition register failed(%s)", e)
+                                lexeme_id = None
                             # 附加组合字源注释供学习/字源注释
                             self._composition_used = {
                                 "rule": p.get("rule"),

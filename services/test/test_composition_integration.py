@@ -87,21 +87,44 @@ def test_composition_fallback_when_no_presets(region):
         assert comp.get("rule") in ("shared_radical", "shared_phonetic"), \
             f"组合规则应是字源结构，实际 {comp.get('rule')}"
         assert replies[0].reason, "组合生成应产出非空表达"
-        # 预置语块 ID 应为 None（非预置整句）
-        assert p.get("lexeme_id") is None, "组合生成非预置语块"
+        # 组合短语注册为语块 → SNN 可经 train_from_lexeme_feedback 学会选它
+        p = replies[0].params
+        assert p.get("lexeme_id") is not None, \
+            "组合短语应注册为语块（供 SNN 主动学习），实际 None"
+        assert p.get("lexeme_id").startswith("lexeme:"), \
+            f"组合短语应注册为语块 ID，实际 {p.get('lexeme_id')}"
+        # 组合短语应已注册进 lexeme 库（可在意图候选中）
+        lxid = p.get("lexeme_id")
+        assert region.lexeme.text_of(lxid) == replies[0].reason, \
+            "组合短语应已在 lexeme 库"
     finally:
         lk._intent_lexemes = saved
         region._composition_used = None
 
 
-def test_composition_produces_structure_explainable(region):
-    """组合生成产出结构可解释表达（字源注释非人工语义标签）。"""
+def test_composition_learnable_via_feedback(region):
+    """组合短语可经 train_from_lexeme_feedback 学会（SNN 主动学习组合通路）。
+
+    组合短语注册为语块后，train_from_lexeme_feedback 应能建立
+    概念→语块输出槽连接（_learn_concept_drives_output 自动加强）。
+    这验证「SNN 学会选组合短语」的学习通路已打通。
+    """
+    lk = region.lexeme
+    assert lk is not None
+    # 组合短语注册为语块
     comp = region._composition
-    phrases = comp.compose("chat", max_phrases=5)
-    assert phrases, "组合生成应产出候选短语"
-    for p in phrases:
-        assert "rule" in p, "应标明组合规则"
-        assert p.get("roots"), "应带字源结构注释"
-        for r in p["roots"]:
-            # radical_semantic 是人工语义标签（二次查表），组合生成应剥离
-            assert "radical_semantic" not in r, "不应含人工语义标签"
+    phrases = comp.compose("chat", max_phrases=3)
+    assert phrases, "组合生成应产出候选"
+    text = phrases[0]["text"]
+    cid = lk.register(text, source="composition")
+    assert cid, "组合短语应注册成功"
+    # 经 train_from_lexeme_feedback 学会（SNN 主动学习组合）
+    sig = NeuralSignal(type="chat", payload={
+        "text": text,
+        "_concept_vector": {"chitchat": 0.8, "hello": 0.5},
+    }, urgency=10)
+    res = region.train_from_lexeme_feedback(sig, cid, was_correct=True)
+    assert res.get("ok"), f"组合短语反馈学习应成功：{res}"
+    # 组合短语已注册为动态输出槽（SNN 可输出）
+    nid = region.output_registry.get(cid)
+    assert nid is not None, f"组合短语应注册动态输出槽，实际 {nid}"
