@@ -3589,6 +3589,10 @@ class SNNRegion:
                 plan_status = self.plan_attractor.status()
         except Exception as _pe:
             plan_status = {"error": str(_pe)}
+        # 统计盲区修复（2026-12-10）：ewc_protected_edges 硬编码 0 从未更新，
+        # 而实际 EWC 边已由 consolidate_lexeme_connections 固化（数千条）。
+        # status() 返回前动态填充真实值，让监控不再误报。
+        self._stats["ewc_protected_edges"] = len(getattr(self.snn, "_ewc_importance", {}))
         return {
             "ok": True,
             "save_path": self.save_path,

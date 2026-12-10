@@ -372,8 +372,10 @@ class ReasoningEngine:
         async def snn_region_fn(signal, context, budget):
             self._stats["snn_calls"] = self._stats.get("snn_calls", 0) + 1
             result = await snn_mod.snn_region.reason(signal, context, budget)
-            # 让 shadow 读取主 SNN 决策，但不参与融合
+            # 命中统计修复（2026-12-10）：snn_hits 只初始化从不递增，
+            # 导致监控永远显示 0。SNN 做出有效决策（result 非 None）即命中。
             if isinstance(result, RegionResult) and result.result is not None:
+                self._stats["snn_hits"] = self._stats.get("snn_hits", 0) + 1
                 context["main_snn_result"] = result.result
             elif isinstance(result, RegionResult):
                 context["main_snn_result"] = result  # 无结果也写入，供 shadow 判断
