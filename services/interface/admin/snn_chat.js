@@ -80,6 +80,7 @@ let groupState = {
   messages: [],   // [{sender, text, ts, meta}]
   loading: false,
   verdictCount: { correct: 0, wrong: 0 },
+  sessionList: [],  // [{id, created_at, message_count, last_message}]
 };
 
 const GROUP_META = {
@@ -144,27 +145,121 @@ async function switchChatMode(mode) {
   });
   const statsEl = document.getElementById('group-stats');
   if (statsEl) statsEl.style.display = mode === 'group' ? 'block' : 'none';
+  const selEl = document.getElementById('group-session-select');
+  if (selEl) selEl.style.display = mode === 'group' ? 'block' : 'none';
+  const newBtn = document.getElementById('group-new-btn');
+  if (newBtn) newBtn.style.display = mode === 'group' ? 'block' : 'none';
   if (mode === 'group') {
-    await groupEnsureSession();
-    renderGroupMessages();
-    updateGroupStats();
+    // 加载已有会话（历史恢复）；无则新建
+    await groupLoadSessions();
   } else {
     renderMessages();
   }
 }
 
-async function groupEnsureSession() {
-  if (groupState.sessionId) return groupState.sessionId;
+// 列出群聊会话并加载最近一个有消息的会话（历史恢复）。
+// 2026-12-10 修复：此前切群聊总是 POST 新建会话 → 新会话消息为空，
+// 用户看不到任何历史。现改为先拉已有会话列表，默认打开最近活跃的。
+async function groupLoadSessions(preferId) {
+  try {
+    const res = await chatFetch('/brain/chat/sessions');
+    let list = (res.sessions || []).slice();
+    // 后端按插入序返回，前端按创建时间倒序（新会话在上）
+    list.sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
+    groupState.sessionList = list;
+    renderGroupSessionSelect(preferId);
+    // 默认选最近一个「有消息」的会话；全空则新建
+    const target = list.find(s => s.message_count > 0);
+    if (target) {
+      await groupOpenSession(target.id);
+    } else {
+      await groupNewSession();
+    }
+  } catch (e) {
+    console.warn('群聊会话列表加载失败', e);
+    await groupNewSession();
+  }
+}
+
+// 打开指定会话：拉历史并渲染
+async function groupOpenSession(sid) {
+  if (!sid) return;
+  groupState.sessionId = sid;
+  groupState.verdictCount = { correct: 0, wrong: 0 };
+  try {
+    const h = await chatFetch('/brain/chat/history?session_id=' + sid);
+    groupState.messages = (h.session && h.session.messages) || [];
+    // 统计历史消息里的评判数（verdict meta）
+    for (const m of groupState.messages) {
+      if (m.sender === 'llm' && m.meta && m.meta.verdict !== undefined) {
+        groupState.verdictCount[m.meta.verdict ? 'correct' : 'wrong']++;
+      }
+    }
+  } catch (e) {
+    console.warn('群聊历史加载失败', e);
+    groupState.messages = [];
+  }
+  renderGroupMessages();
+  updateGroupStats();
+  syncGroupSessionSelect();
+}
+
+// 新建群聊会话
+async function groupNewSession() {
   try {
     const res = await chatPost('/brain/chat/session', {});
-    groupState.sessionId = (res.session && (res.session.id || res.session.session_id)) || null;
-    if (groupState.sessionId) {
-      const h = await chatFetch('/brain/chat/history?session_id=' + groupState.sessionId);
-      groupState.messages = (h.session && h.session.messages) || [];
+    const sid = (res.session && (res.session.id || res.session.session_id)) || null;
+    groupState.sessionId = sid;
+    groupState.messages = [];
+    groupState.verdictCount = { correct: 0, wrong: 0 };
+    if (sid) {
+      groupState.sessionList = [{ id: sid, created_at: '', message_count: 0, last_message: '' }, ...groupState.sessionList];
     }
   } catch (e) {
     console.warn('群聊会话创建失败', e);
   }
+  renderGroupMessages();
+  updateGroupStats();
+  renderGroupSessionSelect(groupState.sessionId);
+}
+
+// 会话选择器 UI（下拉 + 新建）
+function renderGroupSessionSelect(preferId) {
+  const sel = document.getElementById('group-session-select');
+  if (!sel) return;
+  const list = groupState.sessionList || [];
+  if (!list.length) { sel.innerHTML = ''; return; }
+  const pick = preferId || groupState.sessionId || list[0].id;
+  sel.innerHTML = list.map(s =>
+    `<option value="${esc(s.id)}"${s.id === pick ? ' selected' : ''}>` +
+    `${s.message_count ? '💬' : '＋'} ${esc(s.last_message || '(空会话)')} (${s.message_count})</option>`
+  ).join('');
+}
+
+function syncGroupSessionSelect() {
+  const sel = document.getElementById('group-session-select');
+  if (sel && groupState.sessionId) sel.value = groupState.sessionId;
+}
+
+function onGroupSessionChange(e) {
+  if (e.target.value) groupOpenSession(e.target.value);
+}
+
+// 发送后轻量刷新会话列表（不切换当前会话）
+async function groupRefreshSessionList() {
+  try {
+    const res = await chatFetch('/brain/chat/sessions');
+    let list = (res.sessions || []).slice();
+    list.sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
+    groupState.sessionList = list;
+    renderGroupSessionSelect(groupState.sessionId);
+  } catch (e) { /* 静默 */ }
+}
+
+// 保留兼容入口
+async function groupEnsureSession() {
+  if (groupState.sessionId) return groupState.sessionId;
+  await groupLoadSessions();
   return groupState.sessionId;
 }
 
@@ -193,6 +288,8 @@ async function groupSendText() {
       }
     }
     updateGroupStats();
+    // 刷新会话列表（新消息数变化）
+    groupRefreshSessionList();
   } catch (e) {
     groupState.messages.push({
       sender: 'llm', text: '⚠️ 群聊请求失败: ' + e.message,
@@ -572,6 +669,8 @@ async function renderSnnChat(container) {
         <div class="chat-mode-tabs">
           <button class="chat-mode-tab active" data-mode="dm" onclick="switchChatMode('dm')">💬 一对一</button>
           <button class="chat-mode-tab" data-mode="group" onclick="switchChatMode('group')">👥 三方群聊</button>
+          <select id="group-session-select" class="group-session-select" style="display:none" onchange="onGroupSessionChange(event)"></select>
+          <button id="group-new-btn" class="group-new-btn" style="display:none" onclick="groupNewSession()" title="新建会话">＋</button>
           <span id="group-stats" class="group-stats" style="display:none"></span>
         </div>
         <div class="chat-header">

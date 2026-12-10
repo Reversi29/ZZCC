@@ -538,6 +538,9 @@ table.topo-table tr:hover td { background: rgba(88, 166, 255, 0.04); }
 .chat-mode-tab:hover { color: var(--text); background: var(--bg); }
 .chat-mode-tab.active { color: var(--accent); border-color: var(--accent); background: var(--accent-dim); }
 .group-stats { margin-left: auto; font-size: 11px; color: var(--text-dim); }
+.group-session-select { max-width: 240px; font-size: 11px; padding: 3px 6px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg-elev); color: var(--text); }
+.group-new-btn { font-size: 14px; line-height: 1; padding: 4px 9px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg-elev); color: var(--accent); cursor: pointer; }
+.group-new-btn:hover { background: var(--bg-hover, rgba(0,0,0,0.04)); }
 .group-meta { margin-top: 6px; padding: 4px 6px; background: rgba(0,0,0,.2); border-radius: 6px; font-size: 11px; color: #8a93a6; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
 .chat-typing { padding: 4px 16px; font-size: 12px; color: var(--text-dim); font-style: italic; }
 .chat-toolbar { display: flex; gap: 4px; padding: 8px 12px; border-top: 1px solid var(--border); background: var(--bg-elev); }
