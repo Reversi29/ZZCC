@@ -168,12 +168,18 @@ async function groupLoadSessions(preferId) {
     list.sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
     groupState.sessionList = list;
     renderGroupSessionSelect(preferId);
-    // 默认选最近一个「有消息」的会话；全空则新建
-    const target = list.find(s => s.message_count > 0);
-    if (target) {
-      await groupOpenSession(target.id);
+    // 默认选上次看过的会话（localStorage）；不在列表或已空则回退到最近有消息的
+    const lastId = localStorage.getItem('groupLastSessionId');
+    const lastTarget = list.find(s => s.id === lastId);
+    if (lastTarget) {
+      await groupOpenSession(lastTarget.id);
     } else {
-      await groupNewSession();
+      const target = list.find(s => s.message_count > 0);
+      if (target) {
+        await groupOpenSession(target.id);
+      } else {
+        await groupNewSession();
+      }
     }
   } catch (e) {
     console.warn('群聊会话列表加载失败', e);
@@ -185,6 +191,8 @@ async function groupLoadSessions(preferId) {
 async function groupOpenSession(sid) {
   if (!sid) return;
   groupState.sessionId = sid;
+  // 记住上次看的是哪个会话（刷新/下次进来恢复）
+  try { localStorage.setItem('groupLastSessionId', sid); } catch (e) { /* 静默 */ }
   groupState.verdictCount = { correct: 0, wrong: 0 };
   try {
     const h = await chatFetch('/brain/chat/history?session_id=' + sid);
