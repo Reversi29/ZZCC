@@ -30,7 +30,7 @@ import json
 import logging
 import os
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger("brain.group_chat")
 
@@ -140,6 +140,12 @@ def list_sessions() -> List[Dict[str, Any]]:
     ]
 
 
+# SNN 主动追问（2026-12-10 方案①）
+# 置信度低于此阈值 → SNN 主动说疑问语块（confused），触发 LLM 教学。
+# 高置信度不追问：避免每轮都多一次 reason + LLM 调用（烧 token）。
+_FOLLOWUP_CONF_THRESHOLD = 0.45
+
+
 def _append(session: Dict[str, Any], sender: str, text: str,
             meta: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """追加一条消息并持久化。"""
@@ -213,6 +219,81 @@ def _build_llm_prompt(session: Dict[str, Any], user_text: str,
     )
 
 
+async def _snn_express(engine, text: str, concepts: Dict[str, float],
+                      source: str = "group_chat") -> Tuple[Any, str, Optional[str], Dict[str, Any]]:
+    """SNN 表达：构造信号 → reason() → 取 lexeme 回复。
+
+    2026-12-10 方案①（SNN 主动追问）抽出复用：主表达与追问语块
+    共用同一套提取逻辑。
+
+    Returns: (result, text, lexeme_id, state)
+    """
+    from models.brain import NeuralSignal
+
+    signal = NeuralSignal(
+        type="user_request",
+        modality="text",
+        payload={"text": text, "question": text,
+                 "_concept_vector": concepts},
+        source=source,
+        urgency=50,
+    )
+    result = await engine.reason(signal, [], None)
+
+    # 取 SNN 表达：优先 chat_reply（SNN 真正的"说话"= lexeme 语块），
+    # 再兜底其他回复类 action。注意顺序：不能先匹配 type="chat"
+    # （那是"SNN 脉冲神经网络推理"占位，非真实表达）——必须精确匹配
+    # chat_reply 的 params.reply_text，那才是 SNN 用 lexeme 说的话。
+    reply = None
+    lexeme_id = None
+    for act in (getattr(result, "actions", None) or []):
+        if str(getattr(act, "type", "")) == "chat_reply":
+            a_params = getattr(act, "params", None) or {}
+            reply = a_params.get("reply_text") or str(getattr(act, "reason", "") or "")
+            lexeme_id = a_params.get("lexeme_id")
+            break
+    if not reply:
+        # 无 chat_reply：找长 reason 的回复类 action 作兜底
+        for act in (getattr(result, "actions", None) or []):
+            a_type = str(getattr(act, "type", "")).lower()
+            a_reason = str(getattr(act, "reason", None) or "")
+            if ("reply" in a_type or "chat" in a_type) and len(a_reason) > 5:
+                reply = a_reason
+                break
+    if not reply:
+        # 兜底：用决策名（牙牙学语——表达可能很简单）
+        decision = getattr(result, "decision", None) or "unknown"
+        conf = getattr(result, "confidence", 0.0)
+        reply = f"我判断这是【{decision}】（置信度 {conf:.2f}）"
+
+    state = {
+        "decision": getattr(result, "decision", None),
+        "confidence": getattr(result, "confidence", 0.0),
+        "reasoning": getattr(result, "reasoning", None),
+    }
+    return result, reply, lexeme_id, state
+
+
+def _snn_uncertain(result: Any, lexeme_id: Optional[str],
+                   state: Dict[str, Any]) -> bool:
+    """SNN 本轮表达是否不确定（应主动追问）。
+
+    判据（任一命中）：
+    - 置信度低（< 0.45）：多个输出竞争，SNN 没拿稳
+    - 无 lexeme 语块：SNN 没找到能表达的话（牙牙学语的"我不会说"）
+
+    高置信度 + 有语块 = SNN 认为自己懂了，不追问（避免无限循环烧 token）。
+    """
+    conf = float(state.get("confidence") or 0.0)
+    if conf and conf < _FOLLOWUP_CONF_THRESHOLD:
+        return True
+    if not lexeme_id:
+        # 没选中任何语块 = 表达失败（牙牙学语）
+        # 但要排除“本来就不该有语块”的情况（reason 本身失败已在外层捕获）
+        return True
+    return False
+
+
 async def run_round(engine, user_text: str, session_id: Optional[str] = None) -> Dict[str, Any]:
     """跑一轮群聊：用户发言 → SNN 表达 → LLM 回应 → 反馈回灌。
 
@@ -232,12 +313,12 @@ async def run_round(engine, user_text: str, session_id: Optional[str] = None) ->
     _append(session, "user", user_text)
 
     # 2. SNN 表达（牙牙学语）：构造信号 → reason() → lexeme 回复
-    from models.brain import NeuralSignal
     from services.brain import reasoning as rsn
 
     snn_text = ""
     snn_lexeme_id = None
     snn_state: Dict[str, Any] = {}
+    followup = False
     try:
         # 概念向量注入（2026-12-10）：群聊信号此前未注入 _concept_vector，
         # SNN 对「今天天气怎么样」只能回通用 query 语块「我来查查这个」，
@@ -247,53 +328,31 @@ async def run_round(engine, user_text: str, session_id: Optional[str] = None) ->
         # 等子意图概念，才能学会「天气→查天气应用」而非「打招呼」。
         from services.brain.cognitive_coder import _text_to_concepts
         cv = _text_to_concepts(user_text)
-        signal = NeuralSignal(
-            type="user_request",
-            modality="text",
-            payload={"text": user_text, "question": user_text,
-                     "_concept_vector": cv},
-            source="group_chat",
-            urgency=50,
-        )
-        # v1 引擎走完整推理（SNN region 参与）
-        result = await engine.reason(signal, [], None)
-        # 取 SNN 表达：优先 chat_reply（SNN 真正的"说话"= lexeme 语块），
-        # 再兜底其他回复类 action。注意顺序：不能先匹配 type="chat"
-        # （那是"SNN 脉冲神经网络推理"占位，非真实表达）——必须精确匹配
-        # chat_reply 的 params.reply_text，那才是 SNN 用 lexeme 说的话。
-        reply = None
-        for act in (getattr(result, "actions", None) or []):
-            if str(getattr(act, "type", "")) == "chat_reply":
-                a_params = getattr(act, "params", None) or {}
-                reply = a_params.get("reply_text") or str(getattr(act, "reason", "") or "")
-                snn_lexeme_id = a_params.get("lexeme_id")
-                break
-        if not reply:
-            # 无 chat_reply：找长 reason 的回复类 action 作兜底
-            for act in (getattr(result, "actions", None) or []):
-                a_type = str(getattr(act, "type", "")).lower()
-                a_reason = str(getattr(act, "reason", None) or "")
-                if ("reply" in a_type or "chat" in a_type) and len(a_reason) > 5:
-                    reply = a_reason
-                    break
-        if reply:
-            snn_text = reply
-        else:
-            # 兜底：用决策名（牙牙学语——表达可能很简单）
-            decision = getattr(result, "decision", None) or "unknown"
-            conf = getattr(result, "confidence", 0.0)
-            snn_text = f"我判断这是【{decision}】（置信度 {conf:.2f}）"
-        snn_state = {
-            "decision": getattr(result, "decision", None),
-            "confidence": getattr(result, "confidence", 0.0),
-            "reasoning": getattr(result, "reasoning", None),
-        }
+        result, snn_text, snn_lexeme_id, snn_state = await _snn_express(
+            engine, user_text, cv)
+        # 方案①：SNN 主动追问。低置信度/无语块 → SNN 不确定 →
+        # 注入 confused 概念，SNN 自己选一句疑问语块（如「什么意思呀」）。
+        # 这样 SNN 表达出「我不懂」，LLM 在疑问下教学而非在猜测下纠正。
+        if _snn_uncertain(result, snn_lexeme_id, snn_state):
+            fu_cv = dict(cv)
+            fu_cv["confused"] = max(fu_cv.get("confused", 0.0), 0.9)
+            fu_result, fu_text, fu_lexeme_id, fu_state = await _snn_express(
+                engine, user_text, fu_cv, source="group_chat_followup")
+            if fu_text and fu_lexeme_id and "我判断这是" not in fu_text:
+                # SNN 成功说出疑问语块 → 追加为追问表达
+                followup = True
+                snn_text = fu_text
+                snn_lexeme_id = fu_lexeme_id
+                snn_state = fu_state
+                snn_state["followup"] = True
+                snn_state["base_confidence"] = float(snn_state.get("confidence") or 0.0)
     except Exception as e:
         logger.warning("group_chat SNN reason failed: %s", e)
         snn_text = f"(SNN 暂时无法表达：{e})"
 
     _append(session, "snn", snn_text,
-            meta={"lexeme_id": snn_lexeme_id, "state": snn_state})
+            meta={"lexeme_id": snn_lexeme_id, "state": snn_state,
+                  "followup": followup})
 
     # 3. LLM 老师回应（评判+对话）
     llm_text = ""
@@ -325,11 +384,22 @@ async def run_round(engine, user_text: str, session_id: Optional[str] = None) ->
             from services.brain import snn_region as snn_mod
             region = snn_mod.snn_region
             if region is not None:
+                # 重建信号（_snn_express 内已构造，此处复用同样概念向量）
+                from models.brain import NeuralSignal
+                from services.brain.cognitive_coder import _text_to_concepts
+                sig_cv = _text_to_concepts(user_text)
+                # 追问场景：补上 confused（SNN 本轮表达的是疑问语块）
+                if followup:
+                    sig_cv["confused"] = max(sig_cv.get("confused", 0.0), 0.9)
                 # 把 LLM 拆解的意图要素合并进信号概念向量（教 SNN 理解这些意图）
-                merged_cv = dict(signal.payload.get("_concept_vector") or {})
                 for elem in intent_elements:
-                    merged_cv[elem] = max(merged_cv.get(elem, 0.0), 0.75)
-                signal.payload["_concept_vector"] = merged_cv
+                    sig_cv[elem] = max(sig_cv.get(elem, 0.0), 0.75)
+                signal = NeuralSignal(
+                    type="user_request", modality="text",
+                    payload={"text": user_text, "question": user_text,
+                             "_concept_vector": sig_cv},
+                    source="group_chat", urgency=50,
+                )
                 # 强化「意图概念 → SNN 实际表达语块」路径。
                 # was_correct=True：意图要素是 LLM 拆解的，SNN 应学会感知它们。
                 fb = region.train_from_feedback(
@@ -344,4 +414,5 @@ async def run_round(engine, user_text: str, session_id: Optional[str] = None) ->
         "messages": session["messages"][-3:],
         "snn_verdict": verdict,
         "intent_elements": intent_elements,
+        "followup": followup,
     }

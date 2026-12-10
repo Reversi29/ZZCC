@@ -1164,7 +1164,8 @@ class SNNRegion:
                 # escalation/approval/danger/rejection/query/novelty 是
                 # 业务动作（应决定语块）。紧急输入 cv={urgency:1, escalation:1}
                 # 应选 escalation（业务）而非 urgency（抽象）。
-                _BIZ_PRIORITY = ("escalation", "approval", "danger",
+                _BIZ_PRIORITY = ("confused",
+                                 "escalation", "approval", "danger",
                                  "rejection",
                                  "query_weather", "query_meeting",
                                  "query_time", "query_status",
@@ -1177,7 +1178,7 @@ class SNNRegion:
                 _INTENT_CONCEPTS = _BIZ_PRIORITY + (
                     "urgency", "chitchat", "hello", "greeting",
                     "approval", "danger", "rejection", "query",
-                    "escalation", "novelty", "familiarity")
+                    "escalation", "novelty", "familiarity", "confused")
                 intent_cv = [(k, float(v or 0)) for k, v in cv.items()
                              if k in _INTENT_CONCEPTS]
                 if intent_cv:

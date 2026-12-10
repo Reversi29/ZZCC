@@ -231,3 +231,82 @@ def test_run_round_captures_intent_elements():
     assert sig is not None
     cv = (sig.payload or {}).get("_concept_vector")
     assert cv is not None and cv.get("query_weather", 0) > 0
+
+
+class _SeqEngine(MockEngine):
+    """顺序返回结果的 mock：reason 第 n 次返回 results[n-1]。"""
+    def __init__(self, results, llm_reply="[SNN_VERDICT:correct] 引导"):
+        super().__init__(llm_reply=llm_reply)
+        self.results = results
+        self.reason_called = 0
+
+    async def reason(self, signal, working_memory, db, memory_context=None):
+        self.reason_called += 1
+        self.last_signal = signal
+        idx = min(self.reason_called - 1, len(self.results) - 1)
+        return self.results[idx]
+
+
+def _low_conf_result():
+    """低置信度 SNN 结果：无 lexeme 语块，置信度低 → 触发追问。"""
+    return MockResult(
+        decision="chat", confidence=0.3,
+        actions=[MockAction(type="chat", reason="SNN 脉冲神经网络推理")],
+    )
+
+
+def _confused_reply():
+    """SNN 追问语块：confused 意图 → 疑问句。"""
+    return MockResult(
+        decision="chat", confidence=0.75,
+        actions=[MockAction(
+            type="chat_reply", reason="什么意思呀",
+            params={"reply_text": "什么意思呀", "lexeme_id": "lexeme:什么意思呀",
+                    "lexeme_roots": {}},
+        )],
+    )
+
+
+def test_run_round_low_conf_triggers_followup():
+    """低置信度 → SNN 主动追问（注入 confused 概念，选疑问语块）。"""
+    engine = _SeqEngine([_low_conf_result(), _confused_reply()],
+                        llm_reply="用户问的是天气，你在问什么意思——"
+                                  "这是好习惯，不懂就问。\n[SNN_INTENT:query_weather]")
+    result = asyncio.run(gc.run_round(engine, "今天天气怎么样"))
+    # SNN 表达了追问语块
+    snn_msg = [m for m in result["messages"] if m.get("sender") == "snn"][0]
+    assert snn_msg["text"] == "什么意思呀", f"应选追问语块: {snn_msg['text']}"
+    assert snn_msg["meta"].get("followup") is True, "应标记为追问"
+    assert result.get("followup") is True
+    # reason 被调 2 次（主表达 + 追问），LLM 1 次（对追问回应）
+    assert engine.reason_called == 2
+    assert engine.llm_called == 1
+    # 追问信号注入了 confused 概念
+    assert engine.last_signal is not None
+    cv = (engine.last_signal.payload or {}).get("_concept_vector")
+    assert cv is not None and cv.get("confused", 0) >= 0.9, "追问应注入 confused"
+
+
+def test_run_round_high_conf_no_followup():
+    """高置信度 + 有语块 → 不追问（避免无限循环烧 token）。"""
+    engine = MockEngine(result=_snn_chat_reply(),
+                        llm_reply="说得好。\n[SNN_VERDICT:correct]")
+    result = asyncio.run(gc.run_round(engine, "你好"))
+    assert result.get("followup") in (None, False), "高置信度不应追问"
+    assert engine.reason_called == 1, "高置信度只调 1 次 reason"
+    snn_msg = [m for m in result["messages"] if m.get("sender") == "snn"][0]
+    assert snn_msg["meta"].get("followup") in (None, False)
+
+
+def test_run_round_no_lexeme_triggers_followup():
+    """SNN 无语块（表达失败）→ 也触发追问。"""
+    engine = _SeqEngine(
+        [MockResult(decision="escalate", confidence=0.5,
+                    actions=[MockAction(type="escalate", reason="高风险")]),
+         _confused_reply()],
+        llm_reply="你不太确定对吧？\n[SNN_INTENT:escalation]")
+    result = asyncio.run(gc.run_round(engine, "报销500"))
+    snn_msg = [m for m in result["messages"] if m.get("sender") == "snn"][0]
+    assert snn_msg["text"] == "什么意思呀", f"无语块应追问: {snn_msg['text']}"
+    assert snn_msg["meta"].get("followup") is True
+    assert engine.reason_called == 2
