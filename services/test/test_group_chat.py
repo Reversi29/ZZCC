@@ -187,3 +187,47 @@ def test_run_round_creates_session_when_none():
     )
     result = asyncio.run(gc.run_round(engine, "测试"))
     assert gc.get_session(result["session_id"]) is not None
+
+
+def test_parse_intent_elements():
+    """_parse_intent_elements：从 LLM 回复解析意图要素。
+
+    2026-12-10 用户裁定：LLM 教 SNN 理解意图（引导为主），
+    输出 [SNN_INTENT:intent1+intent2] 而非仅 [SNN_VERDICT]。
+    """
+    # 标准格式：query_weather + city:北京
+    assert gc._parse_intent_elements(
+        "用户想知道北京的天气。\n[SNN_INTENT:query_weather+city:北京]") == [
+        "query_weather", "city:北京"]
+    # 带反引号/空格（LLM 可能格式化）
+    assert gc._parse_intent_elements(
+        "[SNN_INTENT: `query_weather` + `location` ]") == [
+        "query_weather", "location"]
+    # 无标记 → 空
+    assert gc._parse_intent_elements("只是普通回复，没有意图标记") == []
+    # 去重
+    assert gc._parse_intent_elements(
+        "[SNN_INTENT:query_weather+query_weather+city:北京]") == [
+        "query_weather", "city:北京"]
+    # 逗号分隔
+    assert gc._parse_intent_elements(
+        "[SNN_INTENT:query, time, city:上海]") == ["query", "time", "city:上海"]
+
+
+def test_run_round_captures_intent_elements():
+    """run_round 解析 LLM 意图要素并存入消息 meta。"""
+    engine = MockEngine(
+        result=_snn_chat_reply(),
+        llm_reply="用户想知道北京的天气，你感受到了吗？\n"
+                  "[SNN_INTENT:query_weather+city:北京]",
+    )
+    result = asyncio.run(gc.run_round(engine, "北京今天天气怎么样"))
+    assert result["intent_elements"] == ["query_weather", "city:北京"]
+    # 消息 meta 也含意图要素
+    llm_msg = [m for m in result["messages"] if m.get("sender") == "llm"][0]
+    assert llm_msg["meta"].get("intent_elements") == ["query_weather", "city:北京"]
+    # 信号概念向量含 query_weather（注入路径仍工作）
+    sig = engine.last_signal
+    assert sig is not None
+    cv = (sig.payload or {}).get("_concept_vector")
+    assert cv is not None and cv.get("query_weather", 0) > 0

@@ -160,6 +160,29 @@ def _session_to_prompt(session: Dict[str, Any], max_turns: int = 12) -> str:
     return "\n".join(lines)
 
 
+def _parse_intent_elements(llm_text: str) -> List[str]:
+    """从 LLM 回复解析意图要素列表。
+
+    LLM 在回复结尾输出 [SNN_INTENT:intent1+intent2+...]，
+    拆解用户话里的意图要素（query_weather / city:北京 / location / time 等）。
+    这些要素回灌给 SNN 强化概念通道——教它「理解」用户话里的信息，
+    而不是规范它「该说什么语块」。
+
+    返回: 意图要素名列表（去空、去重、保持顺序）。
+    """
+    import re
+    m = re.search(r"\[SNN_INTENT:([^\]]+)\]", llm_text or "")
+    if not m:
+        return []
+    raw = m.group(1)
+    items: List[str] = []
+    for part in re.split(r"[+,;]\s*", raw):
+        name = part.strip().strip("`")
+        if name and name not in items:
+            items.append(name)
+    return items
+
+
 def _build_llm_prompt(session: Dict[str, Any], user_text: str,
                       snn_text: str, snn_state: Dict[str, Any]) -> str:
     """构造 LLM 老师 prompt：用户发言 + SNN 表达 + 历史 + SNN 状态。"""
@@ -173,12 +196,20 @@ def _build_llm_prompt(session: Dict[str, Any], user_text: str,
         f"【用户最新发言】\n{user_text}\n\n"
         f"【SNN 刚才的表达】\n{snn_text}\n\n"
         f"【SNN 内部状态摘要】\n{state_brief}\n\n"
+        "## 你的角色：教 SNN 理解意图，不是规范它的回答\n\n"
+        "【重要】你不是在纠正 SNN 怎么说，而是在教它理解用户在说什么。\n"
+        "SNN 会牙牙学语、会漏掉要点、会答非所问——这些都是成长过程，不要批评它。\n\n"
         "请回应：\n"
-        "1. 对 SNN 的表达给出评价——它是说对了、说偏了、还是需要引导？\n"
-        "2. 用一句话向 SNN 示范正确表达（引导它形成意图→语块→语义域的映射）\n"
-        "3. 结尾单独一行输出 [SNN_VERDICT:correct] 或 [SNN_VERDICT:wrong]，"
-        "表示你对 SNN 表达是否恰当的判断（用于反馈回灌训练）\n"
-        "你的回应要温和、有耐心，像老师引导牙牙学语的孩子。"
+        "1. 拆解用户最新发言的【意图要素】——用户想问什么？关于什么？"
+        "（如：天气、时间、地点北京、金额、流程等）\n"
+        "2. 温和引导 SNN 关注它可能遗漏的意图要素"
+        "（如：“用户提到了北京，你感受到这个地点了吗？”，"
+        "而不是“你应该说北京今天多云转晴”）\n"
+        "3. 结尾单独一行输出 [SNN_INTENT:意图要素1+意图要素2+...]，"
+        "列出你拆解出的用户意图要素（如 query_weather+city:北京），"
+        "用于回灌训练让 SNN 学会理解这些意图\n\n"
+        "语气要求：温和、有耐心、多引导。像老师陪牙牙学语的孩子慢慢说，"
+        "不要直接给标准答案，而是帮它自己感受到用户在问什么。"
     )
 
 
@@ -267,31 +298,44 @@ async def run_round(engine, user_text: str, session_id: Optional[str] = None) ->
     # 3. LLM 老师回应（评判+对话）
     llm_text = ""
     verdict = None
+    intent_elements: List[str] = []
     try:
         prompt = _build_llm_prompt(session, user_text, snn_text, snn_state)
         llm_text = await engine._call_llm(prompt, timeout=45.0)
-        # 解析 verdict
+        # 解析 verdict（保留兼容：LLM 仍可输出 correct/wrong，但已非主判据）
         if "[SNN_VERDICT:correct]" in llm_text:
             verdict = True
         elif "[SNN_VERDICT:wrong]" in llm_text:
             verdict = False
+        # 解析意图要素（用户 2026-12-10 裁定：LLM 教 SNN 理解意图）
+        intent_elements = _parse_intent_elements(llm_text)
     except Exception as e:
         logger.warning("group_chat LLM failed: %s", e)
         llm_text = f"(LLM 老师暂时无法回应：{e})"
 
-    _append(session, "llm", llm_text, meta={"verdict": verdict})
+    _append(session, "llm", llm_text, meta={"verdict": verdict, "intent_elements": intent_elements})
 
-    # 4. 反馈回灌：LLM 评价 SNN 表达 → train_from_lexeme_feedback
-    #    （SNN 学会意图→语块偏好 = 价值观塑造）
-    if verdict is not None and snn_lexeme_id:
+    # 4. 反馈回灌：LLM 拆解的意图要素 → 强化概念通道（教 SNN 理解意图）
+    #    （2026-12-10 用户裁定：LLM 教 SNN 理解文字含义和意图，引导为主，
+    #     不规范 SNN 的回答。反馈不再强化 SNN 实际说的语块对错，而是把 LLM
+    #     拆解出的意图要素回灌到概念通道——SNN 学会「感知用户话里的意图」，
+    #     而不是「复述标准答案」）
+    if snn_lexeme_id and intent_elements:
         try:
             from services.brain import snn_region as snn_mod
             region = snn_mod.snn_region
             if region is not None:
-                fb = region.train_from_lexeme_feedback(
-                    signal=signal, lexeme_id=snn_lexeme_id,
-                    was_correct=verdict, eta=0.02)
-                logger.info("group_chat feedback: %s", fb)
+                # 把 LLM 拆解的意图要素合并进信号概念向量（教 SNN 理解这些意图）
+                merged_cv = dict(signal.payload.get("_concept_vector") or {})
+                for elem in intent_elements:
+                    merged_cv[elem] = max(merged_cv.get(elem, 0.0), 0.75)
+                signal.payload["_concept_vector"] = merged_cv
+                # 强化「意图概念 → SNN 实际表达语块」路径。
+                # was_correct=True：意图要素是 LLM 拆解的，SNN 应学会感知它们。
+                fb = region.train_from_feedback(
+                    signal=signal, correct_decision=snn_lexeme_id,
+                    was_correct=True, eta=0.02)
+                logger.info("group_chat intent feedback: %s", fb)
         except Exception as e:
             logger.warning("group_chat feedback failed: %s", e)
 
@@ -299,4 +343,5 @@ async def run_round(engine, user_text: str, session_id: Optional[str] = None) ->
         "session_id": session["id"],
         "messages": session["messages"][-3:],
         "snn_verdict": verdict,
+        "intent_elements": intent_elements,
     }
