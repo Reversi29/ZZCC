@@ -148,19 +148,44 @@ class SemanticDomainLearner:
             pass
 
     def _restore_domain_bit_groups(self) -> None:
-        """加载后确保每个有代表字的域都有位编码组。
+        """加载后恢复语义域神经元与位编码组。
 
-        重启后 snn.bit_groups 应从 SNN 序列化恢复；若某域代表字已记录
-        但位组缺失（旧数据/网络文件不含 bit_groups），自动重训。
+        关键：域神经元（492+）在形成时 add_neuron 创建，但**不随
+        semantic_domain.json 持久化**——重启后 snn_network.json 未保存
+        它们（观察阶段未 save），域 nid 在网络里丢失 → _encode_signal
+        把域 nid 加入输入但注入时 nid >= num_neurons 被跳过 → 域永不
+        放电 → 位编码组永不激活。故加载后必须重建域神经元。
+        同时确保每个有代表字的域都有位编码组（缺失则重训）。
         """
         snn = getattr(self._region, "snn", None)
-        bit_groups = getattr(snn, "bit_groups", None) if snn is not None else None
+        if snn is None:
+            return
+        # 1) 恢复域神经元 + 中继子网（幂等：存在则跳过）
+        for domain_nid in self._domain_members:
+            try:
+                self._ensure_domain_neurons(domain_nid, domain_nid + 1)
+            except Exception as e:
+                logger.warning(
+                    f"semantic_domain: 域 {domain_nid} 神经元恢复失败({e})")
+        # 2) 确保位编码组存在（缺失则用代表字重训）
+        bit_groups = getattr(snn, "bit_groups", None)
+        restored_any = False
         for domain_nid, char in self._domain_rep_char.items():
             if not char:
                 continue
             if bit_groups is not None and domain_nid in bit_groups:
                 continue
             self._train_domain_say(domain_nid, char)
+            restored_any = True
+        # 3) 若恢复了域神经元（非本次新训练也恢复），持久化网络
+        #    避免下次重启再次丢失。
+        if restored_any:
+            try:
+                save_fn = getattr(self._region, "save", None)
+                if save_fn is not None:
+                    save_fn()
+            except Exception as e:
+                logger.warning(f"semantic_domain: 恢复持久化失败({e})")
 
     def save(self) -> None:
         if not self._persist_path:
