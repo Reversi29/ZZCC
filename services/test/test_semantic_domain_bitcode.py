@@ -88,12 +88,6 @@ class TestDomainSay:
         assert grp, "位编码组应存在"
         # 模拟语义域激活（注入域神经元）→ 放电解码
         outputs = {}
-        for _ in range(12):
-            fired = region.snn.step()
-            for nid, f in fired.items():
-                if f:
-                    outputs[nid] = True
-        # 手动注入域神经元再跑（注入强度须 _BIT_INJECT=2.5，目标位权重 1.2）
         region.snn.neurons[492].add_input(2.5, region.snn.time + 1)
         for _ in range(12):
             fired = region.snn.step()
@@ -102,3 +96,18 @@ class TestDomainSay:
                     outputs[nid] = True
         ch = bc.decode_fired_bits(region.snn, outputs)
         assert ch == "水", f"语义域应说出「水」, 实际 {ch}"
+
+    def test_domain_restore_bitgroup_after_loss(self, tmp_path):
+        """重启后位组丢失 → 自动重建（代表字已记录时）。"""
+        region, sd, persist = _make_domain(tmp_path)
+        sd.observe([240], "水")
+        assert 492 in region.snn.bit_groups, "训练后位组应存在"
+        # 模拟重启：新 region 加载（位组从 SNN 序列化丢失场景）
+        # 直接清空 bit_groups + 重建学习器
+        region2 = _FakeRegion()
+        region2.snn.add_neuron(492, NeuronType.EXCITATORY, threshold=0.5)
+        region2.snn.add_neuron(240, NeuronType.EXCITATORY, threshold=0.5)
+        sd2 = SemanticDomainLearner(region2, persist)
+        # 代表字已持久化，位组应自动重建
+        assert sd2._domain_rep_char.get(492) == "水", "代表字应持久化"
+        assert 492 in region2.snn.bit_groups, "重启后位组应自动重建"

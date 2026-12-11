@@ -140,6 +140,27 @@ class SemanticDomainLearner:
             logger.info("semantic_domain: 加载持久化状态 (%d 域)", len(self._domain_members))
         except Exception as e:
             logger.warning("semantic_domain: 加载失败(%s)", e)
+        # 重启后位编码组丢失检查：域有代表字但位组缺失 → 自动重建。
+        # 位编码组序列化在 SNN to_dict，但可能因旧版本/网络损坏丢失。
+        try:
+            self._restore_domain_bit_groups()
+        except Exception:
+            pass
+
+    def _restore_domain_bit_groups(self) -> None:
+        """加载后确保每个有代表字的域都有位编码组。
+
+        重启后 snn.bit_groups 应从 SNN 序列化恢复；若某域代表字已记录
+        但位组缺失（旧数据/网络文件不含 bit_groups），自动重训。
+        """
+        snn = getattr(self._region, "snn", None)
+        bit_groups = getattr(snn, "bit_groups", None) if snn is not None else None
+        for domain_nid, char in self._domain_rep_char.items():
+            if not char:
+                continue
+            if bit_groups is not None and domain_nid in bit_groups:
+                continue
+            self._train_domain_say(domain_nid, char)
 
     def save(self) -> None:
         if not self._persist_path:
@@ -198,6 +219,8 @@ class SemanticDomainLearner:
         """累计语义域触发字频次，代表字取最常见汉字。
 
         域代表字不是预设——从结构共现统计出来的真实触发字。
+        只统计**结构上激活该域成员**的字（逐字编码，字→激活结构 nid
+        映射），避免统计到文本中与域无关的字（如「怎」被六书槽误计）。
         SNN 说字时优先说该域出现最多的字。
         """
         if not text:
@@ -205,21 +228,35 @@ class SemanticDomainLearner:
         cjk_chars = [ch for ch in text if "\u4e00" <= ch <= "\u9fff"]
         if not cjk_chars:
             return
+        # 逐字编码：字 → 激活的结构 nid 集（用字源通道，失败则回退整文本）
+        char_struct: Dict[str, Set[int]] = {}
+        ech = getattr(self._region, "_etymology_ch", None)
+        if ech is not None and hasattr(ech, "_encode_char"):
+            for ch in set(cjk_chars):
+                try:
+                    char_struct[ch] = set(ech._encode_char(ch))
+                except Exception:
+                    char_struct[ch] = struct_set  # 回退：整激活集
         for nid in struct_set:
             domain_nid = self._struct_to_domain.get(nid)
             if domain_nid is None:
                 continue
             counts = self._domain_char_count.setdefault(domain_nid, {})
+            # 统计激活了本域成员结构的字
             for ch in set(cjk_chars):
-                counts[ch] = counts.get(ch, 0) + 1
+                ch_nids = char_struct.get(ch, set())
+                # 该字激活了本域成员结构（或回退模式下含本 nid）
+                if nid in ch_nids or (not char_struct and nid in struct_set):
+                    counts[ch] = counts.get(ch, 0) + 1
+            if not counts:
+                continue
             # 代表字 = 频次最高的（并列取先出现的）
-            if not self._domain_rep_char.get(domain_nid) or counts:
-                prev = self._domain_rep_char.get(domain_nid)
-                top = max(counts.items(), key=lambda kv: (kv[1], -len(kv[0])))
-                self._domain_rep_char[domain_nid] = top[0]
-                # 代表字首次确定/变化 → 训练位编码说该字（闭环最后一环）
-                if top[0] != prev:
-                    self._train_domain_say(domain_nid, top[0])
+            top = max(counts.items(), key=lambda kv: (kv[1], -len(kv[0])))
+            prev = self._domain_rep_char.get(domain_nid)
+            self._domain_rep_char[domain_nid] = top[0]
+            # 代表字首次确定/变化 → 训练位编码说该字（闭环最后一环）
+            if top[0] != prev:
+                self._train_domain_say(domain_nid, top[0])
 
     def _maybe_form_domains(self, struct_set: Set[int]) -> None:
         """为达到阈值的结构神经元创建语义域。"""
@@ -295,8 +332,13 @@ class SemanticDomainLearner:
         """
         if not char:
             return
+        snn = getattr(self._region, "snn", None)
+        bit_groups = getattr(snn, "bit_groups", None) if snn is not None else None
+        # 已训练且位组仍在则跳过（防重复）。重启后位组丢失 → 自动重建。
         if self._domain_trained.get(domain_nid) == char:
-            return
+            if bit_groups is not None and domain_nid in bit_groups:
+                return
+            logger.info(f"semantic_domain: 域 {domain_nid} 位组丢失，重建")
         try:
             from services.brain import bitcode as bc
             # t_start 动态推进（避免多域训练放电传播冲突）
@@ -307,6 +349,16 @@ class SemanticDomainLearner:
                 self._domain_trained[domain_nid] = char
                 self._stats["domains_activated"] = self._stats.get(
                     "domains_activated", 0)
+                # 位编码组随训练新建，必须持久化（SNN 序列化含 bit_groups），
+                # 否则重启后位组丢失，位编码说字功能失效。
+                try:
+                    save_fn = getattr(self._region, "save", None)
+                    if save_fn is not None:
+                        save_fn()
+                    elif snn is not None and hasattr(snn, "save"):
+                        snn.save(getattr(self._region, "save_path", None))
+                except Exception as se:
+                    logger.warning(f"semantic_domain: 位编码保存失败({se})")
                 logger.info(f"semantic_domain: 域 {domain_nid} 学会说「{char}」"
                             f"(matched={result.get('matched')})")
         except Exception as e:
