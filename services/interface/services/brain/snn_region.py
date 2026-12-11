@@ -1141,7 +1141,8 @@ class SNNRegion:
         return None
 
     def _attach_lexeme_reply(self, result: Any, outputs: Dict[int, bool],
-                              signal: Any = None) -> None:
+                              signal: Any = None,
+                              window_fires: Optional[Dict[int, int]] = None) -> None:
         """把放电语块解码为 chat_reply action（意图→语块→字符）。
 
         语块放电 = SNN 选中了该语块作为回复。
@@ -1208,10 +1209,13 @@ class SNNRegion:
             # ── 位编码层（A 方案）：SNN 学会「概念→字」时优先表达 ──
             # 位输出放电 → 解码成字作为 chat_reply（SNN 真正的字素输出）。
             # 位输出无放电 → 回退现有语块逻辑（零回归）。
+            # 用 window_fires（窗口累积放电）而非瞬时 outputs：位输出放电
+            # 发生在推理中间帧，最后一帧 outputs 可能已不含它们（膜电位清零）。
             bit_char = None
             try:
                 if getattr(self.snn, "bit_groups", None):
-                    bit_char = _bitcode.decode_fired_bits(self.snn, outputs)
+                    bit_src = window_fires if window_fires else outputs
+                    bit_char = _bitcode.decode_fired_bits(self.snn, bit_src)
             except Exception as e:
                 logger.debug(f"snn_region: bitcode decode failed: {e}")
             if bit_char:
@@ -2181,7 +2185,7 @@ class SNNRegion:
                 self._stats["last_confidence"] = result.confidence
                 self._stats["total_fires"] = self.snn.stats()["total_fires"]
                 # 语块生成：解码选中的语块神经元 → 回复文本（字源组装）
-                self._attach_lexeme_reply(result, outputs, signal)
+                self._attach_lexeme_reply(result, outputs, signal, window_fires=window_fires)
                 # 有效决策 → 健康恢复
                 self._record_healthy()
 
