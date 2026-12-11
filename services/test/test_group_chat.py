@@ -310,3 +310,48 @@ def test_run_round_no_lexeme_triggers_followup():
     assert snn_msg["text"] == "什么意思呀", f"无语块应追问: {snn_msg['text']}"
     assert snn_msg["meta"].get("followup") is True
     assert engine.reason_called == 2
+
+
+def test_run_round_snn_char_triggers_bitcode(monkeypatch):
+    """LLM 输出 [SNN_CHAR:水] → 群聊反馈触发位编码训练。"""
+    import tempfile
+    from services.brain import snn_region as snn_mod
+    from services.brain.snn_region import SNNRegion
+
+    # 真实 SNNRegion（非 mock），验证 train_concept_char 真的执行
+    tmp = tempfile.mkdtemp()
+    region = SNNRegion(save_path=os.path.join(tmp, "net.json"))
+    monkeypatch.setattr(snn_mod, "snn_region", region)
+
+    engine = MockEngine(
+        result=_snn_chat_reply(),
+        llm_reply="用户提到水，你应该学会说「水」。\n"
+                  "[SNN_INTENT:query_weather]\n[SNN_CHAR:水]",
+    )
+    result = asyncio.run(gc.run_round(engine, "今天有雨吗"))
+    assert result["intent_elements"] == ["query_weather"]
+
+    # 位编码训练应已执行：region 的 snn 有 bit_groups
+    snn = region.snn
+    assert getattr(snn, "bit_groups", None), "群聊反馈应触发位编码组注册"
+
+
+def test_run_round_no_snn_char_no_bitcode(monkeypatch):
+    """无 [SNN_CHAR] 标记 → 不触发位编码训练。"""
+    import tempfile
+    from services.brain import snn_region as snn_mod
+    from services.brain.snn_region import SNNRegion
+
+    tmp = tempfile.mkdtemp()
+    region = SNNRegion(save_path=os.path.join(tmp, "net.json"))
+    monkeypatch.setattr(snn_mod, "snn_region", region)
+
+    engine = MockEngine(
+        result=_snn_chat_reply(),
+        llm_reply="用户想知道天气，你感受到问天气了吗？\n"
+                  "[SNN_INTENT:query_weather]",
+    )
+    result = asyncio.run(gc.run_round(engine, "今天天气怎么样"))
+    snn = region.snn
+    # 无 [SNN_CHAR] → 不注册位编码组（零副作用）
+    assert not getattr(snn, "bit_groups", None), "无标记不应创建位编码组"

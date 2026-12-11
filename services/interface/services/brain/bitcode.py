@@ -244,6 +244,54 @@ def train_bit_pattern(snn, concept_id: int, target_char: str,
     return result
 
 
+def train_concept_char(region, concept_name: str, char: str,
+                     epochs: int = 20, t_start: int = 0) -> dict:
+    """LLM 老师教 SNN 说某个字：概念中继 → 位模式同步强化。
+
+    高层封装：概念名 → 概念槽 → 概念中继 → 专属位编码组 → 判别训练。
+    群聊反馈回路调用（LLM 输出 [SNN_CHAR:字] 时），让 SNN 在真实对话
+    里学会「这个概念 → 这个字的位模式」。
+
+    Args:
+        region: SNNRegion 实例（用其 snn + concept_registry）
+        concept_name: 概念名（如 "query_weather"）
+        char: 目标汉字
+        epochs: 训练轮数
+        t_start: 起始时间步（避免多概念同时训练时放电传播冲突）
+
+    Returns:
+        {ok, matched, concept, char, relay, hidden, output, reason}
+    """
+    if not concept_name or not char:
+        return {"ok": False, "reason": "空概念名或空汉字"}
+    snn = region.snn
+    # 概念解析：已有则复用，无则注册（开放集概念动态注册）
+    cnid = region.concept_registry.get(concept_name)
+    if cnid is None:
+        cnid = region.concept_registry.register(concept_name)
+    # 概念中继 = 概念槽 + 10（与 snn_region 的 relay 推导一致）
+    _CONCEPT_RELAY_BASE = 230
+    _CONCEPT_NEURON_BASE = 220
+    relay = _CONCEPT_RELAY_BASE + (cnid - _CONCEPT_NEURON_BASE)
+    # 中继神经元必须存在（概念注册时已建，此处防御）
+    if relay >= snn.num_neurons:
+        return {"ok": False, "reason": f"概念中继不存在: {relay}"}
+    try:
+        result = train_bit_pattern(snn, relay, char, epochs=epochs,
+                                   t_start=t_start)
+    except Exception as e:
+        return {"ok": False, "reason": f"位编码训练异常: {e}"}
+    return {
+        "ok": True,
+        "matched": result["matched"],
+        "concept": concept_name,
+        "char": char,
+        "relay": relay,
+        "hidden": result["hidden"],
+        "output": result["output"],
+    }
+
+
 def decode_fired_bits(snn, outputs: Dict[int, bool]) -> Optional[str]:
     """从放电输出解码出汉字（遍历所有概念位编码组）。
 

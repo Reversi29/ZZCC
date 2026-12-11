@@ -189,6 +189,26 @@ def _parse_intent_elements(llm_text: str) -> List[str]:
     return items
 
 
+def _parse_snn_char(llm_text: str) -> Optional[str]:
+    """从 LLM 回复解析 SNN 应学的目标汉字（[SNN_CHAR:字]）。
+
+    LLM 老师判断 SNN 应学会表达某个具体汉字时输出，用于位编码训练
+    （概念→位模式强化）。无标记返回 None。
+
+    校验：仅接受单个 CJK 基本区汉字（与 bitcode 的位编码能力一致）。
+    """
+    import re
+    m = re.search(r"\[SNN_CHAR:([^\]]+)\]", llm_text or "")
+    if not m:
+        return None
+    ch = m.group(1).strip()
+    if len(ch) != 1:
+        return None
+    if not (0x4E00 <= ord(ch) <= 0x9FFF):
+        return None
+    return ch
+
+
 def _build_llm_prompt(session: Dict[str, Any], user_text: str,
                       snn_text: str, snn_state: Dict[str, Any]) -> str:
     """构造 LLM 老师 prompt：用户发言 + SNN 表达 + 历史 + SNN 状态。"""
@@ -213,7 +233,11 @@ def _build_llm_prompt(session: Dict[str, Any], user_text: str,
         "而不是“你应该说北京今天多云转晴”）\n"
         "3. 结尾单独一行输出 [SNN_INTENT:意图要素1+意图要素2+...]，"
         "列出你拆解出的用户意图要素（如 query_weather+city:北京），"
-        "用于回灌训练让 SNN 学会理解这些意图\n\n"
+        "用于回灌训练让 SNN 学会理解这些意图\n"
+        "4. 若你判断 SNN 此刻应该学会表达某个具体汉字（而非整句语块），"
+        "可在结尾单独一行输出 [SNN_CHAR:字]（如 [SNN_CHAR:水]），"
+        "用于位编码训练让 SNN 学会用位模式表达这个字。此标记可选，"
+        "通常只在 SNN 对某个字表现出兴趣或需求时给出\n\n"
         "语气要求：温和、有耐心、多引导。像老师陪牙牙学语的孩子慢慢说，"
         "不要直接给标准答案，而是帮它自己感受到用户在问什么。"
     )
@@ -406,6 +430,39 @@ async def run_round(engine, user_text: str, session_id: Optional[str] = None) ->
                     signal=signal, correct_decision=snn_lexeme_id,
                     was_correct=True, eta=0.02)
                 logger.info("group_chat intent feedback: %s", fb)
+
+                # ── 位编码训练接入（A 方案）：LLM 教 SNN 说字 ──
+                # LLM 输出 [SNN_CHAR:字] → 强化对应概念中继→位模式。
+                # 让 SNN 在真实对话里学会「概念→字」表达，而非只能选
+                # 固定语块模板。概念名取意图要素中第一个（或 query）。
+                try:
+                    target_char = _parse_snn_char(llm_text)
+                    if target_char:
+                        from services.brain import bitcode as bc
+                        # 确定概念名：优先取 LLM 拆解的意图要素（去 chitchat），
+                        # 无则用 signal 概念向量里最强的非业务概念。
+                        _base_concepts = [
+                            e for e in intent_elements
+                            if e not in ("chitchat", "greeting", "hello")
+                        ]
+                        concept_name = None
+                        if _base_concepts:
+                            concept_name = _base_concepts[0]
+                        elif sig_cv:
+                            # 取概念向量里最强的非 chitchat 概念
+                            for k, v in sorted(sig_cv.items(),
+                                               key=lambda kv: -kv[1]):
+                                if k not in ("chitchat", "greeting", "hello"):
+                                    concept_name = k
+                                    break
+                        if concept_name:
+                            bc_result = bc.train_concept_char(
+                                region, concept_name, target_char,
+                                epochs=20, t_start=int(time.time() * 1000))
+                            logger.info("group_chat bitcode training: %s",
+                                        bc_result)
+                except Exception as be:
+                    logger.warning("group_chat bitcode train failed: %s", be)
         except Exception as e:
             logger.warning("group_chat feedback failed: %s", e)
 
