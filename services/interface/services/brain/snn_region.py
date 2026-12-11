@@ -641,6 +641,23 @@ class SNNRegion:
                                 neurons.append(nid)
                     except Exception:
                         pass
+                # ── 音素语义域统计学习(多模态共现) ──
+                # 音素共现 → 语音语义域（「听」维度）。与字形域平行：
+                # 音素域神经元注入 SNN 提供听觉感知，但**不参与说字**
+                # （说字由字形域负责，音素域不挂 bitcode 白名单）。
+                # 音素域激活时经中继注入隐藏层，与字形域共同影响表达。
+                if pnids and self._has_phoneme_domain():
+                    try:
+                        self._phoneme_domain.observe(pnids)
+                        pdom_nids = self._phoneme_domain.active_domains(pnids)
+                        # 缓存激活音素域供多模态表达选择
+                        self._last_active_pdomains = pdom_nids
+                        # 注入音素域神经元（独立感知维度，不与字形域争白名单）
+                        for pdnid in pdom_nids[:1]:
+                            if pdnid not in neurons:
+                                neurons.append(pdnid)
+                    except Exception:
+                        pass
                 # ── 语义域统计学习(阶段C) ──
                 # 字源结构激活后：观察共现（统计语义域），并激活语义域神经元。
                 # 不查 _RADICAL_SEMANTIC（二次查表禁用），SNN 自己统计。
@@ -722,6 +739,26 @@ class SNNRegion:
             return True
         except Exception:
             self._semantic_domain_disabled = True
+            return False
+
+    def _has_phoneme_domain(self) -> bool:
+        """懒加载音素语义域学习器(失败返回 False 并禁用,不阻断推理)。
+
+        音素语义域：从音素共现统计语音语义簇（「听」维度），
+        与字形语义域平行。多模态共现「音+形」的落点。
+        """
+        if getattr(self, "_phoneme_domain", None) is not None:
+            return True
+        if getattr(self, "_phoneme_domain_disabled", False):
+            return False
+        try:
+            from services.brain.phoneme_domain import PhonemeDomain
+            persist = os.path.join(
+                os.path.dirname(self.save_path), "phoneme_domain.json")
+            self._phoneme_domain = PhonemeDomain(self, persist)
+            return True
+        except Exception:
+            self._phoneme_domain_disabled = True
             return False
 
     def _has_composition(self) -> bool:
