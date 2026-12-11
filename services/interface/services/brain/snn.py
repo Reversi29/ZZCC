@@ -2194,6 +2194,39 @@ class SNN:
 
     # ── 持久化 ──────────────────────────────────────────────
 
+    def _bit_groups_to_dict(self) -> dict:
+        """位编码组序列化（概念专属位输出注册表）。
+
+        bit_groups 由 bitcode 模块动态附加（snn.bit_groups），
+        此处防御性读取：无则空 dict。
+        """
+        bg = getattr(self, "bit_groups", None)
+        if not bg:
+            return {}
+        out = {}
+        for cid, grp in bg.items():
+            out[str(cid)] = {
+                "hidden": list(grp.get("hidden", [])),
+                "output": list(grp.get("output", [])),
+            }
+        return out
+
+    def _bit_groups_from_dict(self, data: dict) -> None:
+        """位编码组反序列化恢复。"""
+        if not data:
+            return
+        if not hasattr(self, "bit_groups"):
+            self.bit_groups = {}
+        for cid, grp in data.items():
+            try:
+                cid_int = int(cid)
+            except (TypeError, ValueError):
+                continue
+            self.bit_groups[cid_int] = {
+                "hidden": [int(x) for x in grp.get("hidden", [])],
+                "output": [int(x) for x in grp.get("output", [])],
+            }
+
     def to_dict(self) -> dict:
         """序列化为 JSON 可存储字典。"""
         neurons = []
@@ -2315,6 +2348,8 @@ class SNN:
             "hebbian_anneal_lo": self.hebbian_anneal_lo,
             "hebbian_anneal_hi": self.hebbian_anneal_hi,
             "hebbian_autonomy": self._hebbian_autonomy,
+            # 位编码组注册表(概念专属位输出, 持久化后跨重启可解码)
+            "bit_groups": self._bit_groups_to_dict(),
         }
 
     @classmethod
@@ -2501,6 +2536,7 @@ class SNN:
             data.get("hebbian_anneal_hi", net.hebbian_anneal_hi))
         net._hebbian_autonomy = float(
             data.get("hebbian_autonomy", net._hebbian_autonomy))
+        net._bit_groups_from_dict(data.get("bit_groups") or {})
         return net
 
     def save(self, path: str) -> bool:
