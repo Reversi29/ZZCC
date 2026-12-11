@@ -87,8 +87,14 @@ class SemanticDomainLearner:
         self._struct_to_domain: Dict[int, int] = {}
         # 语义域神经元 ID → 结构神经元集（域成员）
         self._domain_members: Dict[int, Set[int]] = {}
+        # 语义域神经元 ID → 代表字（域形成时最常见的触发字）
+        self._domain_rep_char: Dict[int, str] = {}
+        # 语义域神经元 ID → 触发字频次（决定代表字）
+        self._domain_char_count: Dict[int, Dict[str, int]] = {}
         # 结构神经元 → 累计激活次数（用于创建语义域）
         self._struct_count: Dict[int, int] = {}
+        # 语义域 → 已训练位编码的字（防重复训练）
+        self._domain_trained: Dict[int, str] = {}
         # 结构神经元 → 最近共现窗口（滑动窗口）
         self._cooccur: Dict[int, List[Set[int]]] = {}
         self._next_domain = _DOMAIN_NEURON_BASE
@@ -115,6 +121,16 @@ class SemanticDomainLearner:
                 int(k): set(int(x) for x in v)
                 for k, v in data.get("domain_members", {}).items()
             }
+            self._domain_rep_char = {
+                int(k): str(v) for k, v in data.get("domain_rep_char", {}).items()
+            }
+            self._domain_char_count = {
+                int(k): {str(c): int(n) for c, n in v.items()}
+                for k, v in data.get("domain_char_count", {}).items()
+            }
+            self._domain_trained = {
+                int(k): str(v) for k, v in data.get("domain_trained", {}).items()
+            }
             self._struct_count = {
                 int(k): int(v) for k, v in data.get("struct_count", {}).items()
             }
@@ -134,6 +150,14 @@ class SemanticDomainLearner:
                 "struct_to_domain": {str(k): v for k, v in self._struct_to_domain.items()},
                 "domain_members": {str(k): list(v) for k, v in self._domain_members.items()},
                 "struct_count": {str(k): v for k, v in self._struct_count.items()},
+                "domain_rep_char": {str(k): v for k, v in
+                                (getattr(self, "_domain_rep_char", {}) or {}).items()},
+                "domain_trained": {str(k): v for k, v in
+                             (getattr(self, "_domain_trained", {}) or {}).items()},
+                "domain_char_count": {
+                    str(k): {str(c): n for c, n in v.items()}
+                    for k, v in (getattr(self, "_domain_char_count", {}) or {}).items()
+                },
                 "next_domain": self._next_domain,
                 "next_relay": self._next_relay,
                 "stats": self._stats,
@@ -144,10 +168,12 @@ class SemanticDomainLearner:
             logger.warning("semantic_domain: 保存失败(%s)", e)
 
     # ── 核心：共现观察 ─────────────────────────────────────
-    def observe(self, struct_nids: List[int]) -> None:
+    def observe(self, struct_nids: List[int], text: Optional[str] = None) -> None:
         """观察一次字源结构激活集，累计共现。
 
         struct_nids: 本次激活的字源结构神经元（如 [rad:水, sheng:工, 形声]）。
+        text: 触发本次激活的原文（用于统计语义域代表字——
+              域代表字取该域最常见的触发汉字，供位编码说字）。
         """
         if not struct_nids:
             return
@@ -164,7 +190,36 @@ class SemanticDomainLearner:
                 window.pop(0)
         # 创建新语义域（达到阈值即建）
         self._maybe_form_domains(struct_set)
+        # 代表字统计（域已形成时累计）
+        self._update_rep_chars(struct_set, text)
         self.save()
+
+    def _update_rep_chars(self, struct_set: Set[int], text: Optional[str]) -> None:
+        """累计语义域触发字频次，代表字取最常见汉字。
+
+        域代表字不是预设——从结构共现统计出来的真实触发字。
+        SNN 说字时优先说该域出现最多的字。
+        """
+        if not text:
+            return
+        cjk_chars = [ch for ch in text if "\u4e00" <= ch <= "\u9fff"]
+        if not cjk_chars:
+            return
+        for nid in struct_set:
+            domain_nid = self._struct_to_domain.get(nid)
+            if domain_nid is None:
+                continue
+            counts = self._domain_char_count.setdefault(domain_nid, {})
+            for ch in set(cjk_chars):
+                counts[ch] = counts.get(ch, 0) + 1
+            # 代表字 = 频次最高的（并列取先出现的）
+            if not self._domain_rep_char.get(domain_nid) or counts:
+                prev = self._domain_rep_char.get(domain_nid)
+                top = max(counts.items(), key=lambda kv: (kv[1], -len(kv[0])))
+                self._domain_rep_char[domain_nid] = top[0]
+                # 代表字首次确定/变化 → 训练位编码说该字（闭环最后一环）
+                if top[0] != prev:
+                    self._train_domain_say(domain_nid, top[0])
 
     def _maybe_form_domains(self, struct_set: Set[int]) -> None:
         """为达到阈值的结构神经元创建语义域。"""
@@ -228,6 +283,35 @@ class SemanticDomainLearner:
             logger.warning(f"semantic_domain: 神经元建立失败({e})")
 
     # ── 语义域激活 ─────────────────────────────────────────
+    # ── 语义域 → 位编码说字 ──────────────────────────────
+    def _train_domain_say(self, domain_nid: int, char: str) -> None:
+        """语义域 → 位编码训练：域激活时能说出代表字。
+
+        闭环最后一环：语义域（结构簇）形成并确定代表字后，
+        用位编码组学会「域激活 → 说这个字」。这是 SNN 从结构
+        统计出语义域、并**用**语义域来说话的落点。
+
+        幂等：同一域已训练过同字则不重复（防 observe 每次触发）。
+        """
+        if not char:
+            return
+        if self._domain_trained.get(domain_nid) == char:
+            return
+        try:
+            from services.brain import bitcode as bc
+            # t_start 动态推进（避免多域训练放电传播冲突）
+            t_start = max(100000, int(getattr(self._region.snn, "time", 0)) + 1000)
+            result = bc.train_domain_char(self._region, domain_nid, char,
+                                          epochs=40, t_start=t_start)
+            if result.get("ok"):
+                self._domain_trained[domain_nid] = char
+                self._stats["domains_activated"] = self._stats.get(
+                    "domains_activated", 0)
+                logger.info(f"semantic_domain: 域 {domain_nid} 学会说「{char}」"
+                            f"(matched={result.get('matched')})")
+        except Exception as e:
+            logger.warning(f"semantic_domain: 域 {domain_nid} 位编码训练失败({e})")
+
     def active_domains(self, struct_nids: List[int]) -> List[int]:
         """返回当前激活的语义域神经元列表。
 
@@ -254,4 +338,7 @@ class SemanticDomainLearner:
             "struct_to_domain": len(self._struct_to_domain),
             "next_domain": self._next_domain,
             "next_relay": self._next_relay,
+            "domain_rep_chars": {
+                str(k): v for k, v in self._domain_rep_char.items()
+            },
         }

@@ -292,6 +292,44 @@ def train_concept_char(region, concept_name: str, char: str,
     }
 
 
+def train_domain_char(region, domain_nid: int, char: str,
+                     epochs: int = 20, t_start: int = 0) -> dict:
+    """语义域 → 位模式同步强化：语义域神经元作 concept_id 建位编码组。
+
+    语义域闭环：语义域（结构簇）激活 → 位编码组放电 → 说代表字。
+    与 train_concept_char 的区别：concept_id 是语义域神经元（域输入），
+    而非概念中继。语义域由结构共现统计形成，无需查语义表。
+
+    Args:
+        region: SNNRegion 实例
+        domain_nid: 语义域神经元 ID
+        char: 目标汉字（该域代表字）
+        epochs: 训练轮数
+        t_start: 起始时间步
+
+    Returns:
+        {ok, matched, domain, char, hidden, output, reason}
+    """
+    if domain_nid is None or not char:
+        return {"ok": False, "reason": "空语义域或空汉字"}
+    snn = region.snn
+    if domain_nid >= snn.num_neurons:
+        return {"ok": False, "reason": f"语义域神经元不存在: {domain_nid}"}
+    try:
+        result = train_bit_pattern(snn, domain_nid, char, epochs=epochs,
+                                   t_start=t_start)
+    except Exception as e:
+        return {"ok": False, "reason": f"位编码训练异常: {e}"}
+    return {
+        "ok": True,
+        "matched": result["matched"],
+        "domain": domain_nid,
+        "char": char,
+        "hidden": result["hidden"],
+        "output": result["output"],
+    }
+
+
 def decode_fired_bits(snn, outputs: Dict[int, bool]) -> Optional[str]:
     """从放电输出解码出汉字（遍历所有概念位编码组）。
 

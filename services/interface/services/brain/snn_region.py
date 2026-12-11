@@ -629,7 +629,7 @@ class SNNRegion:
                 # 不查 _RADICAL_SEMANTIC（二次查表禁用），SNN 自己统计。
                 if nids and self._has_semantic_domain():
                     try:
-                        self._semantic_domain.observe(nids)
+                        self._semantic_domain.observe(nids, text)
                         dom_nids = self._semantic_domain.active_domains(nids)
                         for dnid in dom_nids:
                             if dnid not in neurons:
