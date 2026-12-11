@@ -212,3 +212,173 @@ def synthetic_sweep(f0_start: float, f0_end: float,
         phase += 2 * math.pi * f / sample_rate
         out.append(int(16000 * math.sin(phase)))
     return out
+
+# ── MFCC 音色提取（2026-12-12）───────────────────────────────
+# 音色（timbre）是音质的载体，由共振峰（元音的频谱峰）决定。
+# MFCC 标准流水线：分帧加窗 → FFT 功率谱 → Mel 三角滤波 → DCT。
+#
+# 纯 stdlib 实现（生产容器有 numpy，但测试环境无）——DFT 用 math，
+# 复杂度对 400 点窗 / 201 bin 可接受（约 8 万次乘法/帧）。
+_MFCC_FRAME_MS = 30.0      # 分析窗（声学事件 ~50-100ms）
+_MFCC_HOP_MS = 25.0
+_MFCC_NFFT = 400             # FFT 点数（需 2 的幂或适中，400 足够）
+_MFCC_NMELS = 8              # Mel 三角滤波器数（→ 8 个 MFCC 系数，对接音色槽）
+_MFCC_HZ_MIN = 100.0         # Mel 覆盖下限
+_MFCC_HZ_MAX = 4000.0        # 中文语音有效上限（>4kHz 信息少）
+
+
+def _hann(n: int) -> List[float]:
+    """汉宁窗（余弦钟形），抑制频谱泄漏。"""
+    import math
+    return [0.5 * (1.0 - math.cos(2 * math.pi * i / max(1, n - 1)))
+            for i in range(n)]
+
+
+def _dft_power(x: List[float], bins: int) -> List[float]:
+    """实信号 DFT 的功率谱（前半）。纯 stdlib。
+
+    返回 [(k, |X_k|^2), ...] 的前 bins 个（0..bins-1）。
+    """
+    import math
+    n = len(x)
+    out = []
+    for k in range(bins):
+        re = 0.0
+        im = 0.0
+        for i in range(n):
+            ang = -2.0 * math.pi * k * i / n
+            re += x[i] * math.cos(ang)
+            im += x[i] * math.sin(ang)
+        out.append(re * re + im * im)
+    return out
+
+
+def _mel(hz: float) -> float:
+    """Hz → Mel 尺度（感知均匀的频率映射）。"""
+    import math
+    return 2595.0 * math.log1p(hz / 700.0)
+
+
+def _mel_inv(m: float) -> float:
+    """Mel → Hz。"""
+    import math
+    return 700.0 * (math.exp(m / 2595.0) - 1.0)
+
+
+def _mel_filters(n_filters: int, sr: int) -> List[Tuple[float, float]]:
+    """构造 Mel 三角滤波器组，返回 [(中心Hz, 宽度Hz), ...]。"""
+    m_low = _mel(_MFCC_HZ_MIN)
+    m_high = _mel(_MFCC_HZ_MAX)
+    step = (m_high - m_low) / max(1, n_filters + 1)
+    # n_filters+2 个三角顶点
+    pts = [(_mel_inv(m_low), 0.0)]
+    for i in range(1, n_filters + 1):
+        pts.append((_mel_inv(m_low + i * step), 0.0))
+    pts.append((_mel_inv(m_high), 0.0))
+    filters = []
+    for i in range(n_filters):
+        left = pts[i][0]
+        peak = pts[i + 1][0]
+        right = pts[i + 2][0]
+        filters.append((peak, max(1.0, right - left)))
+    return filters
+
+
+def extract_mfcc(samples: List[int],
+                 sample_rate: int,
+                 n_filters: int = _MFCC_NMELS,
+                 frame_ms: float = _MFCC_FRAME_MS,
+                 hop_ms: float = _MFCC_HOP_MS) -> List[List[float]]:
+    """从 PCM 采样提取 MFCC 系数序列（逐帧）。
+
+    Args:
+        samples: 16-bit 整型 PCM（单声道）
+        sample_rate: 采样率 Hz
+        n_filters: Mel 滤波器数（= MFCC 系数数）
+
+    Returns:
+        [[c0, c1, ..., c_{n-1}], ...] 每帧一个 MFCC 向量
+    """
+    import math
+    frame = max(32, int(sample_rate * frame_ms / 1000.0))
+    hop = max(1, int(sample_rate * hop_ms / 1000.0))
+    n_frames = max(0, (len(samples) - frame) // hop + 1)
+    if n_frames == 0:
+        return []
+    win = _hann(frame)
+    bins = max(2, frame // 2 + 1)
+    # DFT 的 k 值范围：0..bins-1 覆盖 [0, sample_rate/2]
+    # 为简化，bins = frame//2+1 对应 Nyquist
+    nyq = bins  # k 的上限 = Nyquist
+    mels = _mel_filters(n_filters, sample_rate)
+    # 预计算每个滤波器中心的 k 范围
+    out: List[List[float]] = []
+    for fi in range(n_frames):
+        start = fi * hop
+        x = [s / 32768.0 * w for s, w in zip(samples[start:start + frame], win)]
+        if len(x) < frame:
+            break
+        # DFT 功率谱（前半）
+        pw = _dft_power(x, bins)
+        # Mel 三角滤波：对每个滤波器，累加其三角权重下的谱能量
+        mel_energy = []
+        for (peak_hz, width) in mels:
+            k_peak = int(peak_hz * frame / sample_rate)
+            k_left = max(0, int((peak_hz - width) * frame / sample_rate))
+            k_right = min(bins - 1, int((peak_hz + width) * frame / sample_rate))
+            if k_peak <= k_left or k_right <= k_left:
+                mel_energy.append(0.0)
+                continue
+            total = 0.0
+            for k in range(k_left, k_right + 1):
+                # 三角权重：从 left 升到 peak 再降到 right
+                if k <= k_peak:
+                    w = (k - k_left) / max(1, k_peak - k_left)
+                else:
+                    w = (k_right - k) / max(1, k_right - k_peak)
+                total += pw[k] * max(0.0, w)
+            mel_energy.append(total)
+        # 取对数（压缩动态范围，MFCC 的标准步骤）
+        import math as _m
+        log_energy = [_m.log1p(max(1e-6, e)) for e in mel_energy]
+        # DCT-II → MFCC 系数
+        n = len(log_energy)
+        coeffs = []
+        for k in range(n):
+            s = 0.0
+            for i in range(n):
+                s += log_energy[i] * math.cos(math.pi * k * (2 * i + 1) / (2 * n))
+            coeffs.append(round(s, 4))
+        out.append(coeffs)
+    return out
+
+
+def mfcc_average(frames_mfcc: List[List[float]]) -> List[float]:
+    """MFCC 帧序列 → 平均系数（音色指纹，去时序）。
+
+    用于声调/音色标注：取整段音频的平均 MFCC 作指纹。
+    """
+    if not frames_mfcc:
+        return []
+    n = len(frames_mfcc[0])
+    return [round(sum(f[i] for f in frames_mfcc) / len(frames_mfcc), 4)
+            for i in range(n)]
+
+
+def synthetic_vowel(freq_a: float = 400.0, freq_b: float = 1000.0,
+                    duration_s: float = 0.3,
+                    sample_rate: int = 8000) -> List[int]:
+    """合成双频和音（近似元音共振峰，闭环自验证音色区分用）。
+
+    两个不同频率的正弦叠加 → 频谱峰位置不同 → MFCC 不同。
+    freq_a 是主峰（第一共振峰 F1），freq_b 是副峰（第二共振峰 F2）。
+    """
+    import math
+    n = int(sample_rate * duration_s)
+    out = []
+    for i in range(n):
+        t = i / sample_rate
+        v = (math.sin(2 * math.pi * freq_a * t)
+             + 0.6 * math.sin(2 * math.pi * freq_b * t))
+        out.append(int(16000 * v))
+    return out

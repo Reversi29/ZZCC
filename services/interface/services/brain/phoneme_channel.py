@@ -37,7 +37,19 @@ logger = logging.getLogger(__name__)
 _PHONEME_INPUT_BASE = 1000   # 音素输入神经元起点（高位，远离现有区）
 _PHONEME_FIXED_BASE = 1060   # 声调固定槽起点
 _TONE_NIDS = {1: 1060, 2: 1061, 3: 1062, 4: 1063}
-_PHONEME_MAX = 1200          # 上限（防爆炸）
+_PHONEME_MAX = 1300          # 上限（防爆炸，2026-12-12 从 1200 提高，
+                             # 原 1200 距固定块 1060 只剩 32 空位，
+                             # 动态 init/fin 会撞穿声调槽和中继块）
+# ── 音色固定槽（MFCC 量化，2026-12-12）──
+# 音色（timbre）= 共振峰形状，是音质的载体。MFCC 系数量化成 8 档
+# 神经元，与声调槽（1060-1063）平行，让 SNN 感知「音色」维度。
+_TIMBRE_BASE = 1080
+_TIMBRE_SLOTS = 8             # 8 个 MFCC 量化槽（0-7）
+
+# ── 固定块保护区间：动态 init/fin 不得落入 ──
+# 声调槽 1060-1063、中继 1070-1077、音色槽 1080-1087
+_FIXED_BLOCK_START = 1060
+_FIXED_BLOCK_END = 1087
 
 # ── 音素中继子网（隔离精确放电组合，与字源通道同架构）──
 _PHONEME_RELAY_BASE = 1070    # 音素中继神经元起点
@@ -213,6 +225,34 @@ class PhonemeChannel:
             return []
         return [nid]
 
+    # ── 声学→音色桥（2026-12-12）──
+    # 声调槽只表达「基频方向」，音色（共振峰形状）是另一个正交维度。
+    # MFCC 系数量化成 _TIMBRE_SLOTS 档，每档一个固定神经元。
+    # 让 SNN 感知「音色」——两个不同元音（如 a/i）虽同声调，音色不同。
+    def timbre_nids_from_mfcc(self, mfcc: List[float]) -> List[int]:
+        """MFCC 向量 → 音色槽神经元列表（量化）。
+
+        Args:
+            mfcc: MFCC 系数列表（一般 8-13 维，取第一个系数作音色指纹）
+
+        Returns:
+            音色槽神经元 ID 列表（量化到 0.._TIMBRE_SLOTS-1）
+        """
+        if not mfcc:
+            return []
+        # 用第一个 MFCC 系数（c0，反映整体频谱能量，与元音共振峰相关）。
+        # 归一化用单调函数 c/(c+800)（零依赖，避免 math.exp）：
+        # c0 常见 0~2000 量级，映射到 [0, 0.7] 区间，槽位可区分。
+        c0 = float(mfcc[0])
+        norm = c0 / (c0 + 800.0) if c0 >= 0 else 0.0
+        slot = max(0, min(_TIMBRE_SLOTS - 1, int(norm * _TIMBRE_SLOTS)))
+        nid = _TIMBRE_BASE + slot
+        try:
+            self._ensure(nid)
+        except Exception:
+            return []
+        return [nid]
+
     def encode_text(self, text: str) -> List[int]:
         """文本 → 音素输入神经元列表（逐字去重）。"""
         nids: List[int] = []
@@ -242,9 +282,12 @@ class PhonemeChannel:
         nid = self._struct_nid.get(key)
         if nid is not None:
             return nid
-        # 从 _next_dynamic 起递增分配
+        # 从 _next_dynamic 起递增分配，跳过固定块（声调槽 1060-1063、
+        # 中继 1070-1077、音色槽 1080-1087）——动态 init/fin 不得撞入。
         nid = self._next_dynamic
-        self._next_dynamic += 1
+        while nid < _PHONEME_MAX and _FIXED_BLOCK_START <= nid <= _FIXED_BLOCK_END:
+            nid += 1
+        self._next_dynamic = nid + 1
         if nid >= _PHONEME_MAX:
             return None
         self._struct_nid[key] = nid

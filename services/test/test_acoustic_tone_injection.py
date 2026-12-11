@@ -84,3 +84,47 @@ class TestAcousticToneInjection:
                           source="test", urgency=50)
         nids = r._encode_signal(s1)
         assert 1061 in nids, f"双源对齐应注入1061, 得到 {nids}"
+
+
+class TestAcousticTimbreInjection:
+    """声学 MFCC → 音色槽注入。"""
+
+    def _make_region(self, tmp_path):
+        return SNNRegion(save_path=str(tmp_path / "net.json"))
+
+    def test_audio_mfcc_injected(self, tmp_path):
+        """audio_mfcc 非空 → 音色槽(1080+)进入编码。"""
+        r = self._make_region(tmp_path)
+        sig = NeuralSignal(
+            type="user_request", modality="text",
+            payload={"text": "河", "audio_mfcc": [500.0, 0.0, 0.0]},
+            source="test", urgency=50)
+        nids = r._encode_signal(sig)
+        timbre = [n for n in nids if 1080 <= n < 1088]
+        assert len(timbre) == 1, f"应注入一个音色槽, 得到 {nids}"
+
+    def test_no_mfcc_no_timbre(self, tmp_path):
+        """无 audio_mfcc → 不注入音色槽。"""
+        r = self._make_region(tmp_path)
+        sig = NeuralSignal(
+            type="user_request", modality="text",
+            payload={"text": "河"},
+            source="test", urgency=50)
+        nids = r._encode_signal(sig)
+        timbre = [n for n in nids if 1080 <= n < 1088]
+        assert timbre == [], f"无 MFCC 不应注入音色槽, 得到 {nids}"
+
+    def test_dual_source_alignment(self, tmp_path):
+        """声调+音色双源同时注入（河=声调2槽 + 音色槽）。"""
+        r = self._make_region(tmp_path)
+        # 触发懒加载
+        r._has_phoneme()
+        sig = NeuralSignal(
+            type="user_request", modality="text",
+            payload={"text": "河", "audio_tone": "rising",
+                     "audio_mfcc": [800.0, 0.0, 0.0]},
+            source="test", urgency=50)
+        nids = r._encode_signal(sig)
+        assert 1061 in nids, f"应含声调2槽(1061), 得到 {nids}"
+        timbre = [n for n in nids if 1080 <= n < 1088]
+        assert len(timbre) == 1, f"应含一个音色槽, 得到 {nids}"

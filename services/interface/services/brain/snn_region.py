@@ -658,6 +658,21 @@ class SNNRegion:
                                 neurons.append(nid)
                 except Exception:
                     pass
+                # ── 声学→音色桥（MFCC 共振峰形状，2026-12-12）──
+                # 声调槽只表达「基频方向」，音色是另一个正交维度：
+                # 两个元音可同声调但音色不同（a/i 共振峰位置不同）。
+                # MFCC 系数量化到音色槽（1080+），与声调槽平行。
+                try:
+                    payload = signal.payload or {}
+                    amfcc = payload.get("audio_mfcc")
+                    if amfcc and self._has_phoneme():
+                        timbre_nids = self._phoneme_ch.timbre_nids_from_mfcc(
+                            amfcc)
+                        for nid in timbre_nids:
+                            if nid not in neurons:
+                                neurons.append(nid)
+                except Exception:
+                    pass
                 # ── 音素语义域统计学习(多模态共现) ──
                 # 音素共现 → 语音语义域（「听」维度）。与字形域平行：
                 # 音素域神经元注入 SNN 提供听觉感知，但**不参与说字**
