@@ -403,7 +403,11 @@ async def run_round(engine, user_text: str, session_id: Optional[str] = None) ->
     #     不规范 SNN 的回答。反馈不再强化 SNN 实际说的语块对错，而是把 LLM
     #     拆解出的意图要素回灌到概念通道——SNN 学会「感知用户话里的意图」，
     #     而不是「复述标准答案」）
-    if snn_lexeme_id and intent_elements:
+    #
+    #    位编码训练（[SNN_CHAR]）独立于 snn_lexeme_id：位编码说字时
+    #    lexeme_id=None，若包在 if snn_lexeme_id 里会被跳过 → [SNN_CHAR]
+    #    从不生效。故位编码训练用独立守卫（intent_elements 或 SNN_CHAR）。
+    if (snn_lexeme_id or _parse_snn_char(llm_text)) and intent_elements:
         try:
             from services.brain import snn_region as snn_mod
             region = snn_mod.snn_region
@@ -426,41 +430,56 @@ async def run_round(engine, user_text: str, session_id: Optional[str] = None) ->
                 )
                 # 强化「意图概念 → SNN 实际表达语块」路径。
                 # was_correct=True：意图要素是 LLM 拆解的，SNN 应学会感知它们。
-                fb = region.train_from_feedback(
-                    signal=signal, correct_decision=snn_lexeme_id,
-                    was_correct=True, eta=0.02)
-                logger.info("group_chat intent feedback: %s", fb)
+                if snn_lexeme_id:
+                    fb = region.train_from_feedback(
+                        signal=signal, correct_decision=snn_lexeme_id,
+                        was_correct=True, eta=0.02)
+                    logger.info("group_chat intent feedback: %s", fb)
 
                 # ── 位编码训练接入（A 方案）：LLM 教 SNN 说字 ──
-                # LLM 输出 [SNN_CHAR:字] → 强化对应概念中继→位模式。
-                # 让 SNN 在真实对话里学会「概念→字」表达，而非只能选
-                # 固定语块模板。概念名取意图要素中第一个（或 query）。
+                # LLM 输出 [SNN_CHAR:字] → 强化**实际激活的语义域**→位模式。
+                # 关键：SNN 说字来自语义域位组（非 LLM 伪概念），
+                # 训到 LLM 伪概念（query_character）推理时不激活，无效。
+                # 必须训到 SNN 本轮实际激活的语义域（如 rad:水 域 494），
+                # 才能纠正「河」→「水」。
                 try:
                     target_char = _parse_snn_char(llm_text)
                     if target_char:
                         from services.brain import bitcode as bc
-                        # 确定概念名：优先取 LLM 拆解的意图要素（去 chitchat），
-                        # 无则用 signal 概念向量里最强的非业务概念。
-                        _base_concepts = [
-                            e for e in intent_elements
-                            if e not in ("chitchat", "greeting", "hello")
-                        ]
-                        concept_name = None
-                        if _base_concepts:
-                            concept_name = _base_concepts[0]
-                        elif sig_cv:
-                            # 取概念向量里最强的非 chitchat 概念
-                            for k, v in sorted(sig_cv.items(),
-                                               key=lambda kv: -kv[1]):
-                                if k not in ("chitchat", "greeting", "hello"):
-                                    concept_name = k
-                                    break
-                        if concept_name:
-                            bc_result = bc.train_concept_char(
-                                region, concept_name, target_char,
-                                epochs=20, t_start=int(time.time() * 1000))
-                            logger.info("group_chat bitcode training: %s",
-                                        bc_result)
+                        # 重新编码当前文本，拿实际激活的语义域神经元
+                        active_doms = region._encode_signal(signal)
+                        dom_nids = [n for n in active_doms
+                                    if 490 <= n < 530]
+                        if not dom_nids:
+                            # 无激活域：回退语义域 learner 的激活列表
+                            try:
+                                sd = getattr(region, "_semantic_domain", None)
+                                if sd is not None:
+                                    dom_nids = sd.active_domains(active_doms)
+                            except Exception:
+                                dom_nids = []
+                        # 对每个激活域训练目标字（域学会说该字）
+                        trained = []
+                        for dnid in dom_nids:
+                            try:
+                                r = bc.train_domain_char(
+                                    region, dnid, target_char,
+                                    epochs=20,
+                                    t_start=int(time.time() * 1000))
+                                if r.get("ok"):
+                                    trained.append({"domain": dnid, **r})
+                            except Exception as de:
+                                logger.warning(
+                                    "group_chat bitcode domain train fail %s: %s",
+                                    dnid, de)
+                        logger.info("group_chat bitcode training: %s", trained)
+                        # 持久化位组（train_domain_char 新建位组，需保存）
+                        if trained:
+                            try:
+                                region.save()
+                            except Exception as se:
+                                logger.warning(
+                                    "group_chat bitcode save failed: %s", se)
                 except Exception as be:
                     logger.warning("group_chat bitcode train failed: %s", be)
         except Exception as e:

@@ -328,7 +328,7 @@ def test_run_round_snn_char_triggers_bitcode(monkeypatch):
         llm_reply="用户提到水，你应该学会说「水」。\n"
                   "[SNN_INTENT:query_weather]\n[SNN_CHAR:水]",
     )
-    result = asyncio.run(gc.run_round(engine, "今天有雨吗"))
+    result = asyncio.run(gc.run_round(engine, "水怎么写的"))
     assert result["intent_elements"] == ["query_weather"]
 
     # 位编码训练应已执行：region 的 snn 有 bit_groups
