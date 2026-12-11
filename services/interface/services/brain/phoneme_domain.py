@@ -44,7 +44,7 @@ _PDOMAIN_RELAY_BASE = 1410     # 音素域中继起点
 _PDOMAIN_FORM_THRESHOLD = 3    # 音素结构共现达阈值形成域（与字形域一致）
 _PCOOCCUR_WINDOW = 50          # 滑动窗口
 _RELAY_HIDDEN_TARGETS = (17, 18, 20, 21, 26)  # 与字源/字形域同目标（亚阈值）
-_PDOMAIN_RELAY_THRESHOLD = 0.95
+_PDOMAIN_RELAY_THRESHOLD = 0.5
 _PDOMAIN_RELAY_IN_WEIGHT = 0.5
 _PDOMAIN_RELAY_OUT_WEIGHT = 0.90
 
@@ -74,6 +74,12 @@ class PhonemeDomain:
         self._stats = {"observed": 0, "domains_formed": 0, "domains_activated": 0}
         self._persist_path = persist_path
         self._load()
+        # 重启后音素域神经元可能丢失（域成员在 JSON 但网络未建神经元）——
+        # 幂等重建域输入+中继+隐藏层连接（与 semantic_domain._restore 同模式）。
+        try:
+            self._restore_domain_neurons()
+        except Exception as e:
+            logger.warning(f"phoneme_domain: 神经元恢复失败({e})")
 
     # ── 持久化 ────────────────────────────────────────────
     def _load(self) -> None:
@@ -153,6 +159,23 @@ class PhonemeDomain:
             if self._struct_count.get(nid, 0) < _PDOMAIN_FORM_THRESHOLD:
                 continue
             self._form_domain(nid)
+
+    def _restore_domain_neurons(self) -> None:
+        """重启后重建音素域输入+中继+隐藏层连接（幂等）。
+
+        域成员在 phoneme_domain.json 持久化，但神经元不随
+        snn_network.json 保存（音素域建立时未保存网络）——重启后
+        域 nid 在网络丢失，注入时 nid >= num_neurons 被跳过，域永不
+        放电。故加载后必须重建（与 semantic_domain._restore 同模式）。
+        """
+        region = getattr(self, "_region", None)
+        if region is None:
+            return
+        for domain_nid in self._domain_members:
+            try:
+                self._ensure_domain_neurons(domain_nid, domain_nid + 1)
+            except Exception as e:
+                logger.warning(f"phoneme_domain: 域 {domain_nid} 神经元恢复失败({e})")
 
     def _form_domain(self, struct_nid: int) -> int:
         """为一个音素结构创建音素语义域神经元。"""
