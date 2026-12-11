@@ -624,11 +624,30 @@ class SNNRegion:
                 for nid in nids:
                     if nid not in neurons:
                         neurons.append(nid)
+                # ── 音素通道(语音多模态, 2026-12-12) ──
+                # 语言习得模型阶段1: 听觉皮层统计音素分布。给 SNN 一个
+                # 独立的「音素」共现源——声母/韵母/声调结构神经元。
+                # 与字形通道正交(音素 init:h 聚河/湖/海/火 vs 字形 rad:水
+                # 聚江/河/湖/海), 非重复。
+                # 音素作为感知输入注入(多模态感知), 不参与 observe——
+                # 语义域保持字形主导(说字是字形对应的字), 音素域会
+                # 干扰字形域的 active_domains 排序与位编码白名单。
+                pnids: List[int] = []
+                if text and self._has_phoneme():
+                    try:
+                        pnids = self._phoneme_ch.encode_text(text)
+                        for nid in pnids:
+                            if nid not in neurons:
+                                neurons.append(nid)
+                    except Exception:
+                        pass
                 # ── 语义域统计学习(阶段C) ──
                 # 字源结构激活后：观察共现（统计语义域），并激活语义域神经元。
                 # 不查 _RADICAL_SEMANTIC（二次查表禁用），SNN 自己统计。
+                # 多模态: 语义域由字形结构主导(说字是字形), 音素是感知输入。
                 if nids and self._has_semantic_domain():
                     try:
+                        # 字形共现源(语义域说字由字形主导)
                         self._semantic_domain.observe(nids, text)
                         dom_nids = self._semantic_domain.active_domains(nids)
                         # 只注入特异性最高的域（声符域优先于 rad 域）：
@@ -664,6 +683,28 @@ class SNNRegion:
             return True
         except Exception:
             self._etymology_disabled = True
+            return False
+
+    def _has_phoneme(self) -> bool:
+        """懒加载音素通道(语音多模态)。失败返回 False 并禁用,不阻断推理。"""
+        if getattr(self, "_phoneme_ch", None) is not None:
+            return True
+        if getattr(self, "_phoneme_disabled", False):
+            return False
+        try:
+            from services.brain.phoneme_channel import PhonemeChannel
+            self._phoneme_ch = PhonemeChannel(self)
+            if self._phoneme_ch._py is None:
+                self._phoneme_disabled = True
+                return False
+            # 建立音素中继子网（注入的音素 nid 才能传播到隐藏层）
+            try:
+                self._phoneme_ch.ensure_relay()
+            except Exception:
+                pass
+            return True
+        except Exception:
+            self._phoneme_disabled = True
             return False
 
     def _has_semantic_domain(self) -> bool:
