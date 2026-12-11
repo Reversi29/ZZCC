@@ -182,6 +182,11 @@ def train_bit_pattern(snn, concept_id: int, target_char: str,
     if eta_neg is None:
         eta_neg = _BIT_TRAIN_ETA_NEG
 
+    # 关键：训练期间临时禁用 Hebbian（无监督漂移会无差别增强所有放电路径，
+    # 导致非目标位权重涨到 2.60 > 目标位 1.54，惩罚失效）。训练完恢复。
+    _prev_hebbian = getattr(snn, "enable_hebbian", False)
+    snn.enable_hebbian = False
+
     grp = register_concept_bit_group(snn, concept_id)
     hidden = grp["hidden"]
     output = grp["output"]
@@ -196,42 +201,47 @@ def train_bit_pattern(snn, concept_id: int, target_char: str,
                     fired.add(nid)
         return fired
 
-    for ep in range(epochs):
-        t = t_start + ep * 20 + 1
-        if concept_id < snn.num_neurons:
-            snn.neurons[concept_id].add_input(_BIT_INJECT, t)
-        fired = _run()
-        for i in range(BIT_WIDTH):
-            nid = output[i]
-            if i in target_idx:
-                c1 = snn.out_edges.get(concept_id, {}).get(hidden[i])
-                if c1:
-                    c1.weight = min(_BIT_TRAIN_CAP, c1.weight + eta_pos)
-                c2 = snn.out_edges.get(hidden[i], {}).get(nid)
-                if c2:
-                    c2.weight = min(_BIT_TRAIN_CAP, c2.weight + eta_pos)
-            else:
-                if nid in fired:
+    try:
+        for ep in range(epochs):
+            t = t_start + ep * 20 + 1
+            if concept_id < snn.num_neurons:
+                snn.neurons[concept_id].add_input(_BIT_INJECT, t)
+            fired = _run()
+            for i in range(BIT_WIDTH):
+                nid = output[i]
+                if i in target_idx:
                     c1 = snn.out_edges.get(concept_id, {}).get(hidden[i])
                     if c1:
-                        c1.weight = max(_BIT_TRAIN_FLOOR, c1.weight - eta_neg)
+                        c1.weight = min(_BIT_TRAIN_CAP, c1.weight + eta_pos)
                     c2 = snn.out_edges.get(hidden[i], {}).get(nid)
                     if c2:
-                        c2.weight = max(_BIT_TRAIN_FLOOR, c2.weight - eta_neg)
+                        c2.weight = min(_BIT_TRAIN_CAP, c2.weight + eta_pos)
+                else:
+                    if nid in fired:
+                        c1 = snn.out_edges.get(concept_id, {}).get(hidden[i])
+                        if c1:
+                            c1.weight = max(_BIT_TRAIN_FLOOR, c1.weight - eta_neg)
+                        c2 = snn.out_edges.get(hidden[i], {}).get(nid)
+                        if c2:
+                            c2.weight = max(_BIT_TRAIN_FLOOR, c2.weight - eta_neg)
 
-    # 返回最终状态
-    if concept_id < snn.num_neurons:
-        snn.neurons[concept_id].add_input(_BIT_INJECT, t_start + epochs * 20 + 1)
-    fired = _run()
-    got = [1 if output[i] in fired else 0 for i in range(BIT_WIDTH)]
-    target = char_to_bits(target_char)
-    return {
-        "target": target_char,
-        "fired": sorted(fired),
-        "matched": got == target,
-        "hidden": hidden,
-        "output": output,
-    }
+        # 返回最终状态
+        if concept_id < snn.num_neurons:
+            snn.neurons[concept_id].add_input(_BIT_INJECT, t_start + epochs * 20 + 1)
+        fired = _run()
+        got = [1 if output[i] in fired else 0 for i in range(BIT_WIDTH)]
+        target = char_to_bits(target_char)
+        result = {
+            "target": target_char,
+            "fired": sorted(fired),
+            "matched": got == target,
+            "hidden": hidden,
+            "output": output,
+        }
+    finally:
+        # 恢复 Hebbian 状态（不改变网络全局可塑性设置）
+        snn.enable_hebbian = _prev_hebbian
+    return result
 
 
 def decode_fired_bits(snn, outputs: Dict[int, bool]) -> Optional[str]:
