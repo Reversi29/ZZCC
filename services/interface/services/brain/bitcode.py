@@ -25,7 +25,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -344,16 +344,27 @@ def decode_fired_bits(snn, outputs: Dict[int, bool]) -> Optional[str]:
         解码出的汉字（单个），无放电或越界返回 None
     """
     _ensure_neurons(snn)
+    # 多个概念组可能同时放电（多个语义域共现）。选位激活数最多的组
+    # （最强语义域），而非第一个——否则解码取到弱组产生错字。
+    scored: List[Tuple[int, List[int]]] = []
     for concept_id, grp in snn.bit_groups.items():
         output = grp["output"]
         bits = [1 if outputs.get(output[i], False) else 0 for i in range(BIT_WIDTH)]
         if not any(bits):
             continue
         try:
-            return bits_to_char(bits)
+            bits_to_char(bits)
         except ValueError:
             continue
-    return None
+        scored.append((sum(bits), bits))
+    if not scored:
+        return None
+    # 放电位最多的组胜出（同分取位模式数值大者，稳定可重现）
+    scored.sort(key=lambda item: (item[0], sum(1 << i for i, b in enumerate(item[1]) if b)), reverse=True)
+    try:
+        return bits_to_char(scored[0][1])
+    except ValueError:
+        return None
 
 
 def fired_bit_ids(snn, outputs: Dict[int, bool]) -> List[int]:
