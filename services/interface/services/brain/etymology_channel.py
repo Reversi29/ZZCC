@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import os
 import re
+import json
 import logging
 from typing import Dict, List, Optional, Set
 
@@ -72,13 +73,54 @@ class EtymologyChannel:
         region.inject_etymology(nids)
     """
 
-    def __init__(self, region, kb=None):
+    def __init__(self, region, kb=None, persist_path: Optional[str] = None):
         self._region = region
         self._kb = kb
         # 结构名 → 神经元 ID 的动态注册表
         self._struct_nid: Dict[str, int] = {}
         self._next_dynamic = _DYNAMIC_STRUCT_BASE
+        # 持久化：结构映射重启不丢（否则 _struct_name 反查失效，
+        # 语义域特异性排序退化，逐字区分失败）
+        self._persist_path = persist_path
+        self._load_persist()
         self._load_kb()
+
+    def _load_persist(self) -> None:
+        """从持久化恢复结构映射。"""
+        if not self._persist_path:
+            try:
+                save_path = getattr(self._region, "save_path", None)
+                if save_path:
+                    self._persist_path = os.path.join(
+                        os.path.dirname(save_path), "etymology_channel.json")
+            except Exception:
+                pass
+        if not self._persist_path or not os.path.exists(self._persist_path):
+            return
+        try:
+            with open(self._persist_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            self._struct_nid = {str(k): int(v) for k, v in
+                                data.get("struct_nid", {}).items()}
+            self._next_dynamic = int(data.get("next_dynamic", _DYNAMIC_STRUCT_BASE))
+            logger.info("etymology_channel: 恢复结构映射 %d 条", len(self._struct_nid))
+        except Exception as e:
+            logger.warning("etymology_channel: 映射恢复失败(%s)", e)
+
+    def save_persist(self) -> None:
+        """持久化结构映射。"""
+        if not self._persist_path:
+            return
+        try:
+            os.makedirs(os.path.dirname(self._persist_path), exist_ok=True)
+            with open(self._persist_path, "w", encoding="utf-8") as f:
+                json.dump({
+                    "struct_nid": {k: v for k, v in self._struct_nid.items()},
+                    "next_dynamic": self._next_dynamic,
+                }, f, ensure_ascii=False, indent=2)
+        except Exception as e:
+            logger.warning("etymology_channel: 映射保存失败(%s)", e)
+
     def _load_kb(self) -> None:
         """延迟加载字源知识库，失败时通道退化为空（不报错）。"""
         try:
@@ -217,6 +259,7 @@ class EtymologyChannel:
         self._next_dynamic += 1
         self._ensure(nid, "input")
         self._struct_nid[key] = nid
+        self.save_persist()
         return nid
 
     # ── 中继层：隔离既有精确放电组合 ─────────────────────────
