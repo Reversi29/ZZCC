@@ -641,6 +641,23 @@ class SNNRegion:
                                 neurons.append(nid)
                     except Exception:
                         pass
+                # ── 声学→声调桥（2026-12-12）──
+                # 真实语音的声调来自 F0 轨迹（基频滑音方向），非查表。
+                # 感知层音频帧已提取 audio_tone 签名（rising/falling/...），
+                # 这里把它注入声调槽，让 SNN 感知真实语音声调。
+                # 知识通道（pypinyin 查表）与感知通道（F0 轨迹）双源：
+                # 查表是音位知识，F0 是声学感知——两者对齐时声调才可靠。
+                try:
+                    payload = signal.payload or {}
+                    atone = payload.get("audio_tone")
+                    if atone and self._has_phoneme():
+                        tone_nids = self._phoneme_ch.tone_nids_from_contour(
+                            str(atone))
+                        for nid in tone_nids:
+                            if nid not in neurons:
+                                neurons.append(nid)
+                except Exception:
+                    pass
                 # ── 音素语义域统计学习(多模态共现) ──
                 # 音素共现 → 语音语义域（「听」维度）。与字形域平行：
                 # 音素域神经元注入 SNN 提供听觉感知，但**不参与说字**

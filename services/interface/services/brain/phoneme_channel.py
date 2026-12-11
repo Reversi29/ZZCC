@@ -80,7 +80,9 @@ class PhonemeChannel:
         try:
             from pypinyin import lazy_pinyin, Style
             self._py = lazy_pinyin
-            self._style = Style.TONE
+            # TONE3 返回数字声调（he2），便于解析。原用 TONE（hé 音标）
+            # 导致声调数字永远匹配不上——_TONE_NIDS 是空壳（2026-12-12 修复）。
+            self._style = Style.TONE3
         except Exception:
             self._py = None
             self._style = None
@@ -180,6 +182,36 @@ class PhonemeChannel:
             self._ensure(nid)
             nids.append(nid)
         return nids
+
+    # ── 声学→声调桥（2026-12-12）──
+    # 声调槽现在只由 pypinyin 查表（音位知识）填充。但知识不是感知——
+    # 真实语音的声调来自 F0 轨迹（基频滑音方向）。本方法把声学层的
+    # 声调签名（rising/falling/level/dipping）映射到声调槽，让 SNN
+    # 能感知真实语音的声调，而非只依赖查表。
+    def tone_nids_from_contour(self, contour_signature: str) -> List[int]:
+        """声调签名 → 声调固定槽神经元列表。
+
+        Args:
+            contour_signature: acoustic.tone_contour_signature 的输出
+                （rising/falling/level/dipping/unknown）
+
+        Returns:
+            声调槽神经元 ID 列表（可能为空——unknown 不注入）
+        """
+        tone = {
+            "level": 1,     # 平声
+            "rising": 2,    # 升声
+            "dipping": 3,   # 降升
+            "falling": 4,   # 降声
+        }.get(contour_signature)
+        if tone is None or tone not in _TONE_NIDS:
+            return []
+        nid = _TONE_NIDS[tone]
+        try:
+            self._ensure(nid)
+        except Exception:
+            return []
+        return [nid]
 
     def encode_text(self, text: str) -> List[int]:
         """文本 → 音素输入神经元列表（逐字去重）。"""

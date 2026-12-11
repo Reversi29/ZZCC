@@ -44,8 +44,10 @@ class TestPhonemeSplit:
         ch = _make_channel()
         ph = ch.phonemes("河")
         assert ph["initial"] == "h"
-        assert "é" in ph["final"]
+        assert ph["final"] == "e"
         assert ph["tone"] in ("1", "2", "3", "4", "")
+        # TONE3 后声调必须正确解析（非空）
+        assert ph["tone"] == "2", f"河 应为第二声, 得到 {ph}"
 
     def test_shared_initial(self):
         """河/湖/海/火 共享声母 h。"""
@@ -136,3 +138,44 @@ class TestPinyinDependency:
         monkeypatch.setattr(ch, "_py", None)
         assert ch.phonemes("河") == {}
         assert ch.encode("河") == []
+
+
+class TestAcousticToneBridge:
+    """声学→声调桥（F0 轨迹签名 → 声调槽）。"""
+
+    def _make(self):
+        return _make_channel()
+
+    def test_rising_to_tone2(self):
+        """升调签名 → 声调 2 槽（1061）。"""
+        ch = self._make()
+        nids = ch.tone_nids_from_contour("rising")
+        assert 1061 in nids, f"rising 应映射到声调2槽, 得到 {nids}"
+
+    def test_falling_to_tone4(self):
+        """降调签名 → 声调 4 槽（1063）。"""
+        ch = self._make()
+        nids = ch.tone_nids_from_contour("falling")
+        assert 1063 in nids, f"falling 应映射到声调4槽, 得到 {nids}"
+
+    def test_level_to_tone1(self):
+        """平调签名 → 声调 1 槽（1060）。"""
+        ch = self._make()
+        nids = ch.tone_nids_from_contour("level")
+        assert 1060 in nids, f"level 应映射到声调1槽, 得到 {nids}"
+
+    def test_unknown_no_inject(self):
+        """unknown 签名不注入任何声调槽。"""
+        ch = self._make()
+        assert ch.tone_nids_from_contour("unknown") == []
+
+    def test_full_cycle(self):
+        """端到端：合成升调音频 → F0 提取 → 声调签名 → 声调2槽。"""
+        from services.brain.acoustic import (synthetic_sweep, extract_f0,
+                                             tone_contour_signature)
+        samples = synthetic_sweep(200.0, 320.0)
+        f0 = extract_f0(samples, 8000)
+        sig = tone_contour_signature(f0)
+        assert sig == "rising"
+        ch = self._make()
+        assert 1061 in ch.tone_nids_from_contour(sig)

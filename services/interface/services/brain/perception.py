@@ -461,6 +461,23 @@ class Perception:
                     # 合并进帧特征（带前缀，避免与文本通道冲突）
                     for k, v in feats.items():
                         fr.features[f"{prefix}_{k}"] = float(v)
+                    # ── 声学感知层（F0 基频轨迹）──
+                    # 音频帧同时提 F0 轨迹 + 声调签名（升/降/平/降升），
+                    # 对接 phoneme_channel 声调维度（_TONE_NIDS）。
+                    # 时序保留：逐帧 F0 序列存到帧特征，SNN 可感知滑音。
+                    if modality == "audio_stream":
+                        try:
+                            from services.brain.acoustic import (load_pcm, extract_f0,
+                                                                tone_contour_signature)
+                            samples, sr = load_pcm(path)
+                            f0 = extract_f0(samples, sr)
+                            fr.features["audio_f0_track"] = [
+                                round(x[1], 3) for x in f0]
+                            fr.features["audio_f0_voiced"] = float(
+                                sum(1 for x in f0 if x[1] > 0.0) / max(1, len(f0)))
+                            fr.features["audio_tone"] = tone_contour_signature(f0)
+                        except Exception:
+                            pass  # F0 提取失败不影响其他特征
                 except Exception:
                     pass  # 特征提取失败不影响文本感知
         return fr
