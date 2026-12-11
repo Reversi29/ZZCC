@@ -161,15 +161,17 @@ class SemanticDomainLearner:
         if snn is None:
             return
         # 1) 恢复域神经元 + 中继子网（幂等：存在则跳过）
+        _n_before = len(snn.neurons)
         for domain_nid in self._domain_members:
             try:
                 self._ensure_domain_neurons(domain_nid, domain_nid + 1)
             except Exception as e:
                 logger.warning(
                     f"semantic_domain: 域 {domain_nid} 神经元恢复失败({e})")
+        _restored_neurons = len(snn.neurons) > _n_before
         # 2) 确保位编码组存在（缺失则用代表字重训）
         bit_groups = getattr(snn, "bit_groups", None)
-        restored_any = False
+        restored_any = _restored_neurons
         for domain_nid, char in self._domain_rep_char.items():
             if not char:
                 continue
@@ -177,8 +179,9 @@ class SemanticDomainLearner:
                 continue
             self._train_domain_say(domain_nid, char)
             restored_any = True
-        # 3) 若恢复了域神经元（非本次新训练也恢复），持久化网络
-        #    避免下次重启再次丢失。
+        # 3) 若恢复了神经元或位组，持久化网络避免下次重启再次丢失。
+        #    域神经元不随 semantic_domain.json 持久化（存在 snn_network.json），
+        #    必须 save 才能真正留在网络里。
         if restored_any:
             try:
                 save_fn = getattr(self._region, "save", None)
@@ -325,10 +328,13 @@ class SemanticDomainLearner:
             from services.brain.snn import NeuronType
             region = self._region
             # 语义域输入神经元
-            if domain_nid >= region.snn.num_neurons:
+            # 存在性判断必须用 `not in snn.neurons`：num_neurons 是
+            # 最大 ID+1（位编码组 600+ 会撑大到 840），用 `nid >= num_neurons`
+            # 会误判已存在（492 < 840）而跳过创建 → 域神经元丢失。
+            if domain_nid not in region.snn.neurons:
                 region.snn.add_neuron(domain_nid, NeuronType.INPUT, threshold=0.5)
             # 语义域中继神经元
-            if relay_nid >= region.snn.num_neurons:
+            if relay_nid not in region.snn.neurons:
                 region.snn.add_neuron(relay_nid, NeuronType.EXCITATORY, threshold=0.5)
             region.snn.neurons[relay_nid].threshold = _DOMAIN_RELAY_THRESHOLD
             # 语义域 → 中继
