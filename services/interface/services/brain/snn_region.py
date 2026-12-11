@@ -39,9 +39,11 @@ from typing import Any, Dict, List, Optional
 from models.brain import Action, CognitionResult, NeuralSignal, _now_iso
 from services.brain.snn import SNN, NeuronType
 from services.brain.neuro_registry import (
+
     InputRegistry, OutputRegistry, ConceptRegistry,
 )
 from services.brain.cognitive_coder import _text_to_concepts
+from services.brain import bitcode as _bitcode
 
 logger = logging.getLogger("brain.snn_region")
 
@@ -1202,6 +1204,32 @@ class SNNRegion:
                     cv_intent = strongest[0]
                 # else: cv 只有业务名词（无标准意图）→ cv_intent=None →
                 # 回退全网络竞争（_fired_lexeme_ids intent=None）
+
+            # ── 位编码层（A 方案）：SNN 学会「概念→字」时优先表达 ──
+            # 位输出放电 → 解码成字作为 chat_reply（SNN 真正的字素输出）。
+            # 位输出无放电 → 回退现有语块逻辑（零回归）。
+            bit_char = None
+            try:
+                if getattr(self.snn, "bit_groups", None):
+                    bit_char = _bitcode.decode_fired_bits(self.snn, outputs)
+            except Exception as e:
+                logger.debug(f"snn_region: bitcode decode failed: {e}")
+            if bit_char:
+                # 位编码字作为表达（SNN 学会的字素），直接创建 chat_reply
+                result.decision = "chat"
+                result.actions = list(result.actions or []) + [Action(
+                    type="chat_reply",
+                    reason=bit_char,
+                    params={
+                        "reply_text": bit_char,
+                        "lexeme_id": None,
+                        "bitcode": True,
+                        "bit_char": bit_char,
+                    },
+                )]
+                self._stats["lexeme_replies"] = self._stats.get("lexeme_replies", 0) + 1
+                return
+
             # 优先：SNN 真实放电的语块（按 cv_intent 过滤竞争）
             fired = self._fired_lexeme_ids(outputs, cv_intent)
             lexeme_id = fired[0] if fired else None
