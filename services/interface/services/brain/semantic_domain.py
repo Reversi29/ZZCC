@@ -95,6 +95,9 @@ class SemanticDomainLearner:
         self._struct_count: Dict[int, int] = {}
         # 语义域 → 已训练位编码的字（防重复训练）
         self._domain_trained: Dict[int, str] = {}
+        # 语义域 → 类型（sheng/rad/other），用于特异性排序
+        # 不依赖 etymology_channel 易失映射（_struct_nid 不持久化）
+        self._domain_kind: Dict[int, str] = {}
         # 结构神经元 → 最近共现窗口（滑动窗口）
         self._cooccur: Dict[int, List[Set[int]]] = {}
         self._next_domain = _DOMAIN_NEURON_BASE
@@ -106,6 +109,23 @@ class SemanticDomainLearner:
         }
         self._persist_path = persist_path
         self._load()
+        self._sync_bitcode_domain_ids()
+
+    def _sync_bitcode_domain_ids(self) -> None:
+        """同步真语义域 nid 白名单到 snn.bitcode_domain_ids。
+
+        bit_groups 的 key 空间可能混入结构 nid（早期误训的 rad:/sheng:
+        结构位组，key=490/491），与真语义域 nid（492+）数值重叠——
+        decode_fired_bits 无白名单会解错组（说「水」而非「江」）。
+        此处把 _domain_members 的 keys（真域）设为白名单。
+        """
+        snn = getattr(self._region, "snn", None)
+        if snn is None:
+            return
+        if self._domain_members:
+            snn.bitcode_domain_ids = set(self._domain_members.keys())
+        else:
+            snn.bitcode_domain_ids = None
 
     # ── 持久化 ────────────────────────────────────────────
     def _load(self) -> None:
@@ -130,6 +150,9 @@ class SemanticDomainLearner:
             }
             self._domain_trained = {
                 int(k): str(v) for k, v in data.get("domain_trained", {}).items()
+            }
+            self._domain_kind = {
+                int(k): str(v) for k, v in data.get("domain_kind", {}).items()
             }
             self._struct_count = {
                 int(k): int(v) for k, v in data.get("struct_count", {}).items()
@@ -203,6 +226,8 @@ class SemanticDomainLearner:
                                 (getattr(self, "_domain_rep_char", {}) or {}).items()},
                 "domain_trained": {str(k): v for k, v in
                              (getattr(self, "_domain_trained", {}) or {}).items()},
+                "domain_kind": {str(k): v for k, v in
+                             (getattr(self, "_domain_kind", {}) or {}).items()},
                 "domain_char_count": {
                     str(k): {str(c): n for c, n in v.items()}
                     for k, v in (getattr(self, "_domain_char_count", {}) or {}).items()
@@ -314,10 +339,26 @@ class SemanticDomainLearner:
         self._next_relay = start + 3
         self._struct_to_domain[struct_nid] = domain_nid
         self._domain_members[domain_nid] = {struct_nid}
+        # 记录域类型（sheng/rad/other）供特异性排序。持久化后不依赖
+        # etymology_channel 易失映射（_struct_nid 不持久化，重启即空）。
+        # 记录域类型（sheng/rad/other）供特异性排序。持久化后不依赖
+        # etymology_channel 易失映射（_struct_nid 不持久化，重启即空）。
+        if not hasattr(self, "_domain_kind"):
+            self._domain_kind = {}
+        _kind = (getattr(self, "_struct_name", lambda n: "")(struct_nid) or "")
+        if not _kind:
+            # 六书类型槽（形声/象形/指事/会意/转注/假借，240-245）：
+            # 字本身就是这个结构，无共享性 → 独体域，比 rad 域更特异。
+            # 例：水 = 象形(241)，应优先于 rad:水(490) 域 → 说「水」而非「江」。
+            if 240 <= struct_nid <= 245:
+                _kind = "independent"
+        self._domain_kind[domain_nid] = _kind or "other"
         # 确保神经元存在并建立中继子网（仅当有 region 时）
         if region is not None:
             self._ensure_domain_neurons(domain_nid, relay_nid)
         self._stats["domains_formed"] += 1
+        # 新域加入解码白名单（防结构位组抢解码）
+        self._sync_bitcode_domain_ids()
         logger.info(f"semantic_domain: 形成语义域 {domain_nid} ← 结构 {struct_nid} "
                     f"(累计 {self._struct_count.get(struct_nid, 0)} 次)")
         return domain_nid
@@ -375,7 +416,7 @@ class SemanticDomainLearner:
             # t_start 动态推进（避免多域训练放电传播冲突）
             t_start = max(100000, int(getattr(self._region.snn, "time", 0)) + 1000)
             result = bc.train_domain_char(self._region, domain_nid, char,
-                                          epochs=40, t_start=t_start)
+                                          epochs=120, t_start=t_start)
             if result.get("ok"):
                 self._domain_trained[domain_nid] = char
                 self._stats["domains_activated"] = self._stats.get(
@@ -396,10 +437,16 @@ class SemanticDomainLearner:
             logger.warning(f"semantic_domain: 域 {domain_nid} 位编码训练失败({e})")
 
     def active_domains(self, struct_nids: List[int]) -> List[int]:
-        """返回当前激活的语义域神经元列表。
+        """返回当前激活的语义域神经元列表（按特异性排序）。
 
-        语义域激活条件：其成员结构神经元有激活（简单激活，非加权阈值）。
-        后续可加加权（结构贡献 × 激活强度）。
+        语义域激活条件：其成员结构神经元有激活。
+        特异性排序（高→低）：
+          1. 声符域（成员含 sheng: 结构）— 最特异，能区分同部首不同字
+          2. 部首域（成员含 rad: 结构）— 同部首聚簇
+          3. 六书/甲骨文域 — 最泛化
+        排序保证「江」优先激活 496(工/声符) 而非 494(rad:水)，
+        避免 rad 域抢走声符域导致说「水」而非「江」。
+        纯「水」（无 491-494 声符）仍走 rad 域 494。
         """
         if not struct_nids:
             return []
@@ -410,7 +457,55 @@ class SemanticDomainLearner:
                 active.append(domain_nid)
         if active:
             self._stats["domains_activated"] += 1
+        # 按特异性排序：声符域 > 部首域 > 泛化域。
+        # 用持久化的 _domain_kind（不依赖 etymology_channel 易失映射）。
+        # 缺失时动态回填：此时 _encode_signal 刚调 _encode_char 填充了
+        # _struct_nid，可用 _struct_name 反查（重启后首次推理才补）。
+        def _spec(dnid: int) -> int:
+            kind = self._domain_kind.get(dnid, "")
+            if not kind:
+                # 回填：域成员结构 nid → 类型
+                for m in self._domain_members.get(dnid, set()):
+                    kind = self._struct_name(m)
+                    if kind:
+                        self._domain_kind[dnid] = kind
+                        break
+            # 独体字域（象形/指事/会意/转注/假借，六书槽 241-245）：字本身
+            # 即结构，无共享性 → 特异于 rad 域。例：水=象形(241)，应优先于
+            # rad:水(490) 域 → 说「水」而非「江」。形声(240) 是所有形声字共享，
+            # 属泛化，不作 independent。
+            if kind in ("", "other"):
+                if any(241 <= m <= 245
+                       for m in self._domain_members.get(dnid, set())):
+                    kind = "independent"
+            if kind == "sheng":
+                return 0
+            if kind == "independent":
+                return 1
+            if kind == "rad":
+                return 2
+            return 3
+        active.sort(key=_spec)
         return active
+
+    def _struct_name(self, nid: int) -> str:
+        """结构神经元 ID → 结构类型名（sheng/rad/其他）。
+
+        反向查字源通道的 _struct_nid 映射：nid → "rad:水" → 前缀。
+        失败返回空（视为泛化域）。
+        """
+        try:
+            ec = getattr(self._region, "_etymology_ch", None)
+            if ec is None:
+                return ""
+            struct_map = getattr(ec, "_struct_nid", None) or {}
+            inv = {v: k for k, v in struct_map.items()}
+            name = inv.get(nid, "")
+            if ":" in name:
+                return name.split(":", 1)[0]
+            return ""
+        except Exception:
+            return ""
 
     # ── 状态 ──────────────────────────────────────────────
     def status(self) -> Dict[str, object]:

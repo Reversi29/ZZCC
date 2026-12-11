@@ -40,13 +40,13 @@ _CJK_END = 0x9FFF
 
 # 训练参数
 _BIT_TRAIN_ETA_POS = 0.04      # 目标位强化步长
-_BIT_TRAIN_ETA_NEG = 0.08      # 非目标位误放惩罚步长
+_BIT_TRAIN_ETA_NEG = 0.15      # 非目标位误放惩罚步长（压到 <0.28 使 3.5×w<1.0 不误放）
 _BIT_TRAIN_CAP = 1.2           # 位连接权重上限
 _BIT_TRAIN_FLOOR = 0.05        # 位连接权重下限
 _BIT_TRAIN_INIT = 0.4          # 位连接初始权重
 _BIT_THRESH_HID = 0.5          # 位隐藏层阈值
 _BIT_THRESH_OUT = 1.0          # 位输出层阈值（目标位 1.2 放电，非目标 0.4 不放电）
-_BIT_INJECT = 2.5              # 概念注入强度
+_BIT_INJECT = 3.5              # 概念注入强度（对齐推理 strength=2.0+(urgency/100)*3.0 的典型 3.5）
 
 
 def char_to_bits(ch: str) -> List[int]:
@@ -330,7 +330,8 @@ def train_domain_char(region, domain_nid: int, char: str,
     }
 
 
-def decode_fired_bits(snn, outputs: Dict[int, bool]) -> Optional[str]:
+def decode_fired_bits(snn, outputs: Dict[int, bool],
+                     prefer_order: Optional[List[int]] = None) -> Optional[str]:
     """从放电输出解码出汉字（遍历所有概念位编码组）。
 
     找到有放电的概念位输出组 → 位 → 字。
@@ -346,8 +347,23 @@ def decode_fired_bits(snn, outputs: Dict[int, bool]) -> Optional[str]:
     _ensure_neurons(snn)
     # 多个概念组可能同时放电（多个语义域共现）。选位激活数最多的组
     # （最强语义域），而非第一个——否则解码取到弱组产生错字。
-    scored: List[Tuple[int, List[int]]] = []
+    # allowed_ids：可选白名单（语义域 nid 集合）。bit_groups 的 key 空间
+    # 可能混入结构 nid（早期误训的 rad:/sheng: 结构位组，key=490/491），
+    # 与真语义域 nid（492+）重叠在同一数值空间——「江」会同时放电结构
+    # 位组 490(rad:水, 代表字「水」) 与域 496(声符工, 代表字「江」)，
+    # 解码竞争取错 → 说「水」而非「江」。传白名单即逐字区分的落点。
+    allowed_ids = getattr(snn, "bitcode_domain_ids", None)
+    # 关键：本轮激活域优先作为白名单。语义域 nid 与字源结构 nid 数值空间
+    # 重叠（历史域 492-497 与 rad:水=490/sheng:工=491/sheng:可=492/sheng:胡=493/
+    # sheng:每=494 结构 nid 撞车）——「湖」编码注入结构 nid 493(sheng:胡)，而 493
+    # 同时是「河」域 nid，神经元 493 放电会把河 域的位组误激活 → 说「河」而非「湖」。
+    # 只用本轮激活域解码即避免跨域误激活。
+    if prefer_order:
+        allowed_ids = set(prefer_order)
+    scored: List[Tuple[int, int, List[int]]] = []
     for concept_id, grp in snn.bit_groups.items():
+        if allowed_ids is not None and concept_id not in allowed_ids:
+            continue
         output = grp["output"]
         bits = [1 if outputs.get(output[i], False) else 0 for i in range(BIT_WIDTH)]
         if not any(bits):
@@ -356,13 +372,17 @@ def decode_fired_bits(snn, outputs: Dict[int, bool]) -> Optional[str]:
             bits_to_char(bits)
         except ValueError:
             continue
-        scored.append((sum(bits), bits))
+        # 优先级：激活域顺序（声符域优先）决定；同域内按放位数
+        prio = 0
+        if prefer_order and concept_id in prefer_order:
+            prio = -prefer_order.index(concept_id)  # 靠前 = 更负 = 更优先
+        scored.append((prio, sum(bits), bits))
     if not scored:
         return None
-    # 放电位最多的组胜出（同分取位模式数值大者，稳定可重现）
-    scored.sort(key=lambda item: (item[0], sum(1 << i for i, b in enumerate(item[1]) if b)), reverse=True)
+    # 优先选激活域排序靠前（声符域）的组，再按放位数，再按位模式数值
+    scored.sort(key=lambda item: (item[0], item[1], sum(1 << i for i, b in enumerate(item[2]) if b)), reverse=True)
     try:
-        return bits_to_char(scored[0][1])
+        return bits_to_char(scored[0][2])
     except ValueError:
         return None
 

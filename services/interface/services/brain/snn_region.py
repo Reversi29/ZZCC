@@ -631,7 +631,14 @@ class SNNRegion:
                     try:
                         self._semantic_domain.observe(nids, text)
                         dom_nids = self._semantic_domain.active_domains(nids)
-                        for dnid in dom_nids:
+                        # 只注入特异性最高的域（声符域优先于 rad 域）：
+                        # 多域全注入会让 rad 域（如 rad:水→494）与声符域
+                        # （如 sheng:工→496）同时放电，位编码解码竞争时
+                        # rad 域常胜出 → 说「水」而非「江」。
+                        # 排序后取首个（声符域）即逐字区分的落点。
+                        # 缓存激活域顺序供 _attach_lexeme_reply 位编码解码优先。
+                        self._last_active_domains = dom_nids
+                        for dnid in dom_nids[:1]:
                             if dnid not in neurons:
                                 neurons.append(dnid)
                     except Exception:
@@ -1215,7 +1222,8 @@ class SNNRegion:
             try:
                 if getattr(self.snn, "bit_groups", None):
                     bit_src = window_fires if window_fires else outputs
-                    bit_char = _bitcode.decode_fired_bits(self.snn, bit_src)
+                    prefer = getattr(self, "_last_active_domains", None)
+                    bit_char = _bitcode.decode_fired_bits(self.snn, bit_src, prefer_order=prefer)
             except Exception as e:
                 logger.debug(f"snn_region: bitcode decode failed: {e}")
             if bit_char:
