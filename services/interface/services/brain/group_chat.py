@@ -446,29 +446,26 @@ async def run_round(engine, user_text: str, session_id: Optional[str] = None) ->
                     target_char = _parse_snn_char(llm_text)
                     if target_char:
                         from services.brain import bitcode as bc
-                        # 重新编码当前文本，拿实际激活的语义域神经元
-                        active_doms = region._encode_signal(signal)
-                        # 关键：只训真正的语义域位组。_encode_signal 返回的
-                        # 输入含字源结构 nid（rad:/sheng:，历史 490-497）与
-                        # 语义域 nid 数值空间重叠——硬编码区间会把结构 nid
-                        # 误当域训练，污染位组（496 江域被训成「湖」）。
-                        # 用 bitcode_domain_ids 白名单（语义域 nid 集合）过滤。
-                        sd = getattr(region, "_semantic_domain", None)
-                        domain_ids = set()
-                        if sd is not None:
-                            # 白名单在 snn.bitcode_domain_ids（_sync_bitcode_domain_ids
-                            # 写入），不在 sd 属性上。回退域成员 keys。
-                            domain_ids = set(getattr(
-                                region.snn, "bitcode_domain_ids", set()) or set())
-                            if not domain_ids:
-                                domain_ids = set(
-                                    (sd._domain_members or {}).keys())
-                        dom_nids = [n for n in active_doms
-                                    if n in domain_ids]
-                        if not dom_nids and sd is not None:
-                            # 无激活域：回退语义域 learner 的激活列表
-                            dom_nids = [n for n in sd.active_domains(active_doms)
-                                        if n in domain_ids]
+                        # 重新编码当前文本，刷新语义域激活状态。
+                        # 关键：只训「实际发声的那个域」（dom_nids[0]，最高特异性，
+                        # 即推理时注入并解码出语的域），而非全部激活域。
+                        #   _encode_signal 返回的 neurons 含字源结构 nid
+                        #   （rad:/sheng:，490-497）与语义域 nid 数值空间重叠；
+                        #   且 active_domains 对「海」返回 [497(sheng:每),
+                        #   494(rad:水), 516] 多个真域——全训会让 rad:水 域
+                        #   494（江域）被「海」污染（实测 494/496 位组被训成海）。
+                        # _last_active_domains 是 active_domains 的排序结果
+                        # （只含真语义域 nid），取首个即发声域。
+                        region._encode_signal(signal)
+                        active_doms = list(
+                            getattr(region, "_last_active_domains", None) or [])
+                        dom_nids = active_doms[:1]
+                        if not dom_nids:
+                            # 无激活域：回退语义域 learner 的激活列表首个
+                            sd = getattr(region, "_semantic_domain", None)
+                            if sd is not None:
+                                dom_nids = (sd.active_domains(
+                                    region._encode_signal(signal)) or [])[:1]
                         # 对每个激活域训练目标字（域学会说该字）
                         trained = []
                         for dnid in dom_nids:
