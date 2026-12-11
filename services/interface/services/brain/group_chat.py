@@ -448,16 +448,27 @@ async def run_round(engine, user_text: str, session_id: Optional[str] = None) ->
                         from services.brain import bitcode as bc
                         # 重新编码当前文本，拿实际激活的语义域神经元
                         active_doms = region._encode_signal(signal)
+                        # 关键：只训真正的语义域位组。_encode_signal 返回的
+                        # 输入含字源结构 nid（rad:/sheng:，历史 490-497）与
+                        # 语义域 nid 数值空间重叠——硬编码区间会把结构 nid
+                        # 误当域训练，污染位组（496 江域被训成「湖」）。
+                        # 用 bitcode_domain_ids 白名单（语义域 nid 集合）过滤。
+                        sd = getattr(region, "_semantic_domain", None)
+                        domain_ids = set()
+                        if sd is not None:
+                            # 白名单在 snn.bitcode_domain_ids（_sync_bitcode_domain_ids
+                            # 写入），不在 sd 属性上。回退域成员 keys。
+                            domain_ids = set(getattr(
+                                region.snn, "bitcode_domain_ids", set()) or set())
+                            if not domain_ids:
+                                domain_ids = set(
+                                    (sd._domain_members or {}).keys())
                         dom_nids = [n for n in active_doms
-                                    if 490 <= n < 530]
-                        if not dom_nids:
+                                    if n in domain_ids]
+                        if not dom_nids and sd is not None:
                             # 无激活域：回退语义域 learner 的激活列表
-                            try:
-                                sd = getattr(region, "_semantic_domain", None)
-                                if sd is not None:
-                                    dom_nids = sd.active_domains(active_doms)
-                            except Exception:
-                                dom_nids = []
+                            dom_nids = [n for n in sd.active_domains(active_doms)
+                                        if n in domain_ids]
                         # 对每个激活域训练目标字（域学会说该字）
                         trained = []
                         for dnid in dom_nids:

@@ -321,6 +321,13 @@ def test_run_round_snn_char_triggers_bitcode(monkeypatch):
     # 真实 SNNRegion（非 mock），验证 train_concept_char 真的执行
     tmp = tempfile.mkdtemp()
     region = SNNRegion(save_path=os.path.join(tmp, "net.json"))
+    # 先形成语义域：域形成需 struct_count>=3，模拟多次观察水字结构。
+    # 群聊训练白名单（bitcode_domain_ids）依赖域已形成，否则无真语义域可训。
+    region._has_etymology(); region._has_semantic_domain()
+    sd = region._semantic_domain
+    ech = region._etymology_ch
+    for _ in range(4):
+        sd.observe(ech.encode("水"), "水")
     monkeypatch.setattr(snn_mod, "snn_region", region)
 
     engine = MockEngine(
@@ -344,6 +351,12 @@ def test_run_round_no_snn_char_no_bitcode(monkeypatch):
 
     tmp = tempfile.mkdtemp()
     region = SNNRegion(save_path=os.path.join(tmp, "net.json"))
+    # 同样先形成语义域（与正向用例一致，保证对照有效）
+    region._has_etymology(); region._has_semantic_domain()
+    sd = region._semantic_domain
+    ech = region._etymology_ch
+    for _ in range(4):
+        sd.observe(ech.encode("水"), "水")
     monkeypatch.setattr(snn_mod, "snn_region", region)
 
     engine = MockEngine(
@@ -351,7 +364,10 @@ def test_run_round_no_snn_char_no_bitcode(monkeypatch):
         llm_reply="用户想知道天气，你感受到问天气了吗？\n"
                   "[SNN_INTENT:query_weather]",
     )
-    result = asyncio.run(gc.run_round(engine, "今天天气怎么样"))
     snn = region.snn
-    # 无 [SNN_CHAR] → 不注册位编码组（零副作用）
-    assert not getattr(snn, "bit_groups", None), "无标记不应创建位编码组"
+    n_before = len(getattr(snn, "bit_groups", {}) or {})
+    result = asyncio.run(gc.run_round(engine, "今天天气怎么样"))
+    # 无 [SNN_CHAR] → 群聊反馈不新增位编码训练（零副作用）
+    n_after = len(getattr(snn, "bit_groups", {}) or {})
+    assert n_after == n_before, \
+        f"无标记不应新增位编码组: {n_before} -> {n_after}"
