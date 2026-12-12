@@ -70,10 +70,14 @@ def infer_modality(payload: Optional[Dict[str, Any]] = None,
     if explicit in MODALITIES:
         return explicit
     p = payload or {}
-    if p.get("frames") or p.get("frame") or p.get("video") or p.get("image"):
-        return MODALITY_VIDEO
+    # 音频专属键优先：audio/audio_url/speech/wav 是无歧义音频信号。
+    # 必须排在 frames/video/image 之前——frames 是通用帧容器
+    # （视频帧/音频窗都用），排在前面会把 frames 键的音频 payload
+    # 误判 video（致声学特征全丢）。2026-12-12 帧级时序注入发现此缺口。
     if p.get("audio") or p.get("audio_url") or p.get("speech") or p.get("wav"):
         return MODALITY_AUDIO
+    if p.get("frames") or p.get("frame") or p.get("video") or p.get("image"):
+        return MODALITY_VIDEO
     # 纯文本：只有自然语言字段、无业务金额/审批语义时归文本流
     if p.get("text") or p.get("question") or p.get("message"):
         return MODALITY_TEXT

@@ -200,6 +200,20 @@ class ReasoningEngineV2:
         if sentiments:
             signal.payload = dict(signal.payload or {})
             signal.payload["_sentience"] = dict(sentiments)
+        # ── 声学特征回写（2026-12-12，声调/音色桥生产链路接通）──
+        # 感知层算出 audio_tone/audio_mfcc 等声学特征，但此前只进
+        # perception.features（事后记录），从未回灌 signal.payload，
+        # 导致 _encode_signal 读 payload.get("audio_tone") 恒 None——
+        # 声调/音色桥在生产链路实际是断的（单测手工构造 payload 绕过）。
+        # 这里把声学特征从 perception.features 回写 payload，供主 SNN 读取。
+        # audio_tone 是字符串（rising/falling），audio_mfcc 是帧序列
+        # （list[list[float]]），均非 float——不能走上面 visual_/audio_
+        # 的 float 过滤，需单独按原始类型回写。
+        pfeats_ac = perception.features or {}
+        for _k in ("audio_tone", "audio_mfcc", "audio_f0_track", "audio_f0_voiced"):
+            if _k in pfeats_ac and pfeats_ac[_k] is not None:
+                signal.payload = dict(signal.payload or {})
+                signal.payload[_k] = pfeats_ac[_k]
         if plan is not None:
             result = await self.base.coordinator.run(
                 signal, enhanced_context, plan=plan

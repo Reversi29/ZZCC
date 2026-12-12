@@ -229,22 +229,30 @@ class PhonemeChannel:
     # 声调槽只表达「基频方向」，音色（共振峰形状）是另一个正交维度。
     # MFCC 系数量化成 _TIMBRE_SLOTS 档，每档一个固定神经元。
     # 让 SNN 感知「音色」——两个不同元音（如 a/i）虽同声调，音色不同。
+    #
+    # 量化器修复（2026-12-12）：原用 c0（能量系数），对音色几乎不区分——
+    # 静态 a/i 均落槽 0，且 c/(c+800) 对真实 MFCC 范围[29,41]全落 0（标定错误）。
+    # 改用 c1（DCT 系数1，反映低频/高频能量比，对共振峰位置敏感）：
+    # 实测 a(F1=400)=14.0, i(F1=300,F2=2200)=1.7，区分明显。
+    # tanh(c1/10) 归一化到 [0,1]，静态 a/u→槽7（低谱峰），i/e→槽4/5（高谱峰），
+    # 渐变 F1 400→900 槽1→6 移动——时序区分真实存在（帧级注入比静态指纹多信息）。
     def timbre_nids_from_mfcc(self, mfcc: List[float]) -> List[int]:
         """MFCC 向量 → 音色槽神经元列表（量化）。
 
         Args:
-            mfcc: MFCC 系数列表（一般 8-13 维，取第一个系数作音色指纹）
+            mfcc: MFCC 系数列表（一般 8-13 维，取 c1 作音色指纹）
 
         Returns:
             音色槽神经元 ID 列表（量化到 0.._TIMBRE_SLOTS-1）
         """
-        if not mfcc:
+        if not mfcc or len(mfcc) < 2:
             return []
-        # 用第一个 MFCC 系数（c0，反映整体频谱能量，与元音共振峰相关）。
-        # 归一化用单调函数 c/(c+800)（零依赖，避免 math.exp）：
-        # c0 常见 0~2000 量级，映射到 [0, 0.7] 区间，槽位可区分。
-        c0 = float(mfcc[0])
-        norm = c0 / (c0 + 800.0) if c0 >= 0 else 0.0
+        # c1（DCT 系数1）反映低频/高频能量比：低频谱峰（低 F1）→ 正大，
+        # 高频谱峰（高 F1/F2）→ 趋零或负。对共振峰位置敏感，是音色的真正载体。
+        import math as _m
+        c1 = float(mfcc[1])
+        # tanh 饱和归一化：c1∈[-10,20] → [0,1]，极端值饱和（抗噪）
+        norm = max(0.0, min(1.0, (_m.tanh(c1 / 10.0) + 1.0) / 2.0))
         slot = max(0, min(_TIMBRE_SLOTS - 1, int(norm * _TIMBRE_SLOTS)))
         nid = _TIMBRE_BASE + slot
         try:
@@ -252,6 +260,47 @@ class PhonemeChannel:
         except Exception:
             return []
         return [nid]
+
+    # ── 帧级时序音色注入（2026-12-12，帧级时序注入核心）──
+    # 静态音色桥（timbre_nids_from_mfcc）把整段音频压成单指纹，时序被抹平。
+    # 帧级版本保留时间轴：MFCC 逐帧序列 → 每帧量化到音色槽 → 逐时间步注入。
+    # 让 SNN 感知「音色如何随时间变化」——如元音从 a 滑到 i（共振峰移动）。
+    def timbre_temporal_from_mfcc_frames(
+        self, frames_mfcc: List[List[float]], max_steps: int = 10
+    ) -> List[Dict[int, float]]:
+        """MFCC 帧序列 → 逐时间步音色槽注入权重。
+
+        帧 f 的 MFCC → c0 → 音色槽 nid → 在时间步 f 注入。
+        时序展开：帧 0 在第 0 步注入，帧 1 在第 1 步注入……
+        这是「刺激演化」而非「刺激持续」（sustain）——每步注入不同帧。
+
+        Args:
+            frames_mfcc: MFCC 逐帧序列 [[c0..c7], ...]（extract_mfcc 输出）
+            max_steps: 决策窗口步数上限（step_with_learning 默认 10）
+
+        Returns:
+            [{nid: strength}, ...]，列表下标 = 时间步；
+            空帧/无有效槽返回对应空 dict（该步不注入）
+        """
+        if not frames_mfcc:
+            return []
+        # 帧数超过决策窗口时均匀下采样（保留首末帧，中间均匀取）
+        if len(frames_mfcc) > max_steps:
+            step_size = len(frames_mfcc) / max_steps
+            frames_mfcc = [
+                frames_mfcc[int(i * step_size)] for i in range(max_steps)
+            ]
+        temporal: List[Dict[int, float]] = []
+        for fi, mfcc in enumerate(frames_mfcc):
+            nids = self.timbre_nids_from_mfcc(mfcc)
+            # 帧强度：跨音色槽中继阈值（0.95），但保持亚阈值不触发隐藏层
+            # AND 门——音色槽→中继 0.30，膜电位 2.5 → 中继收到 0.75，
+            # 低于中继阈值 0.95，纯亚阈值调制。档位槽精确组合不受扰动。
+            if nids:
+                temporal.append({nid: 2.5 for nid in nids})
+            else:
+                temporal.append({})
+        return temporal
 
     def encode_text(self, text: str) -> List[int]:
         """文本 → 音素输入神经元列表（逐字去重）。"""

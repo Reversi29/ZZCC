@@ -22,7 +22,7 @@ from collections import defaultdict
 import heapq
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 
 
 # ─── 神经元类型 ───────────────────────────────────────────────
@@ -1997,6 +1997,7 @@ class SNN:
         expected_decision: Optional[int] = None,
         weights: Optional[Dict[int, float]] = None,
         sustain_weights: Optional[Dict[int, float]] = None,
+        temporal_weights: Optional[List[Dict[int, float]]] = None,
     ) -> tuple[dict[int, bool], bool, dict[int, int]]:
         """融合推理+微学习的单步计算。
 
@@ -2017,6 +2018,12 @@ class SNN:
                 感觉输入在生物中是持续存在的（刺激持续→感受器持续放电），
                 一次性注入会让强度在传播后立即衰减——速率编码要求每步重新注入。
                 仅连续通道神经元（200/201 等）应被持续注入，档位槽保持一次性。
+            temporal_weights: 帧级时序注入 [{step: {nid: strength}}, ...]。
+                列表下标 = 时间步（step 0 注入第一帧），每步注入该帧的神经元强度。
+                与 sustain_weights 的语义区别：sustain 每步重复注入同一组（速率编码，
+                刺激持续）；temporal 每步注入**不同**帧（时序展开，刺激演化）。
+                用于声学帧序列（MFCC 逐帧音色槽）——让 SNN 感知时间轴上的音色变化。
+                默认 None = 零行为变化（纯增量，不破坏既有推理路径）。
 
         Returns:
             (outputs, boundary_detected, window_fires)
@@ -2067,6 +2074,12 @@ class SNN:
             # 但只在第一拍之后注入（首拍已有 inject_weighted），避免双倍叠加
             if sustain_weights and step > 0:
                 self.inject_weighted(sustain_weights)
+            # 帧级时序注入：每步注入对应时间帧的神经元强度。
+            # 帧序列 = 声学 MFCC 逐帧音色槽激活，时序展开而非重复。
+            # step 越界（帧数 < 步数）时该步不注入（末帧后刺激已结束，
+            # 符合真实声学——音持续有限，帧跑完即停）。
+            if temporal_weights and 0 <= step < len(temporal_weights):
+                self.inject_weighted(temporal_weights[step])
             outputs = self.step()
             active = self.get_active_neurons()
             # 先累积窗口放电集，再记录帧——这样每帧能带上「截至本步的窗口累计」。

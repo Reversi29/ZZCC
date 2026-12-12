@@ -572,6 +572,9 @@ class SNNRegion:
         同类型信号可通过 payload 特征区分(如 approval_pending 小额→flag / 大额→escalate)。
         """
         neurons: List[int] = []
+        # 帧级时序注入重置：每信号开始清空，仅当本信号含 MFCC 帧序列时
+        # 由 audio_mfcc 分支重新填充（避免上次推理的时序权重泄漏到本次）。
+        self._last_timbre_temporal = None
         sig_type = (signal.type or "").lower()
         nid = _SIGNAL_TO_NEURON.get(sig_type)
         if nid is not None:
@@ -666,11 +669,29 @@ class SNNRegion:
                     payload = signal.payload or {}
                     amfcc = payload.get("audio_mfcc")
                     if amfcc and self._has_phoneme():
-                        timbre_nids = self._phoneme_ch.timbre_nids_from_mfcc(
-                            amfcc)
-                        for nid in timbre_nids:
-                            if nid not in neurons:
-                                neurons.append(nid)
+                        if isinstance(amfcc, list) and amfcc and isinstance(
+                                amfcc[0], (list, tuple)):
+                            # 帧序列 [[c0..c7], ...] → 逐时间步时序注入。
+                            # 静态指纹（list[float]）才走一次性注入。
+                            # 时序维度：保留「音色如何随时间变化」（如 a→i 滑动）。
+                            temporal = self._phoneme_ch.timbre_temporal_from_mfcc_frames(
+                                amfcc)
+                            self._last_timbre_temporal = temporal
+                            # 首帧音色槽也做一次静态注入，保证窗口早期有音色信号
+                            # （避免时序注入全部落在 step>0、首拍无音色）。
+                            first_nids = self._phoneme_ch.timbre_nids_from_mfcc(
+                                amfcc[0])
+                            for nid in first_nids:
+                                if nid not in neurons:
+                                    neurons.append(nid)
+                        else:
+                            # 静态指纹（平均 MFCC，list[float]）→ 一次性注入
+                            self._last_timbre_temporal = None
+                            timbre_nids = self._phoneme_ch.timbre_nids_from_mfcc(
+                                amfcc)
+                            for nid in timbre_nids:
+                                if nid not in neurons:
+                                    neurons.append(nid)
                 except Exception:
                     pass
                 # ── 音素语义域统计学习(多模态共现) ──
@@ -2237,6 +2258,7 @@ class SNNRegion:
                 sustain_weights = {**sustain_weights, **tonic_weights}
             outputs, boundary_detected, window_fires, activity_trace = self.snn.step_with_learning(
                 input_neurons, strength, weights=cont_weights, sustain_weights=sustain_weights or None
+                , temporal_weights=getattr(self, "_last_timbre_temporal", None)
             )
 
             # 活动流：最近一次推理的逐帧放电序列（供流式消费/反刍）

@@ -54,3 +54,24 @@ def test_infer_modality_and_timestep():
     r = p.perceive({"text": "hello"})
     assert r.modality == "text_stream"
     assert r.timestep == 0.5  # 文本最疏
+
+
+def test_infer_modality_audio_key_priority_over_frames():
+    """回归测试：audio 键必须优先于 frames 键。
+
+    2026-12-12 帧级时序注入发现：frames 是通用帧容器（视频帧/音频窗
+    都用），若 frames 排在 audio 之前，frames 键承载的音频 payload 会被
+    误判 video_stream，致声学特征全丢。infer_modality 已把音频专属键
+    （audio/audio_url/speech/wav）提到 frames 之前——此测试锁定该顺序。
+    """
+    from services.brain.perception import Perception
+    p = Perception()
+    # frames 键 + audio 键同时存在：audio 胜出
+    r = p.perceive({"frames": ["f1", "f2"], "audio": "xxx"})
+    assert r.modality == "audio_stream"
+    # 纯 audio 键（无 frames）：audio_stream
+    r = p.perceive({"audio": "xxx"})
+    assert r.modality == "audio_stream"
+    # 纯 frames 键（无音频键）：video_stream（不可判定场景，非 bug）
+    r = p.perceive({"frames": ["f1", "f2"]})
+    assert r.modality == "video_stream"

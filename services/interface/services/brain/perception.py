@@ -468,7 +468,8 @@ class Perception:
                     if modality == "audio_stream":
                         try:
                             from services.brain.acoustic import (load_pcm, extract_f0,
-                                                                tone_contour_signature)
+                                                                tone_contour_signature,
+                                                                extract_mfcc)
                             samples, sr = load_pcm(path)
                             f0 = extract_f0(samples, sr)
                             fr.features["audio_f0_track"] = [
@@ -476,6 +477,14 @@ class Perception:
                             fr.features["audio_f0_voiced"] = float(
                                 sum(1 for x in f0 if x[1] > 0.0) / max(1, len(f0)))
                             fr.features["audio_tone"] = tone_contour_signature(f0)
+                            # ── 帧级音色（2026-12-12 帧级时序注入）──
+                            # MFCC 逐帧序列 → audio_mfcc（list[list[float]]）。
+                            # 静态指纹（mfcc_average）会抹平时序——帧序列才是
+                            # 时序注入的载体：每帧量化到音色槽（1080+），
+                            # 逐时间步注入，让 SNN 感知音色如何随时间变化。
+                            mfcc_frames = extract_mfcc(samples, sr)
+                            if mfcc_frames:
+                                fr.features["audio_mfcc"] = mfcc_frames
                         except Exception:
                             pass  # F0 提取失败不影响其他特征
                 except Exception:
@@ -504,6 +513,18 @@ class Perception:
             import re as _re
             parts = [p.strip() for p in _re.split(r'[，。；\n,.!?]', raw) if p.strip()]
             return parts or [raw]
+        # ── 音频帧（2026-12-12 帧级时序注入前置缺口修复）──
+        # 此前 audio_stream 的 payload 用 audio/audio_url/speech/wav 键
+        # 传音频路径时，这里会返回空字符串（只查 frames/segments/stream），
+        # 导致 _perceive_modal_frame 拿不到音频路径，acoustic.py 的
+        # F0/MFCC 提取永远进不了帧分支——语音输入的时序维度彻底断掉。
+        # 修复：音频键单帧拆分，让音频路径能进帧分支。
+        # 注意：路径必须以 / 或 ./ 开头（_perceive_modal_frame 的路径检查），
+        # 相对路径不带前缀不会被识别（既有设计，非本次引入）。
+        for key in ("audio", "audio_url", "speech", "wav"):
+            v = payload.get(key)
+            if isinstance(v, str) and v.strip():
+                return [v.strip()]
         # 其他流/事件：单帧
         raw = " ".join(str(payload.get(k, "")) for k in
                         ("text", "question", "message", "description", "title"))
