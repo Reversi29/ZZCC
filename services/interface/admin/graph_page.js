@@ -297,9 +297,13 @@ function initGraphCanvas(nodes, links) {
   canvas.style.width = W + 'px';
 
   // 用自适应后的画布高度重算分层布局
-  const pos = (topology === 'star')
+  // 力导向迭代按规模自适应：300 节点 × 300 轮实测 1s；
+  // 节点更多时 O(n²) 全对斥力会冻结（1592 节点 × 300 轮 ≈ 16s），
+  // 降迭代到 80（300 节点 ≈ 264ms）并在大网络直接切分层布局。
+  const layoutIters = nodes.length > 400 ? 80 : (nodes.length > 200 ? 120 : 200);
+  const pos = (topology === 'star' || nodes.length > 800)
     ? computeLayeredLayout(nodes, links, W, layoutH)
-    : computeGraphLayout(nodes, links, W, H, 300);
+    : computeGraphLayout(nodes, links, W, H, layoutIters);
 
   // 邻接表(hover 高亮用)
   const neighbors = {};

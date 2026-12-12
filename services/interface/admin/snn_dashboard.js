@@ -237,8 +237,13 @@ function drawTopology(graph) {
   const nodes = graph.nodes || [];
   const edges = graph.edges || [];
 
-  // 布局：步长驱动的力导向（边距离反映传播步长）
-  const layout = layoutNodesByStep(nodes, edges, W, H);
+  // 布局：节点规模分派。力导向 O(n²) 全对斥力在大网络下卡死——
+  // N=520 → 1.8s, N=1592 → 16.3s（实测 2026-12-12）。
+  // 生产网络持续增殖（12-10: 520 神经元 → 12-12: 1592 神经元），
+  // 必须按规模切到 O(n) 网格布局，否则页面渲染冻结。
+  const layout = nodes.length > 600
+    ? layoutNodesGrid(nodes, W, H)
+    : layoutNodesByStep(nodes, edges, W, H);
 
   ctx.clearRect(0, 0, W, H);
   ctx.fillStyle = '#0d1117';
@@ -357,6 +362,79 @@ function toggleTopoTable(kind) {
 }
 
 // 按类型分层布局
+// ── 网格布局（O(n)，大网络专用） ──────────────
+// 力导向 O(n²) 全对斥力在 N>600 时冻结（N=1592 实测 16.3s），
+// 网格布局按类型分列、列内网格展开，1ms 内完成且无重叠。
+//
+// 注意：不能照搬 layoutNodes 的 `groups[type] ? type : 'hidden'` 首判。
+// layoutNodes 预置了 5 个空数组（空数组是 truthy）故能正常工作；
+// 这里 groups 从 {} 动态建，首次见到的 type 恒不存在于 groups，
+// 所有节点都会 fallback 到 hidden 单列（2026-12-12 实测 bug：
+// 1592 节点 x 坐标仅 486/500/514 三个值）。
+// 生产节点类型来自 NeuronType 枚举：input/exc/inh/mod/output，
+// 按真实值分组，未知类型归入 'other' 列。
+function layoutNodesGrid(nodes, W, H) {
+  const layout = {};
+  const groups = {};
+  for (const n of nodes) {
+    const type = n.neuron_type || n.type || 'other';
+    (groups[type] = groups[type] || []).push(n);
+  }
+  // 分列顺序：信号流方向（输入 → 兴奋计算 → 抑制 → 调节 → 输出），其余排后
+  const order = ['input', 'exc', 'inh', 'mod', 'output'];
+  const present = order.filter(k => groups[k] && groups[k].length)
+    .concat(Object.keys(groups).filter(k => order.indexOf(k) < 0));
+  if (!present.length) return layout;
+
+  const pad = 30;              // 画布内边距
+  const gapY = 11;            // 行间距
+  const usableH = H - pad * 2;
+  const rowsPerCol = Math.max(1, Math.round(usableH / (10 + gapY)));
+  const nodeR = 5;            // 节点半径
+  const minColW = nodeR * 2 + 4; // 最小列宽（节点直径+余量）
+
+  // 按类型分列：每个类型至少 minColW，宽度按节点数占比分配（大类型
+  // 给更多水平空间，否则 1095 个 exc 挤在 231px 里列距仅 3px 连成一片）。
+  const totalWeight = present.reduce((s, t) => s + Math.max(1, groups[t].length), 0);
+  const usableW = W - pad * 2;
+
+  // 预计算各类型宽度（先需求后收敛），避免累计超画布
+  const widths = present.map(t => {
+    const arr = groups[t];
+    const subCols = Math.max(1, Math.ceil(arr.length / rowsPerCol));
+    const needW = subCols * (nodeR * 2 + 2);
+    const w = Math.max(minColW, usableW * Math.max(1, arr.length) / totalWeight);
+    return { t, subCols, w: Math.max(w, needW) };
+  });
+  // 总宽超出画布时按比例缩放（保证右边界不越界）
+  const totalW = widths.reduce((s, x) => s + x.w, 0);
+  if (totalW > usableW && totalW > 0) {
+    const scale = usableW / totalW;
+    for (const x of widths) x.w *= scale;
+  }
+
+  // 累计 x 基准
+  let cursor = 0;
+  const xBases = widths.map(x => { const b = cursor; cursor += x.w; return b; });
+
+  widths.forEach((item, ci) => {
+    const arr = groups[item.t];
+    const subCols = item.subCols;
+    const subW = item.w / subCols;
+    const xBase = pad + xBases[ci];
+
+    arr.forEach((n, i) => {
+      const row = i % rowsPerCol;
+      const col = Math.floor(i / rowsPerCol);
+      layout[n.id] = {
+        x: xBase + col * subW + subW / 2,
+        y: pad + row * (10 + gapY),
+      };
+    });
+  });
+  return layout;
+}
+
 function layoutNodes(nodes, W, H) {
   const layout = {};
   const groups = { input: [], hidden: [], output: [], relay: [], inhibitory: [] };
