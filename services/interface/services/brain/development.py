@@ -496,7 +496,7 @@ class DevelopmentDriver:
                 self._stats["zone_explored"].get(zone_name, 0) + zone_new
 
         # v2: 步长演化（发育边按协同放电演化步长，非全 1）
-        if self.p["step_evolve_enabled"] and created > 0:
+        if self.p["step_evolve_enabled"]:
             evolved = self._evolve_steps(time)
             self._stats["step_evolve_events"] += evolved
 
@@ -758,13 +758,12 @@ class DevelopmentDriver:
         return created
 
     def _evolve_steps(self, time: int) -> int:
-        """发育边步长演化（v2：接入发育路径）。
+        """发育边步长演化（v3：连续时延判据 + 全网络覆盖）。
 
-        每轮确定性地演化若干条边（按 step_evolve_rate 比例取边，
-        非纯随机门控——避免随机序列不合适时永不演化）。
-        演化方向按协同放电相关性/权重启发：
-        - 强相关（目标跟随源放电或权重高）→ 缩短步长（路径快）
-        - 弱相关 → 加长步长（路径慢）
+        v3（2026-12-14 用户「步长绝大多数都是1，说明时间感知有问题」）：
+        - 候选区从动态区(40-199)扩到全部非核心边（概念区 220+ 也参与）
+        - 判据从二值化 weight>=0.4 改为实测放电时延（连续值）
+        - 不再受 `created > 0` 耦合（结构饱和时仍演化）
         """
         evolved = 0
         t = time if time > 0 else self.snn.time
@@ -774,7 +773,17 @@ class DevelopmentDriver:
         candidates = []
         for src in list(self.snn.out_edges.keys()):
             for tgt, conn in list(self.snn.out_edges[src].items()):
-                if not (_DEV_START <= src <= _DEV_END and _DEV_START <= tgt <= _DEV_END):
+                # v3（2026-12-14 用户「步长绝大多数都是1，说明时间感知有问题」）：
+                # 候选区从动态区(40-199)扩到全部非核心边。原逻辑概念区(220+，
+                # 生产 7468 边占 72%)完全不参与演化，全网步长分布只有动态区
+                # 2737 边能演，却坍缩到 {1: 10262, 8: 83} 两端。
+                # 核心区(<40，固定拓扑)冻结；专用槽 200-219 也冻结（感受/中继固定），
+                # 概念区 220+ 参与演化。
+                if src < _CORE_OUTPUTS[0] or tgt < _CORE_OUTPUTS[0]:
+                    continue
+                if src < _CONCEPT_START and src >= 200 and src < 220:
+                    continue
+                if tgt < _CONCEPT_START and tgt >= 200 and tgt < 220:
                     continue
                 if conn.weight < self.p["keep_weight"]:
                     continue
@@ -783,39 +792,59 @@ class DevelopmentDriver:
                 candidates.append((src, tgt, conn))
         if not candidates:
             return 0
-        # 确定性取边：按比例取（至少 1 条）
-        # 排序优先“可演化”边（new_step != conn.step），避免取到权重最高
-        # 但已是下界（step=1 且 strong → 缩短到 1 不变）的边导致永不演化。
-        def _can_evolve(e):
-            _, _, conn = e
-            correlated = conn.weight >= 0.4
-            new_step = max(self.p["step_min"], conn.step - 1) if correlated else min(self.p["step_max"], conn.step + 1)
-            return new_step != conn.step
-        candidates.sort(key=lambda e: (not _can_evolve(e), -e[2].weight))
-        n_evolve = max(1, int(len(candidates) * self.p["step_evolve_rate"]))
-        for src, tgt, conn in candidates[:n_evolve]:
-            # 演化方向：放电相关性优先，无放电用权重启发
+
+        # v3：连续时延判据替代二值化。原判据 `conn.weight >= 0.4` 把 83 条
+        # 权重 0.38-0.40 的边全判为「弱相关」，一路加到 step_max=8——双端坍缩
+        # 的直接原因。现按「目标相对源的实测放电时延」定目标步长：时延 d 的
+        # 边目标步长就是 d，无放电证据的边保持当前步长不动。
+        MIN_LAG, MAX_LAG = self.p["step_min"], self.p["step_max"]
+
+        def _weight_target(w):
+            """权重 → 目标步长粗映射（无放电证据时的回退判据）。
+
+            权重高 = 强协同 = 路径应快 = 时延短（step 小）。
+            映射区间收到 6（生产实测放电时延中位数最大 6），避免弱边走到
+            step_max=8 的极端值。
+            """
+            keep = self.p["keep_weight"]
+            span = max(0.01, 1.0 - keep)
+            norm = max(0.0, min(1.0, (w - keep) / span))
+            cap = min(MAX_LAG, 6)
+            return max(MIN_LAG, int(round(cap - norm * (cap - MIN_LAG))))
+
+        def _lag_target(src, tgt, conn):
+            """实测放电时延 → 目标步长；无证据回退到权重映射（永不 None）。
+
+            有证据时优先实测时延（连续值，抗离群取中位）；无证据的边（长期
+            不参与激活的弱连接）用权重粗映射，保证步长分布不被二值化到两端。
+            """
             src_hist = recent_fire.get(src, [])
             tgt_hist = recent_fire.get(tgt, [])
-            if tgt_hist:
-                correlated = False
-                for st in src_hist:
-                    for tt in tgt_hist:
-                        if 0 < tt - st <= conn.step + 2:
-                            correlated = True
-                            break
-                    if correlated:
-                        break
+            if src_hist and tgt_hist:
+                lags = [tt - st for st in src_hist for tt in tgt_hist if 0 < tt - st]
+                if lags:
+                    lags.sort()
+                    med = lags[len(lags) // 2]
+                    return max(MIN_LAG, min(MAX_LAG, med))
+            return _weight_target(conn.weight)
+
+        # 确定性取边：优先「有放电证据且步长不匹配」的边（可演化），
+        # 避免取到无证据边导致空转。按权重降序保证确定性。
+        scored = []
+        for src, tgt, conn in candidates:
+            ts = _lag_target(src, tgt, conn)
+            if ts != conn.step:
+                scored.append((0, ts, -conn.weight, src, tgt, conn))
             else:
-                correlated = conn.weight >= 0.4
-            if correlated:
-                new_step = max(self.p["step_min"], conn.step - 1)
-            else:
-                new_step = min(self.p["step_max"], conn.step + 1)
-            if new_step != conn.step:
-                self.snn.set_step(src, tgt, new_step)
-                self._step_change_time[(src, tgt)] = t
-                evolved += 1
+                scored.append((1, ts, -conn.weight, src, tgt, conn))
+        scored.sort(key=lambda e: (e[0], e[2], e[3], e[4]))
+        n_evolve = max(1, int(len(candidates) * self.p["step_evolve_rate"]))
+        for _pri, ts, _w, src, tgt, conn in scored[:n_evolve]:
+            if ts == conn.step:
+                continue
+            self.snn.set_step(src, tgt, ts)
+            self._step_change_time[(src, tgt)] = t
+            evolved += 1
         return evolved
 
     def _build_guide_map(self, dev_neurons: List[int]) -> Dict[int, Optional[str]]:

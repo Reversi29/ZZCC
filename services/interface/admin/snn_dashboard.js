@@ -314,27 +314,51 @@ function drawTopology(graph) {
   topoView.edges = edges;
   let layout = null;
   let fromCache = false;
-  // 2026-12-14 用户「拓扑图布局呈圆形」：改用同心圆径向布局（O(n) 确定性），
-  // 不再走力导向（Barnes-Hut 虽已亚秒级，但 1694 节点世界尺寸 3980×4320，
-  // fit zoom 仅 0.09——鸟瞰下节点糊成色带）。径向布局世界半径约 460，
-  // fit zoom 提升到 ~0.6，鸟瞰即可辨认节点。
-  layout = layoutRadial(nodes);
-  fromCache = false;
+  // 2026-12-14 用户「拓扑图不要分层这么明显，边的长度按实际步长来」：
+  // 恢复力导向布局（边长∝step，见 layoutForce 的 ideal = BASE + step*STEP_SCALE），
+  // 看连通团簇空间结构。径向布局分层明显、边长不反映 step，已弃用。
+  // 但力导向世界尺寸大、fit zoom 低——缩小斥力/弹簧让节点聚拢，世界半径可控。
+  const fr = layoutForce(nodes, edges);
+  layout = fr.pos || fr;
+  fromCache = fr.fromCache || false;
   topoView.layout = layout;
   topoView.layoutFromCache = fromCache;
+  // 调试/验证钩子：暴露只读布局快照给 CDP（验证边长∝step 用，不干扰渲染）
+  window.__topoSnapshot = () => ({
+    nodeCount: Object.keys(topoView.layout || {}).length,
+    edgeCount: (topoView.edges || []).length,
+    layoutFromCache: topoView.layoutFromCache,
+    zoom: topoView.zoom,
+    worldW: topoView.worldW,
+    worldH: topoView.worldH,
+    avgLenByStep: (() => {
+      const byStep = {};
+      for (const e of (topoView.edges || [])) {
+        const a = topoView.layout[e.source], b = topoView.layout[e.target];
+        if (!a || !b) continue;
+        const L = Math.hypot(b.x - a.x, b.y - a.y);
+        const s = e.step ?? 1;
+        if (!byStep[s]) byStep[s] = { sum: 0, n: 0 };
+        byStep[s].sum += L; byStep[s].n++;
+      }
+      const out = {};
+      for (const s in byStep) out[s] = Math.round(byStep[s].sum / byStep[s].n);
+      return out;
+    })(),
+  });
   if (topoView.layout) {
-    // 世界包围盒（径向布局以原点为中心，对称）
-    let maxR = 0;
+    // 世界包围盒（力导向：min/max 遍历）
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
     for (const id in topoView.layout) {
       const p = topoView.layout[id];
-      const rr = Math.sqrt(p.x * p.x + p.y * p.y);
-      if (rr > maxR) maxR = rr;
+      if (p.x < minX) minX = p.x;
+      if (p.x > maxX) maxX = p.x;
+      if (p.y < minY) minY = p.y;
+      if (p.y > maxY) maxY = p.y;
     }
-    const minX = -maxR, minY = -maxR, maxX = maxR, maxY = maxR;
     topoView.worldW = Math.max(100, maxX - minX + 80);
     topoView.worldH = Math.max(100, maxY - minY + 80);
-    // 初始视图：缩放到刚好装下整个网络（鸟瞰）。径向布局对称居中，
-    // 世界包围盒约 2×maxR 见方，fit zoom 明显高于力导向（节点清晰）。
+    // 初始视图：缩放到刚好装下整个网络（鸟瞰）。
     const fitZoom = Math.min(
       W / (maxX - minX + 80),
       H / (maxY - minY + 80),
@@ -346,7 +370,6 @@ function drawTopology(graph) {
       const z = parseFloat(zp);
       if (z > 0) topoView.zoom = Math.min(6, Math.max(0.25, z));
     }
-    // 径向布局中心在原点，居中偏移
     topoView.viewX = minX - 20;
     topoView.viewY = minY - 20;
   }
@@ -1036,12 +1059,14 @@ function layoutForce(nodes, edges) {
   const ITERS = useIncremental ? 30 : 60;   // 增量轮次少
   const BASE = 40;
   const STEP_SCALE = 22;
-  // 斥力不宜过大：2600 时节点被完全摊平、失去拓扑结构（2026-12-13 实测
-  // 视觉呈均匀散点而非簇状聚拢）。800 + 弹簧 0.05 + 向心 0.004：
-  // 连边节点被拉到理想长度附近聚成簇，不连边节点才保持间距。
-  const REPULSION = 1400;
-  const SPRING_K = 0.04;   // 弹簧常数（斥力升高时同步降弹簧，防摊平）
-  const GRAVITY = 0.004;   // 向心引力（防节点飘到边界，聚拢簇状）
+  // 2026-12-14 用户「边的长度按实际步长来，看到团簇空间结构」：
+  // 参数扫描实测（1694 节点/10382 边）：REP=200/SPRING=0.35/GRAVITY=0.01
+  // idealErr=19.1（最小）、fitZoom=0.638、世界 603×704。
+  // 边长贴合 ideal=BASE+step*STEP_SCALE，团簇清晰、fitZoom 可辨认节点。
+  // 旧参数 REP=1400/SPR=0.04 斥力主导导致节点摊平、边长不贴 step。
+  const REPULSION = 200;
+  const SPRING_K = 0.35;   // 弹簧常数（抬高让边长贴合 ideal，团簇清晰）
+  const GRAVITY = 0.01;    // 向心引力（防节点飘到边界，聚拢簇状）
   const THETA = 0.85;      // Barnes-Hut 开角（越小越准、越慢）
   const MAX_STEP = 12;
 

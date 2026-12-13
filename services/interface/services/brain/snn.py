@@ -470,8 +470,9 @@ class SNN:
         self._pending_events.clear()
         self.time = 0
         self._inhibitory_inputs.clear()
-        # 清空激活历史
+        # 清空激活历史（_recent_fire 同步清，防跨推理泄漏，v3）
         self._fire_history.clear()
+        self._recent_fire.clear()
 
     def set_persistence(self, decay: Optional[float] = None,
                         refractory: Optional[int] = None) -> dict:
@@ -652,6 +653,18 @@ class SNN:
         if self.enable_hebbian:
             self._hebbian_update(t, fired_this_step)
 
+        # 4a. 最近放电历史（无条件记录，v3）
+        # _recent_fire 原只在 _structural_plasticity_update 内填充（受
+        # enable_structural_plasticity 门控）。生产推理时该开关为 False →
+        # _recent_fire 恒空 → 步长演化（development_tick 的 _evolve_steps
+        # 依赖放电时延）找不到证据 → step 永不演化（全 1）。
+        # 现无条件记录，且必须在 _structural_plasticity_update **之前**——
+        # 否则演化函数读到的历史不含本步放电（时延判据永远缺最新一拍）。
+        for n_id in fired_this_step:
+            self._recent_fire[n_id].append(t)
+            if len(self._recent_fire[n_id]) > self.history_window:
+                self._recent_fire[n_id].pop(0)
+
         # 4b. 结构可塑性(生长/修剪/步长演化,默认关闭,需显式启用)
         self._structural_plasticity_update(t, fired_this_step)
 
@@ -669,6 +682,7 @@ class SNN:
             self._fire_history[n_id].append(t)
             if len(self._fire_history[n_id]) > self.history_window:
                 self._fire_history[n_id].pop(0)
+        # _recent_fire 已在 4a 步（结构可塑性之前）记录，此处不重复。
 
         return self.get_outputs()
 
@@ -807,10 +821,8 @@ class SNN:
         if not self.enable_structural_plasticity:
             return
 
-        # 记录最近放电历史
-        for nid in fired_now:
-            self._recent_fire[nid].append(t)
-        # 裁剪历史窗口
+        # 最近放电历史已由 step() 主循环无条件记录（v3，2026-12-14），
+        # 此处不再重复 append。裁剪逻辑保留（结构可塑性启用时窗口对齐）。
         cutoff = t - self.history_window
         for nid in list(self._recent_fire.keys()):
             hist = self._recent_fire[nid]
@@ -836,35 +848,33 @@ class SNN:
                     self.disconnect(src, tgt)
                     continue
 
-                # 步长演化:按源/目标最近放电相关性
+                # 步长演化 v3（2026-12-14 用户「步长绝大多数都是1，说明时间感知有问题」）：
+                # 判据从「目标在源放电后 step+2 窗口内跟随 → 缩短，否则加长」
+                # 二值化改为「实测放电时延 → 目标步长」连续判据。
+                # 原判据对无放电证据的边一律加长（weight>=0.4 边界附近全被顶到
+                # step_max），导致双端坍缩 {1: 10262, 8: 83}。
                 src_hist = self._recent_fire.get(src, [])
                 tgt_hist = self._recent_fire.get(tgt, [])
-                # 目标无放电则连接无激活证据,不改步长
+                # 目标无放电则连接无激活证据，不改步长（与原判据一致）。
+                # 源无放电、目标有放电 → 无跟随证据 → 下方走「加长」分支。
                 if not tgt_hist:
                     continue
                 # 演化速率:固定速率或协同活跃度动态速率(二选一)
-                # 固定模式:step_evolve_rate 低→慢演化(保守), 高→快演化(激进)
-                # 动态模式:活跃边(有协同放电历史)演化快,惰性边保持惰性
                 evolve_rate = self._step_evolve_rate_for(src, tgt, conn.step)
                 if evolve_rate <= 0 or random.random() > evolve_rate:
                     continue
                 # 冷却期:同一边刚演化过,短期不再动(防止来回震荡)
                 if t - self._step_change_time.get((src, tgt), -10**6) < self.step_evolve_cooldown:
                     continue
-                # 相关性:目标在源放电后 step+2 窗口内跟随 → 正相关
-                correlated = False
-                for st in src_hist:
-                    for tt in tgt_hist:
-                        if 0 < tt - st <= conn.step + 2:
-                            correlated = True
-                            break
-                    if correlated:
-                        break
-                if correlated:
-                    # 强相关 → 缩短步长(路径更快)
-                    new_step = max(self.step_min, conn.step - 1)
+                # 实测时延：目标相对源的放电时延，取中位（抗离群），钳到 [step_min, step_max]
+                lags = [tt - st for st in src_hist for tt in tgt_hist if 0 < tt - st]
+                if lags:
+                    lags.sort()
+                    med = lags[len(lags) // 2]
+                    new_step = max(self.step_min, min(self.step_max, med))
                 else:
-                    # 弱相关(源未放电或不同步) → 加长步长(路径变慢)
+                    # 无跟随证据（源放电后目标未跟随 / 源未放电）→ 加长
+                    # 时延路径变慢，与原判据「弱相关加长」语义一致。
                     new_step = min(self.step_max, conn.step + 1)
                 if new_step != conn.step:
                     self.set_step(src, tgt, new_step)
@@ -1628,6 +1638,7 @@ class SNN:
         self._pending_events.clear()
         self._inhibitory_inputs.clear()
         self._fire_history.clear()
+        self._recent_fire.clear()
         # 不清空 time,让学习计数器继续累积
 
     # ── EWC (Elastic Weight Consolidation) ────────────────────
