@@ -292,28 +292,26 @@ async def _snn_express(engine, text: str, concepts: Dict[str, float],
     )
     result = await engine.reason(signal, [], None)
 
-    # 取 SNN 表达：优先 chat_reply（SNN 真正的"说话"= lexeme 语块），
-    # 再兜底其他回复类 action。注意顺序：不能先匹配 type="chat"
-    # （那是"SNN 脉冲神经网络推理"占位，非真实表达）——必须精确匹配
-    # chat_reply 的 params.reply_text，那才是 SNN 用 lexeme 说的话。
+    # 取 SNN 表达：只有带 params.lexeme_id 的 chat_reply 才是 SNN 真正的
+    # "说话"（= lexeme 语块，_attach_lexeme_reply 产出）。
+    # 2026-12-14 用户截图为证：LLM 脑区（reasoning.py）也产 chat_reply，
+    # 但 params 无 lexeme_id（仅 reply_text/reason）——若不加校验，SNN 没
+    # 选中语块时会拿走 LLM 的流畅文本冒充 SNN 表达，造成"SNN 突然流利"
+    # 的假象，且反馈回灌的是 LLM 的话（训练信号失真）。
     reply = None
     lexeme_id = None
     for act in (getattr(result, "actions", None) or []):
         if str(getattr(act, "type", "")) == "chat_reply":
             a_params = getattr(act, "params", None) or {}
-            reply = a_params.get("reply_text") or str(getattr(act, "reason", "") or "")
-            lexeme_id = a_params.get("lexeme_id")
-            break
-    if not reply:
-        # 无 chat_reply：找长 reason 的回复类 action 作兜底
-        for act in (getattr(result, "actions", None) or []):
-            a_type = str(getattr(act, "type", "")).lower()
-            a_reason = str(getattr(act, "reason", None) or "")
-            if ("reply" in a_type or "chat" in a_type) and len(a_reason) > 5:
-                reply = a_reason
+            # 只认带 lexeme_id 的（SNN 语块）；LLM 脑区产的 chat_reply 无
+            # lexeme_id，跳过（不冒充 SNN 表达）。
+            if a_params.get("lexeme_id"):
+                reply = a_params.get("reply_text") or str(getattr(act, "reason", "") or "")
+                lexeme_id = a_params.get("lexeme_id")
                 break
     if not reply:
-        # 兜底：用决策名（牙牙学语——表达可能很简单）
+        # 无 SNN 语块：牙牙学语。用决策名表达（真实暴露 SNN 不会说/没拿稳），
+        # 不拿 LLM 文本冒充。注意 decision 是结果决策名，非 LLM 生成。
         decision = getattr(result, "decision", None) or "unknown"
         conf = getattr(result, "confidence", 0.0)
         reply = f"我判断这是【{decision}】（置信度 {conf:.2f}）"
