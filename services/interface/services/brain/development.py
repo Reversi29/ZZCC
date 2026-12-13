@@ -530,17 +530,25 @@ class DevelopmentDriver:
         return False
 
     def _dev_zones(self) -> Dict[str, List[int]]:
-        """动态区分功能区神经元列表（基于增殖跟踪，不依赖 neuron_type）。"""
+        """动态区分功能区神经元列表（基于物理存在，不依赖 neuron_type）。
+
+        2026-12-13 修复：原用 _proliferated_ids（重启后为空，不持久化）
+        判断 40-199 动态区 → input/output 恒为 0，动态区永远无法探索
+        （结构可塑性停滞根因之一）。改为物理存在 + 未回收判断，与
+        status() 的 physical_dev 一致（诚实反映重启后状态）。
+        """
         zones: Dict[str, List[int]] = {"input": [], "output": [], "concept": []}
+        recycled = getattr(self.snn, "_recycled", set())
         for nid in range(_DEV_START, _DEV_END + 1):
-            if nid in self._proliferated_ids:
-                if nid <= _DEV_INPUT_END:
-                    zones["input"].append(nid)
-                else:
-                    zones["output"].append(nid)
-        # 概念区：神经元存在且非默认
+            if nid >= self.snn.num_neurons or nid in recycled:
+                continue
+            if nid <= _DEV_INPUT_END:
+                zones["input"].append(nid)
+            else:
+                zones["output"].append(nid)
+        # 概念区：物理存在 + 未回收
         for n in self.snn.neurons:
-            if n.id >= _CONCEPT_START and n.neuron_type.value != "unused":
+            if n.id >= _CONCEPT_START and n.id not in recycled:
                 zones["concept"].append(n.id)
         return zones
 
@@ -683,10 +691,16 @@ class DevelopmentDriver:
         - concept→ 自身概念区 + 核心输出（语义→决策）
         """
         targets = []
-        # 用增殖跟踪 + 概念区存在判断（不依赖 neuron_type）
-        existing_ids = set(self._proliferated_ids)
+        # 用物理存在 + 概念区存在判断（不依赖 neuron_type）
+        # 2026-12-13 修复：_proliferated_ids 重启后为空（不持久化），
+        # 导致动态区（40-199）目标池缺失 → input/output 探索无目标。
+        existing_ids = set()
+        recycled = getattr(self.snn, "_recycled", set())
+        for nid in range(_DEV_START, _DEV_END + 1):
+            if nid < self.snn.num_neurons and nid not in recycled:
+                existing_ids.add(nid)
         for n in self.snn.neurons:
-            if n.id >= _CONCEPT_START and n.neuron_type.value != "unused":
+            if n.id >= _CONCEPT_START and n.id not in recycled:
                 existing_ids.add(n.id)
         if zone_name == "input":
             # 自身输入区 + 感知 → 动作/语义
