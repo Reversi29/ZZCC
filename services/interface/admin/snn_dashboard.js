@@ -458,37 +458,47 @@ function renderTopology() {
   }
   topoView.visible = visibleNodes.length;
 
-  // 边：只画两端都可见的。按 zoom 分级——鸟瞰时全画 9243 条边会糊成一片，
-  // 放大后才需要细节。旧实现硬上限 800 条（生产 9414 边仅画 8.6%，
-  // 拓扑信息严重损失）。cap 5000：高 zoom 下细节边仍充足。
-  // 鸟瞰阈值 0.30：力导向布局（2026-12-13）下 fit 首屏 zoom≈0.45，
-  // 用户希望鸟瞰即看到边（边是力导向的核心信息——节点距离反映步长）。
-  // 旧网格布局 0.55 阈值是为「鸟瞰看阵列结构」；力导向改为 0.30，
-  // 鸟瞰画边、放大画细节。中景（0.30-0.8）仍只画短程 step<=3 边。
-  const edgeCap = Math.min(topoView.edges.length, 5000);
-  for (let i = 0; i < edgeCap; i++) {
-    const e = topoView.edges[i];
+  // 边渲染（2026-12-13 用户「边也画出来」）
+  // 旧实现两个硬伤：
+  //  1. weight 有负值（抑制边，生产实测最低 -2.0），alpha = 0.08 + w*0.1
+  //     算出负数 → canvas rgba 负 alpha 无效 → 抑制边直接不显示。
+  //  2. edgeCap=5000 只画前 5000 条（生产 9782 边），拓扑信息损失近半。
+  // step 分布实测 step=1 占 99.0%（9685/9782），分级跳过几乎无用，已去掉。
+  // 现全画 + 按 |weight| 设不透明度 + 兴奋/抑制分色 + 线宽按 zoom 补偿。
+  let edgeDrawn = 0;
+  for (const e of topoView.edges) {
     const a = layout[e.source];
     const b = layout[e.target];
     if (!a || !b) continue;
     if (!visibleIds.has(e.source) || !visibleIds.has(e.target)) continue;
-    const step = e.step ?? e.delay ?? 1;
-    // 鸟瞰（zoom<0.30）不画边；中景（0.30-0.8）只画短程连接 step<=3
-    if (z < 0.30 || (z < 0.8 && step > 3)) continue;
     const pa = toScreen(a), pb = toScreen(b);
-    const w = e.weight || 0.5;
-    const alpha = Math.min(0.45, 0.08 + w * 0.1);
+    const w = e.weight || 0;
+    const step = e.step ?? e.delay ?? 1;
     const stepT = Math.min(1, (step - 1) / 7);
-    const r = Math.round(139 + stepT * (248 - 139));
-    const g = Math.round(148 - stepT * (148 - 100));
-    const b2 = Math.round(158 - stepT * (158 - 80));
+    // 兴奋边（w>0）蓝灰，抑制边（w<0）亮紫红——负权重必须用 Math.abs，
+    // 否则 alpha 为负、canvas 不画（实测抑制边全丢）。
+    // 抑制边仅 36 条（0.4%），用更饱和紫红 + 更粗线，让它们在灰蓝海洋中
+    // 突出可见（用户 2026-12-13「边也画出来」需能看到抑制连接）。
+    const mag = Math.abs(w);
+    const alpha = w < 0 ? 0.75 : Math.min(0.62, 0.16 + mag * 0.18);
+    const r = w < 0 ? 240 : Math.round(139 + stepT * (248 - 139));
+    const g = w < 0 ? 70 : Math.round(148 - stepT * (148 - 100));
+    const b2 = w < 0 ? 210 : Math.round(158 - stepT * (158 - 80));
     ctx.strokeStyle = `rgba(${r}, ${g}, ${b2}, ${alpha})`;
-    ctx.lineWidth = (0.6 + stepT * 1.4) * Math.max(0.4, Math.min(1.2, z));
+    // 线宽随 zoom 补偿：鸟瞰加粗（否则 0.24px 在缩放下不可见），
+    // 放大时保持细线避免糊。抑制边额外 +0.8 加粗。
+    let lw = Math.max(0.5, Math.min(2.2, (0.5 + stepT * 0.6) / Math.max(0.6, z) * 1.3));
+    if (w < 0) lw = Math.min(3.0, lw + 0.8);
+    ctx.lineWidth = lw;
     ctx.beginPath();
     ctx.moveTo(pa.x, pa.y);
     ctx.lineTo(pb.x, pb.y);
     ctx.stroke();
+    edgeDrawn++;
   }
+  ctx.lineWidth = 0.6;
+  topoView.edgeDrawn = edgeDrawn;
+  topoView.edgeTotal = topoView.edges.length;
   ctx.lineWidth = 0.6;
 
   // 节点
@@ -544,7 +554,7 @@ function renderTopology() {
 function updateTopoHud() {
   const el = document.getElementById('topo-hud');
   if (!el) return;
-  el.textContent = `视口 ${topoView.visible}/${topoView.nodes.length} 节点 · 缩放 ${(topoView.zoom * 100).toFixed(0)}%` +
+  el.textContent = `视口 ${topoView.visible}/${topoView.nodes.length} 节点 · 边 ${topoView.edgeDrawn ?? 0}/${topoView.edgeTotal ?? topoView.edges.length} · 缩放 ${(topoView.zoom * 100).toFixed(0)}%` +
     (topoView.layoutFromCache ? ' · 缓存' : ' · 力导向');
 }
 
@@ -985,8 +995,8 @@ function layoutForce(nodes, edges) {
   // 斥力不宜过大：2600 时节点被完全摊平、失去拓扑结构（2026-12-13 实测
   // 视觉呈均匀散点而非簇状聚拢）。800 + 弹簧 0.05 + 向心 0.004：
   // 连边节点被拉到理想长度附近聚成簇，不连边节点才保持间距。
-  const REPULSION = 800;
-  const SPRING_K = 0.05;   // 弹簧常数
+  const REPULSION = 1400;
+  const SPRING_K = 0.04;   // 弹簧常数（斥力升高时同步降弹簧，防摊平）
   const GRAVITY = 0.004;   // 向心引力（防节点飘到边界，聚拢簇状）
   const THETA = 0.85;      // Barnes-Hut 开角（越小越准、越慢）
   const MAX_STEP = 12;
