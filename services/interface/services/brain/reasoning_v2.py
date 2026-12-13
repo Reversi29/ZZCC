@@ -20,7 +20,7 @@ from typing import Any, Dict, List, Optional
 
 from models.brain import CognitionResult, NeuralSignal
 from services.brain.perception import Perception, PerceptionResult
-from services.brain.sentience import SentienceNet, SentimentState, SentienceDrivenBudget
+from services.brain.sentience import SentienceNet, SentimentState, SentienceDrivenBudget, _lexeme_enabled
 from services.brain.cognitive_coder import CognitiveCoder, ConceptVector
 from services.brain.reasoning import ReasoningEngine
 
@@ -179,11 +179,27 @@ class ReasoningEngineV2:
         try:
             _intent_now = enhanced_context.get("intent", "")
             if _intent_now in ("chitchat", "chat", "dialogue", "conversation"):
+                from services.brain.compute_budget import RegionBudget as _RB
+                # 修复 2026-12-14：plan is None 分支此前只设 {"llm": ...} 单键，
+                # 丢失 snn/rule/semantic 等脑区预算 → coordinator 拿不到 SNN
+                # 预算 → “所有脑区均无结论”。应基于完整 chitchat 预算表，
+                # 仅把 llm 置 0，其余脑区预算保留（SNN 3000ms 激活）。
                 if plan is None:
-                    from services.brain.compute_budget import RegionBudget as _RB
-                    plan = {"llm": _RB(time_ms=0, tokens=0, allowed=False)}
+                    try:
+                        # 用 v1 意图预算作基底（chitchat 含 snn=3000/rule/semantic）
+                        base_plan = self.base.compute_budget.allocate(
+                            self.base._classify_signal(signal))
+                        plan = dict(base_plan) if isinstance(base_plan, dict) else {}
+                    except Exception:
+                        plan = {}
+                    # 无论基底是否成功，确保 llm 关断 + snn 激活（语块层启用时）
+                    plan.setdefault("llm", _RB(time_ms=0, tokens=0, allowed=False))
+                    plan["llm"] = _RB(time_ms=0, tokens=0, allowed=False)
+                    # SNN 是闲聊唯一回复来源（语块层启用时），确保激活
+                    if _lexeme_enabled():
+                        plan.setdefault("snn", _RB(time_ms=3000, tokens=0))
+                        plan["snn"] = _RB(time_ms=3000, tokens=0)
                 elif isinstance(plan, dict) and "llm" in plan:
-                    from services.brain.compute_budget import RegionBudget as _RB
                     plan["llm"] = _RB(time_ms=0, tokens=0, allowed=False)
         except Exception as e:
             logger.warning("v2: disable llm for chitchat failed: %s", str(e))
