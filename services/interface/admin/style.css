@@ -333,24 +333,29 @@ canvas#snn-graph { display: block; width: 100%; height: 500px; max-width: 100%; 
   border-radius: 2px;
   display: inline-block;
 }
+/* min-width:0 + grid auto-fill 换行：
+   2026-12-13 用户反馈「都堆在一行」。原先 flex nowrap + width:100% + overflow-x:auto
+   只有一行，1592 个色块横滚条很长。改 grid auto-fill 按容器宽度自动换行，
+   max-height 限高后纵向滚动，行列两个方向都可浏览。
+   固定列宽 12px（非 1fr 均分），格子大小恒定，行数 = ceil(N / 每行列数)。
+   auto-fill 天然不溢出（不产生 scrollWidth > clientWidth 的隐性溢出）。 */
 .neuron-strip {
-  display: flex;
-  overflow-x: auto;
-  overflow-y: hidden;
-  width: 100%;   /* 锁死到父容器宽度，19104px 内容靠自身滚动条浏览 */
+  display: grid;
+  grid-template-columns: repeat(auto-fill, 12px);
+  gap: 2px;
   padding: 6px 0;
   border: 1px solid var(--border);
   border-radius: 6px;
   background: #0d1117;
+  max-height: 300px;
+  overflow-x: hidden;
+  overflow-y: auto;
   scrollbar-width: thin;
   cursor: grab;
 }
 .neuron-strip:active { cursor: grabbing; }
 .nsl-cell {
-  flex: 0 0 auto;
-  width: 10px;
-  height: 10px;
-  margin-right: 2px;
+  height: 12px;
   border-radius: 2px;
   opacity: 0.9;
 }

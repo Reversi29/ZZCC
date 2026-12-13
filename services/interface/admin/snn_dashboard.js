@@ -176,13 +176,12 @@ function drawSnn(container, status, graph, decisions) {
         <canvas id="snn-graph" width="1400" height="500"></canvas>
       </div>
 
-      <!-- 神经元彩色阵列（横向，2026-12-12 用户要求）：
-           全部神经元按 id 升序排成横向阵列，容器横向滚动条当拖拽条。
-           1592 个节点 × 12px 步长 = 19104px，容器宽 1400px，
-           滚动条拇指宽度≈7%——拖拽即浏览神经元，无需虚拟化。 -->
+      <!-- 神经元彩色阵列（网格换行，2026-12-13 用户要求「不要都堆在一行，多来几行」）：
+           全部神经元按 id 升序排成 grid 色块，按容器宽度自动换行，max-height:300px 后纵向滚动。
+           1592 节点在 447px 容器 → 每行 ≈31 格 → ≈52 行，纵向滚动条浏览。 -->
       <div class="neuron-strip-wrap">
         <div class="neuron-strip-hdr">
-          <span>神经元阵列（按 ID 升序，横向拖拽浏览）</span>
+          <span>神经元阵列（按 ID 升序，网格换行纵向浏览）</span>
           <span class="neuron-strip-legend">
             <span class="nsl-item"><span class="nsl-dot" style="background:#58a6ff"></span>input</span>
             <span class="nsl-item"><span class="nsl-dot" style="background:#3fb950"></span>exc</span>
@@ -349,9 +348,10 @@ function drawTopology(graph) {
 }
 
 // 神经元彩色阵列（横向）
-// 全部神经元按 id 升序排成一行色块，容器横向滚动条当浏览。
-// 1592 节点 → 12px 步长 → 19104px，容器 1400px，thumb≈7%。
-// 每块 10px 方块 + 2px gap = 12px；active（fire_count>0）块描白边。
+// 全部神经元按 id 升序排成网格色块，按容器宽度自动换行（2026-12-13 用户反馈
+// 「不要都堆在一行，多来几行」）。grid auto-fill 12px 固定列宽 + 2px gap，
+// max-height:300px 后纵向滚动。1592 节点在 447px 容器 → 每行 ≈31 格 → ≈52 行。
+// active（fire_count>0）块描白边。
 function renderNeuronStrip() {
   const strip = document.getElementById('neuron-strip');
   if (!strip) return;
@@ -383,14 +383,18 @@ function renderNeuronStrip() {
   stripState.visible = stripState.nodes.length;
   const hud = document.getElementById('neuron-strip-hud');
   if (hud) {
-    hud.textContent = `${stripState.nodes.length} 神经元 · 横向滚动浏览（${stripState.nodes.filter(n => n.fire_count > 0).length} 活跃）`;
+    // 每行格数 = auto-fill 实际列数：(可用宽 + gap) / (格宽 + gap)，最后无 gap 故加回 2px。
+    // padding:6px 0 左右为 0，故可用宽 = clientWidth。438px → (438+2)/14 = 31 列。
+    const cols = Math.max(1, Math.floor((strip.clientWidth + 2) / 14));
+    const rows = Math.ceil(stripState.nodes.length / cols);
+    hud.textContent = `${stripState.nodes.length} 神经元 · 网格 ${rows} 行 × ${cols} 列（${stripState.nodes.filter(n => n.fire_count > 0).length} 活跃，纵向滚动浏览）`;
   }
 
-  // 滚动条作为拖拽条：滚到某个位置显示对应 ID 区间（原生滚动条已可拖，无需额外 JS）
+  // 纵向滚动条作为拖拽条：滚到某个位置显示对应 ID 区间（原生滚动条已可拖，无需额外 JS）
   strip.addEventListener('scroll', () => {
     const bar = document.getElementById('neuron-scroll-pos');
     if (bar) {
-      const ratio = strip.scrollLeft / Math.max(1, strip.scrollWidth - strip.clientWidth);
+      const ratio = strip.scrollTop / Math.max(1, strip.scrollHeight - strip.clientHeight);
       bar.textContent = `≈ID ${Math.round(ratio * stripState.nodes.length)}`;
     }
   }, { passive: true });
