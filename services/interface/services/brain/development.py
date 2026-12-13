@@ -538,7 +538,18 @@ class DevelopmentDriver:
             targets = self._zone_targets("concept")
 
         # 随机起点 + 预算内尝试（避免低 ID 集中）
-        random.shuffle(neurons)
+        # 2026-12-13 概念区死端优先：概念区已增殖到 1374 神经元（生产），
+        # 死端（度0）348 个全部在 id≥301。随机洗牌会让死端排在队列后段，
+        # attempts 上限（budget*30=360）触发提前 break → 死端永远轮不到。
+        # 死端优先：度0 神经元排前面，每轮先给它们连边，直接解除死端。
+        if zone_name == "concept" and len(neurons) > 100:
+            dead = [n for n in neurons if not self.snn.out_edges.get(n) and not self._has_incoming(n)]
+            rest = [n for n in neurons if n not in set(dead)]
+            random.shuffle(dead)
+            random.shuffle(rest)
+            neurons = dead + rest
+        else:
+            random.shuffle(neurons)
         attempts = 0
         for src in neurons:
             if created >= budget:
@@ -566,6 +577,13 @@ class DevelopmentDriver:
                 break
         return created
 
+    def _has_incoming(self, nid: int) -> bool:
+        """是否有入边（其他神经元指向它）。O(E) 扫描，仅概念区大网络时用。"""
+        for s in self.snn.out_edges:
+            if nid in self.snn.out_edges[s]:
+                return True
+        return False
+
     def _same_zone(self, a: int, b: int) -> bool:
         """两个神经元是否同功能区。"""
         za = self._zone_of(a)
@@ -580,6 +598,19 @@ class DevelopmentDriver:
         if nid >= _CONCEPT_START:
             return "concept"
         return None
+
+    def _concept_targets(self) -> List[int]:
+        """概念区探索目标池：所有实际存在的概念神经元（非 unused）。
+
+        2026-12-13 修复：旧写死 _CONCEPT_START ~ _CONCEPT_START+40（220-259），
+        但概念区已增殖到 1374 神经元（生产实测），id ≥260 的 1334 个概念
+        神经元从未进入发育探索 → 348 个度0 死端（全部在 301-1559 范围）。
+        """
+        existing = []
+        for n in self.snn.neurons:
+            if n.id >= _CONCEPT_START and n.neuron_type.value != "unused":
+                existing.append(n.id)
+        return existing
 
     def _zone_targets(self, zone_name: str) -> List[int]:
         """功能区可连目标池（功能链方向）。
@@ -600,15 +631,15 @@ class DevelopmentDriver:
             # 自身输入区 + 感知 → 动作/语义
             targets.extend([i for i in range(_DEV_START, _DEV_INPUT_END + 1) if i in existing_ids])
             targets.extend([i for i in range(_DEV_OUTPUT_START, _DEV_OUTPUT_END + 1) if i in existing_ids])
-            targets.extend([i for i in range(_CONCEPT_START, min(_CONCEPT_START + 40, self.snn.num_neurons)) if i in existing_ids])
+            targets.extend(self._concept_targets())
         elif zone_name == "output":
             # 自身输出区 + 动作 → 决策（核心输出 32-37）
             targets.extend([i for i in range(_DEV_OUTPUT_START, _DEV_OUTPUT_END + 1) if i in existing_ids])
             targets.extend([c for c in _CORE_OUTPUTS if c < self.snn.num_neurons])
-            targets.extend([i for i in range(_CONCEPT_START, min(_CONCEPT_START + 40, self.snn.num_neurons)) if i in existing_ids])
+            targets.extend(self._concept_targets())
         else:  # concept
             # 自身概念区 + 语义 → 决策
-            targets.extend([i for i in range(_CONCEPT_START, min(_CONCEPT_START + 40, self.snn.num_neurons)) if i in existing_ids])
+            targets.extend(self._concept_targets())
             targets.extend([c for c in _CORE_OUTPUTS if c < self.snn.num_neurons])
         # 去重
         return list(dict.fromkeys(targets))
@@ -640,7 +671,7 @@ class DevelopmentDriver:
                         break  # 每输出神经元至少连一个核心输出
             # 若核心输出不可达，连概念区
             if created and not self.snn.out_edges.get(out_nid):
-                concept_ids = [i for i in range(_CONCEPT_START, min(_CONCEPT_START + 40, self.snn.num_neurons))]
+                concept_ids = self._concept_targets()
                 if concept_ids:
                     c = random.choice(concept_ids)
                     w = random.uniform(self.p["explore_weight_min"], self.p["explore_weight_max"])
