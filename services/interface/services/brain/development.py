@@ -484,6 +484,9 @@ class DevelopmentDriver:
             logger.info(
                 f"development: explored {created} synapses (total {self._stats['explored_edges']}, "
                 f"zones={self._stats['zone_explored']})")
+        # 探索后失效入边缓存（新边已加入，下次 tick 需重新构建）
+        if hasattr(self, "_all_targets_cache"):
+            del self._all_targets_cache
         return created
 
     def _count_dev_edges(self) -> int:
@@ -571,6 +574,10 @@ class DevelopmentDriver:
                 if self.snn.connect(src, tgt, weight=w, step=self.p["explore_step"]):
                     created += 1
                     self._stats["explored_edges"] += 1
+                    # 2026-12-13 死端优先修复：每个 src 最多连 1 条边。
+                    # 否则第一个死端会消耗全部 budget（12 条），337 个
+                    # 死端需 337 轮才轮完。break 让 budget 覆盖更多死端。
+                    break
                 if created >= budget or attempts > budget * 30:
                     break
             if attempts > budget * 30:
@@ -578,11 +585,19 @@ class DevelopmentDriver:
         return created
 
     def _has_incoming(self, nid: int) -> bool:
-        """是否有入边（其他神经元指向它）。O(E) 扫描，仅概念区大网络时用。"""
-        for s in self.snn.out_edges:
-            if nid in self.snn.out_edges[s]:
-                return True
-        return False
+        """是否有入边（其他神经元指向它）。
+
+        2026-12-13 优化：首次调用时一次扫描所有 out_edges 构建目标集合
+        （O(E) 一次），后续 O(1) 查询。避免生产 1374 概念神经元 ×
+        9800 边 = 1300 万次/tick 的重复扫描。
+        """
+        targets_set = getattr(self, "_all_targets_cache", None)
+        if targets_set is None:
+            targets_set = set()
+            for src in self.snn.out_edges:
+                targets_set.update(self.snn.out_edges[src].keys())
+            self._all_targets_cache = targets_set
+        return nid in targets_set
 
     def _same_zone(self, a: int, b: int) -> bool:
         """两个神经元是否同功能区。"""
