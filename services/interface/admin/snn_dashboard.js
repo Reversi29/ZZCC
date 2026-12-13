@@ -381,7 +381,7 @@ function drawTopology(graph) {
 
 // 神经元彩色阵列（横向）
 // 全部神经元按 id 升序排成网格色块，按容器宽度自动换行（2026-12-13 用户反馈
-// 「不要都堆在一行，多来几行」）。grid auto-fill 12px 固定列宽 + 2px gap，
+// 「不要都堆在一行，多来几行」）。grid auto-fill 8px 固定列宽 + 2px gap，
 // max-height:300px 后纵向滚动。1592 节点在 447px 容器 → 每行 ≈31 格 → ≈52 行。
 // active（fire_count>0）块描白边。
 function renderNeuronStrip() {
@@ -416,8 +416,9 @@ function renderNeuronStrip() {
   const hud = document.getElementById('neuron-strip-hud');
   if (hud) {
     // 每行格数 = auto-fill 实际列数：(可用宽 + gap) / (格宽 + gap)，最后无 gap 故加回 2px。
-    // padding:6px 0 左右为 0，故可用宽 = clientWidth。438px → (438+2)/14 = 31 列。
-    const cols = Math.max(1, Math.floor((strip.clientWidth + 2) / 14));
+    // padding:6px 0 左右为 0，故可用宽 = clientWidth。
+    // 2026-12-14 格子 12px→8px（用户「再调小一点」），步距 14→10：438px → (438+2)/10 = 44 列。
+    const cols = Math.max(1, Math.floor((strip.clientWidth + 2) / 10));
     const rows = Math.ceil(stripState.nodes.length / cols);
     hud.textContent = `${stripState.nodes.length} 神经元 · 网格 ${rows} 行 × ${cols} 列（${stripState.nodes.filter(n => n.fire_count > 0).length} 活跃，纵向滚动浏览）`;
   }

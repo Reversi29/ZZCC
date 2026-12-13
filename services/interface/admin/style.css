@@ -337,11 +337,12 @@ canvas#snn-graph { display: block; width: 100%; height: 500px; max-width: 100%; 
    2026-12-13 用户反馈「都堆在一行」。原先 flex nowrap + width:100% + overflow-x:auto
    只有一行，1592 个色块横滚条很长。改 grid auto-fill 按容器宽度自动换行，
    max-height 限高后纵向滚动，行列两个方向都可浏览。
-   固定列宽 12px（非 1fr 均分），格子大小恒定，行数 = ceil(N / 每行列数)。
+   固定列宽 8px（非 1fr 均分），格子大小恒定，行数 = ceil(N / 每行列数)。
+   2026-12-14 用户「每个小方块再调小一点」：12px→8px，438px 容器列数 31→45。
    auto-fill 天然不溢出（不产生 scrollWidth > clientWidth 的隐性溢出）。 */
 .neuron-strip {
   display: grid;
-  grid-template-columns: repeat(auto-fill, 12px);
+  grid-template-columns: repeat(auto-fill, 8px);
   gap: 2px;
   padding: 6px 0;
   border: 1px solid var(--border);
@@ -355,11 +356,12 @@ canvas#snn-graph { display: block; width: 100%; height: 500px; max-width: 100%; 
 }
 .neuron-strip:active { cursor: grabbing; }
 .nsl-cell {
-  height: 12px;
-  border-radius: 2px;
+  height: 8px;
+  border-radius: 1px;
   opacity: 0.9;
 }
-.nsl-active { outline: 1px solid rgba(255, 255, 255, 0.8); }
+/* 8px 小格子的活跃描边用内阴影（outline 1px 在 8px 上吃掉 12.5%，太粗） */
+.nsl-active { box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.85); }
 .neuron-strip-hud {
   font-size: 11px;
   color: var(--text-dim);
