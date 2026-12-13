@@ -110,6 +110,10 @@ body {
 .main {
   margin-left: var(--sidebar-w);
   flex: 1;
+  /* min-width:0 必须：flex 项默认 min-width:auto，神经元条 19104px 内容会
+     把 .main 撑到 19210px，canvas width:100% 跟随膨胀（2026-12-13 CDP 实测
+     #app=785 但 #content=19210），缓冲区 471px 被拉伸 → 节点糊成色带。 */
+  min-width: 0;
   display: flex;
   flex-direction: column;
 }
@@ -265,7 +269,14 @@ tr:hover td { background: rgba(88, 166, 255, 0.04); }
   overflow: hidden;
   position: relative;
 }
-canvas#snn-graph { display: block; width: 100%; height: 500px; }
+canvas#snn-graph { display: block; width: 100%; height: 500px; max-width: 100%; }
+/* .panel/.content/.grid 常是 grid/flex 项，同样需 min-width:0 才不会被内部
+   超宽内容（19104px 神经元条）撑开。缺 min-width:0 时 #content 被撑到
+   19210px，canvas width:100% 跟随膨胀（2026-12-13 CDP 实测）。 */
+.panel { min-width: 0; }
+.content { min-width: 0; }
+.grid { min-width: 0; }
+#content { min-width: 0; }
 
 /* 拓扑工具栏（HUD + 重置） */
 .topo-toolbar {
@@ -294,12 +305,18 @@ canvas#snn-graph { display: block; width: 100%; height: 500px; }
 .topo-reset:hover { background: rgba(88, 166, 255, 0.1); }
 
 /* ── 神经元彩色阵列（横向滚动） ── */
+/* min-width:0 关键：grid/flex 项默认 min-width:auto（不收缩到内容宽度以下），
+   1592 个 nsl-cell 的 19104px 内容会把父链一路撑到 19210px，
+   canvas width:100% 跟随膨胀 → 缓冲区 471px 被拉伸显示 → 节点糊成色带。
+   2026-12-13 CDP 实测：#app=785 但 #content=19210。 */
 .neuron-strip-wrap {
   margin-top: 12px;
   background: var(--bg);
   border: 1px solid var(--border);
   border-radius: 8px;
   padding: 8px 10px;
+  min-width: 0;
+  overflow: hidden;
 }
 .neuron-strip-hdr {
   display: flex;
@@ -319,6 +336,8 @@ canvas#snn-graph { display: block; width: 100%; height: 500px; }
 .neuron-strip {
   display: flex;
   overflow-x: auto;
+  overflow-y: hidden;
+  width: 100%;   /* 锁死到父容器宽度，19104px 内容靠自身滚动条浏览 */
   padding: 6px 0;
   border: 1px solid var(--border);
   border-radius: 6px;

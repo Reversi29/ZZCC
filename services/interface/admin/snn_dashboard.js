@@ -290,8 +290,20 @@ function drawTopology(graph) {
   const canvas = document.getElementById('snn-graph');
   if (!canvas) return;
   topoGraphCache = graph;
-  const ctx = canvas.getContext('2d');
-  const W = canvas.width, H = canvas.height;
+
+  // canvas 属性尺寸必须匹配 CSS 显示尺寸（× devicePixelRatio）。
+  // CSS 是 `width:100%; height:500px`：若属性写死 1400×500，浏览器会把
+  // 1400 宽的绘制缓冲区压缩到容器实际宽度（视口 800 时约 600px）显示，
+  // 布局按 1400 计算 → 节点横向间距减半、糊成色带（2026-12-13 实测）。
+  // 正确做法：属性 = 显示尺寸 × dpr，绘制用设备像素，显示时缩放回 CSS 尺寸。
+  const rect = canvas.getBoundingClientRect();
+  const dpr = window.devicePixelRatio || 1;
+  const W = Math.max(300, Math.round(rect.width * dpr));
+  const H = Math.max(200, Math.round(rect.height * dpr));
+  if (canvas.width !== W || canvas.height !== H) {
+    canvas.width = W;
+    canvas.height = H;
+  }
 
   const nodes = graph.nodes || [];
   const edges = graph.edges || [];
@@ -312,14 +324,21 @@ function drawTopology(graph) {
     }
     topoView.worldW = Math.max(100, maxX - minX + 80);
     topoView.worldH = Math.max(100, maxY - minY + 80);
-    // 初始视图：缩放到刚好装下整个网络（鸟瞰），用户滚轮放大细看。
-    // 世界 1048×819，画布缓冲区 1400×500 → zoom ≈ 0.55，节点半径 5×0.55≈3px，
-    // 可辨轮廓。zoom=1 时只能看到 60% 的世界高度（2026-12-12 实测）。
+    // 初始视图：缩放到刚好装下整个网络（鸟瞰）。fit zoom = 容器显示尺寸 ÷
+    // 世界尺寸——小屏幕/窄容器下 fit 偏低（39% 实测），节点半径 5×0.39≈2px
+    // 会糊成色带，用户需滚轮放大看节点。这是数据密度 vs 屏幕尺寸的
+    // 本质限制，非布局 bug。
     const fitZoom = Math.min(
       W / (maxX - minX + 80),
       H / (maxY - minY + 80),
     );
     topoView.zoom = Math.max(0.25, Math.min(1.5, fitZoom * 0.95)); // 留 5% 余量
+    // ?zoom=N 调试入口：直接设定初始缩放（看节点清晰度用）
+    const zp = new URLSearchParams(location.search).get('zoom');
+    if (zp) {
+      const z = parseFloat(zp);
+      if (z > 0) topoView.zoom = Math.min(6, Math.max(0.25, z));
+    }
     topoView.viewX = minX - 20;
     topoView.viewY = minY - 20;
   }
@@ -560,17 +579,42 @@ function initTopoInteraction() {
   const reset = document.getElementById('topo-reset');
   if (reset) {
     reset.addEventListener('click', () => {
-      topoView.zoom = 1;
-      // 回到世界原点
-      let minX = Infinity, minY = Infinity;
+      // 回到 fit 视图（鸟瞰全览）
+      const canvas = document.getElementById('snn-graph');
+      const rect = canvas ? canvas.getBoundingClientRect() : null;
+      const dpr = window.devicePixelRatio || 1;
+      const W = rect ? Math.max(300, Math.round(rect.width * dpr)) : 1400;
+      const H = rect ? Math.max(200, Math.round(rect.height * dpr)) : 500;
+      let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
       for (const id in topoView.layout) {
         const p = topoView.layout[id];
         if (p.x < minX) minX = p.x;
         if (p.y < minY) minY = p.y;
+        if (p.x > maxX) maxX = p.x;
+        if (p.y > maxY) maxY = p.y;
       }
+      const fitZoom = Math.min(W / (maxX - minX + 80), H / (maxY - minY + 80));
+      topoView.zoom = Math.max(0.25, Math.min(1.5, fitZoom * 0.95));
       topoView.viewX = minX - 20;
       topoView.viewY = minY - 20;
       renderTopology();
+    });
+  }
+
+  // 窗口尺寸变化时重设 canvas 缓冲区尺寸并重渲染。
+  // CSS `width:100%` 随视口变化，缓冲区必须跟随，否则布局坐标系漂移。
+  if (!canvas._topoResizeInit) {
+    canvas._topoResizeInit = true;
+    let resizeTimer = null;
+    window.addEventListener('resize', () => {
+      if (resizeTimer) clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(() => {
+        const r = canvas.getBoundingClientRect();
+        const dpr = window.devicePixelRatio || 1;
+        canvas.width = Math.max(300, Math.round(r.width * dpr));
+        canvas.height = Math.max(200, Math.round(r.height * dpr));
+        renderTopology();
+      }, 120);
     });
   }
 }
