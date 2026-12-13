@@ -314,35 +314,27 @@ function drawTopology(graph) {
   topoView.edges = edges;
   let layout = null;
   let fromCache = false;
-  if (nodes.length <= 2500) {
-    const fr = layoutForce(nodes, edges);
-    layout = {};
-    for (const n of nodes) {
-      const p = fr.pos[n.id];
-      if (p) layout[n.id] = { x: p.x, y: p.y, type: n.neuron_type || n.type || 'other' };
-    }
-    fromCache = fr.fromCache;
-  } else {
-    layout = layoutNodesGrid(nodes, 0, 0);
-  }
+  // 2026-12-14 用户「拓扑图布局呈圆形」：改用同心圆径向布局（O(n) 确定性），
+  // 不再走力导向（Barnes-Hut 虽已亚秒级，但 1694 节点世界尺寸 3980×4320，
+  // fit zoom 仅 0.09——鸟瞰下节点糊成色带）。径向布局世界半径约 460，
+  // fit zoom 提升到 ~0.6，鸟瞰即可辨认节点。
+  layout = layoutRadial(nodes);
+  fromCache = false;
   topoView.layout = layout;
   topoView.layoutFromCache = fromCache;
   if (topoView.layout) {
-    // 世界包围盒
-    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    // 世界包围盒（径向布局以原点为中心，对称）
+    let maxR = 0;
     for (const id in topoView.layout) {
       const p = topoView.layout[id];
-      if (p.x < minX) minX = p.x;
-      if (p.x > maxX) maxX = p.x;
-      if (p.y < minY) minY = p.y;
-      if (p.y > maxY) maxY = p.y;
+      const rr = Math.sqrt(p.x * p.x + p.y * p.y);
+      if (rr > maxR) maxR = rr;
     }
+    const minX = -maxR, minY = -maxR, maxX = maxR, maxY = maxR;
     topoView.worldW = Math.max(100, maxX - minX + 80);
     topoView.worldH = Math.max(100, maxY - minY + 80);
-    // 初始视图：缩放到刚好装下整个网络（鸟瞰）。fit zoom = 容器显示尺寸 ÷
-    // 世界尺寸——小屏幕/窄容器下 fit 偏低（39% 实测），节点半径 5×0.39≈2px
-    // 会糊成色带，用户需滚轮放大看节点。这是数据密度 vs 屏幕尺寸的
-    // 本质限制，非布局 bug。
+    // 初始视图：缩放到刚好装下整个网络（鸟瞰）。径向布局对称居中，
+    // 世界包围盒约 2×maxR 见方，fit zoom 明显高于力导向（节点清晰）。
     const fitZoom = Math.min(
       W / (maxX - minX + 80),
       H / (maxY - minY + 80),
@@ -354,6 +346,7 @@ function drawTopology(graph) {
       const z = parseFloat(zp);
       if (z > 0) topoView.zoom = Math.min(6, Math.max(0.25, z));
     }
+    // 径向布局中心在原点，居中偏移
     topoView.viewX = minX - 20;
     topoView.viewY = minY - 20;
   }
@@ -750,6 +743,57 @@ function layoutNodesGrid(nodes, W, H) {
       };
     });
   });
+  return layout;
+}
+
+// ── 同心圆径向布局（2026-12-14 用户「拓扑图布局呈圆形」） ──
+// 节点按类型分带、从圆心向外填充同心圆环。
+// 类型带顺序（内→外）即信号流的反向：决策核心在内，感知外围在外。
+//   output(决策核心) → relay → mod → inh → exc → input(感知外围)
+// 优点：
+//   1. O(n) 确定性布局，无需力导向迭代（1694 节点 <5ms）。
+//   2. 世界半径仅约 460（力导向 3980×4320），fit zoom 从 0.09 提到 ~0.6，
+//      节点在鸟瞰下仍清晰可辨——圆形布局顺带解决「缩放太小糊成色带」。
+//   3. 类型分带：信号流方向一目了然（输入环 → 计算环 → 抑制环 → 输出核心）。
+function layoutRadial(nodes) {
+  const layout = {};
+  if (!nodes.length) return layout;
+  const SPACING = 15;   // 环向节点最小间距（世界坐标）
+  const RING_GAP = 13;  // 子环径向间距
+  const TYPE_GAP = 40;  // 类型带间距
+  const START_R = 20;   // 最内环半径（避免 r=0 所有点重叠）
+  // 类型带顺序（内→外），信号流反向：output 核心 → input 外围
+  const order = ['output', 'relay', 'mod', 'inh', 'exc', 'input'];
+  const groups = {};
+  for (const n of nodes) {
+    const t = n.neuron_type || n.type || 'other';
+    (groups[t] = groups[t] || []).push(n);
+  }
+  const ordered = order.filter(t => groups[t] && groups[t].length)
+    .concat(Object.keys(groups).filter(t => order.indexOf(t) < 0));
+  let r = START_R;
+  let phase = 0;
+  for (const t of ordered) {
+    const arr = groups[t];
+    let placed = 0;
+    while (placed < arr.length) {
+      const cap = Math.max(6, Math.round(2 * Math.PI * r / SPACING));
+      const slice = arr.slice(placed, placed + cap);
+      const count = slice.length;
+      slice.forEach((n, i) => {
+        const th = (2 * Math.PI * i) / count + phase;
+        layout[n.id] = {
+          x: r * Math.cos(th),
+          y: r * Math.sin(th),
+          type: t,
+        };
+      });
+      placed += count;
+      r += RING_GAP;
+      phase += 0.35; // 子环错开角度，避免节点径向对齐成直线
+    }
+    r += TYPE_GAP;
+  }
   return layout;
 }
 
