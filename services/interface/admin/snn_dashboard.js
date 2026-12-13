@@ -8,6 +8,34 @@ let snnState = null; // 最近一次 status+graph
 let topologyCanvas = null;
 let topoGraphCache = null; // 拓扑图数据缓存（供明细表渲染）
 
+// ── 拓扑视口（虚拟化渲染，2026-12-12 用户要求） ──
+// 生产网络 1592 神经元一次性全渲染会卡：节点全部压进 1000×420 画布
+// （1095 个 exc 挤在 625px 宽），既慢又不可读。
+// 改为：布局在【无限世界坐标】里算，画布只画【视口内 + 周边余量】的节点/边，
+// 拖拽平移视口、滚轮缩放——每次只渲染窗口及窗口周围的神经元。
+const topoView = {
+  layout: null,     // 世界坐标布局 {id: {x, y, type}}
+  nodes: [],
+  edges: [],
+  worldW: 100,
+  worldH: 100,
+  viewX: 0,        // 视口左上角（世界坐标）
+  viewY: 0,
+  zoom: 1,
+  dragging: false,
+  lastX: 0,
+  lastY: 0,
+  visible: 0,       // 当前视口内实际渲染的节点数
+};
+
+// 神经元彩色阵列（横向，配原生滚动条当扩展拖拽条）
+const stripState = {
+  nodes: [],       // 按 id 升序
+  visible: 0,
+  box: 10,         // 方块边长
+  gap: 2,
+};
+
 function loadECharts() {
   // ECharts 是全局变量，若未加载则动态引入
   if (typeof echarts !== 'undefined') return Promise.resolve();
@@ -141,7 +169,32 @@ function drawSnn(container, status, graph, decisions) {
         </div>
       </div>
       <div class="snn-canvas-wrap">
-        <canvas id="snn-graph" width="1000" height="420"></canvas>
+        <div class="topo-toolbar">
+          <span class="topo-hud" id="topo-hud">…</span>
+          <button class="topo-reset" id="topo-reset">重置视图</button>
+        </div>
+        <canvas id="snn-graph" width="1400" height="500"></canvas>
+      </div>
+
+      <!-- 神经元彩色阵列（横向，2026-12-12 用户要求）：
+           全部神经元按 id 升序排成横向阵列，容器横向滚动条当拖拽条。
+           1592 个节点 × 12px 步长 = 19104px，容器宽 1400px，
+           滚动条拇指宽度≈7%——拖拽即浏览神经元，无需虚拟化。 -->
+      <div class="neuron-strip-wrap">
+        <div class="neuron-strip-hdr">
+          <span>神经元阵列（按 ID 升序，横向拖拽浏览）</span>
+          <span class="neuron-strip-legend">
+            <span class="nsl-item"><span class="nsl-dot" style="background:#58a6ff"></span>input</span>
+            <span class="nsl-item"><span class="nsl-dot" style="background:#3fb950"></span>exc</span>
+            <span class="nsl-item"><span class="nsl-dot" style="background:#d29922"></span>inh</span>
+            <span class="nsl-item"><span class="nsl-dot" style="background:#bc8cff"></span>mod</span>
+            <span class="nsl-item"><span class="nsl-dot" style="background:#f85149"></span>output</span>
+            <span class="nsl-item"><span class="nsl-dot" style="background:#8b949e"></span>其他</span>
+          </span>
+        </div>
+        <div class="neuron-strip" id="neuron-strip"></div>
+        <div class="neuron-strip-hud" id="neuron-strip-hud"></div>
+        <div class="neuron-strip-hud" id="neuron-scroll-pos"></div>
       </div>
       <details class="topo-details" id="topo-nodes" hidden>
         <summary>神经元明细（${graph.nodes.length}）</summary>
@@ -226,7 +279,13 @@ function drawSnn(container, status, graph, decisions) {
   }, 350);
 }
 
-// ── 拓扑可视化（canvas 手绘） ──
+// ── 拓扑可视化（canvas 手绘，虚拟化视口渲染） ──
+// 生产网络 1592 神经元/9025 边。旧实现把全部节点压进 1000×420 画布：
+// 力导向 O(n²) 全对斥力在 N>600 冻结（16.3s），网格布局虽快但 1095 个
+// exc 挤在 625px 宽不可读。新实现：
+//  1. 布局在【无限世界坐标】计算（O(n)，无画布尺寸耦合）；
+//  2. 只渲染【视口内 + 余量】的节点/边，拖拽平移、滚轮缩放；
+//  3. 视口外的节点不画边，避免跨屏长线。
 function drawTopology(graph) {
   const canvas = document.getElementById('snn-graph');
   if (!canvas) return;
@@ -237,61 +296,182 @@ function drawTopology(graph) {
   const nodes = graph.nodes || [];
   const edges = graph.edges || [];
 
-  // 布局：节点规模分派。力导向 O(n²) 全对斥力在大网络下卡死——
-  // N=520 → 1.8s, N=1592 → 16.3s（实测 2026-12-12）。
-  // 生产网络持续增殖（12-10: 520 神经元 → 12-12: 1592 神经元），
-  // 必须按规模切到 O(n) 网格布局，否则页面渲染冻结。
-  const layout = nodes.length > 600
-    ? layoutNodesGrid(nodes, W, H)
-    : layoutNodesByStep(nodes, edges, W, H);
+  // 世界坐标布局（每次数据变化重算一次）
+  topoView.nodes = nodes;
+  topoView.edges = edges;
+  topoView.layout = layoutNodesGrid(nodes, 0, 0); // W/H 不再限制
+  if (topoView.layout) {
+    // 世界包围盒
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (const id in topoView.layout) {
+      const p = topoView.layout[id];
+      if (p.x < minX) minX = p.x;
+      if (p.x > maxX) maxX = p.x;
+      if (p.y < minY) minY = p.y;
+      if (p.y > maxY) maxY = p.y;
+    }
+    topoView.worldW = Math.max(100, maxX - minX + 80);
+    topoView.worldH = Math.max(100, maxY - minY + 80);
+    // 初始视图：缩放到刚好装下整个网络（鸟瞰），用户滚轮放大细看。
+    // 世界 1048×819，画布缓冲区 1400×500 → zoom ≈ 0.55，节点半径 5×0.55≈3px，
+    // 可辨轮廓。zoom=1 时只能看到 60% 的世界高度（2026-12-12 实测）。
+    const fitZoom = Math.min(
+      W / (maxX - minX + 80),
+      H / (maxY - minY + 80),
+    );
+    topoView.zoom = Math.max(0.25, Math.min(1.5, fitZoom * 0.95)); // 留 5% 余量
+    topoView.viewX = minX - 20;
+    topoView.viewY = minY - 20;
+  }
+
+  renderTopology();
+  renderNeuronStrip();
+  initTopoInteraction();
+}
+
+// 神经元彩色阵列（横向）
+// 全部神经元按 id 升序排成一行色块，容器横向滚动条当浏览。
+// 1592 节点 → 12px 步长 → 19104px，容器 1400px，thumb≈7%。
+// 每块 10px 方块 + 2px gap = 12px；active（fire_count>0）块描白边。
+function renderNeuronStrip() {
+  const strip = document.getElementById('neuron-strip');
+  if (!strip) return;
+  const nodes = topoView.nodes;
+  if (!nodes || !nodes.length) return;
+
+  stripState.nodes = nodes.slice().sort((a, b) => a.id - b.id);
+  const typeColor = {
+    input: '#58a6ff',
+    exc: '#3fb950',
+    hidden: '#3fb950',
+    inh: '#d29922',
+    inhibitory: '#d29922',
+    mod: '#bc8cff',
+    output: '#f85149',
+    relay: '#bc8cff',
+  };
+
+  // 一次性构建 DOM（1592 个 div 是可行的，约 40KB innerHTML）
+  let html = '';
+  for (const n of stripState.nodes) {
+    const type = n.neuron_type || n.type || 'other';
+    const color = typeColor[type] || '#8b949e';
+    const active = n.fire_count > 0 ? ' nsl-active' : '';
+    html += `<span class="nsl-cell${active}" title="id=${n.id} ${type}${n.fire_count ? ` fires=${n.fire_count}` : ''}" style="background:${color}"></span>`;
+  }
+  strip.innerHTML = html;
+
+  stripState.visible = stripState.nodes.length;
+  const hud = document.getElementById('neuron-strip-hud');
+  if (hud) {
+    hud.textContent = `${stripState.nodes.length} 神经元 · 横向滚动浏览（${stripState.nodes.filter(n => n.fire_count > 0).length} 活跃）`;
+  }
+
+  // 滚动条作为拖拽条：滚到某个位置显示对应 ID 区间（原生滚动条已可拖，无需额外 JS）
+  strip.addEventListener('scroll', () => {
+    const bar = document.getElementById('neuron-scroll-pos');
+    if (bar) {
+      const ratio = strip.scrollLeft / Math.max(1, strip.scrollWidth - strip.clientWidth);
+      bar.textContent = `≈ID ${Math.round(ratio * stripState.nodes.length)}`;
+    }
+  }, { passive: true });
+}
+
+// 视口内可见性判定（含余量）
+// 注意：画布缓冲区宽度（canvas.width，1400）≠ CSS 显示宽度（100%）。
+// 世界坐标 → 屏幕坐标要乘 zoom：toScreen(p) = (p - view) * zoom。
+// 屏幕可见范围 [0, W]，对应世界范围 [view, view + W/zoom]。
+// 故可见性判定必须除以 zoom，否则放大时视口外节点仍被绘制（2026-12-12）。
+function inViewport(p, W, H, margin) {
+  const m = margin || 40;
+  const vw = W / topoView.zoom;
+  const vh = H / topoView.zoom;
+  return p.x >= topoView.viewX - m && p.x <= topoView.viewX + vw + m &&
+         p.y >= topoView.viewY - m && p.y <= topoView.viewY + vh + m;
+}
+
+function renderTopology() {
+  const canvas = document.getElementById('snn-graph');
+  if (!canvas) return;
+  const ctx = canvas.getContext('2d');
+  const W = canvas.width, H = canvas.height;
+  const layout = topoView.layout;
+  if (!layout) return;
 
   ctx.clearRect(0, 0, W, H);
   ctx.fillStyle = '#0d1117';
   ctx.fillRect(0, 0, W, H);
 
-  // 画边：步长决定颜色+粗细（step 大→传播慢→橙红粗线, step 小→蓝青细线）
-  const edgeCount = Math.min(edges.length, 800); // 防卡顿
-  for (let i = 0; i < edgeCount; i++) {
-    const e = edges[i];
+  const z = topoView.zoom;
+  const vx = topoView.viewX, vy = topoView.viewY;
+  const toScreen = (p) => ({ x: (p.x - vx) * z, y: (p.y - vy) * z });
+
+  // 视口内节点集合
+  const visibleNodes = [];
+  const visibleIds = new Set();
+  for (const n of topoView.nodes) {
+    const p = layout[n.id];
+    if (!p) continue;
+    if (inViewport(p, W, H, 40)) {
+      visibleNodes.push(n);
+      visibleIds.add(n.id);
+    }
+  }
+  topoView.visible = visibleNodes.length;
+
+  // 边：只画两端都可见的。按 zoom 分级——鸟瞰时全画 9243 条边会糊成一片，
+  // 放大后才需要细节。旧实现硬上限 800 条（生产 9414 边仅画 8.6%，
+  // 拓扑信息严重损失）。cap 5000：高 zoom 下细节边仍充足。
+  // 鸟瞰阈值 0.55：fit 首屏 zoom≈0.528 < 0.55 → 首屏画节点阵列结构无边，
+  // 放大到 0.55 以上才出现边——符合「鸟瞰看结构，放大看连接」。
+  const edgeCap = Math.min(topoView.edges.length, 5000);
+  for (let i = 0; i < edgeCap; i++) {
+    const e = topoView.edges[i];
     const a = layout[e.source];
     const b = layout[e.target];
     if (!a || !b) continue;
-    const w = e.weight || 0.5;
+    if (!visibleIds.has(e.source) || !visibleIds.has(e.target)) continue;
     const step = e.step ?? e.delay ?? 1;
+    // 鸟瞰（zoom<0.55）不画边；中景（0.55-0.8）只画短程连接 step<=3
+    if (z < 0.55 || (z < 0.8 && step > 3)) continue;
+    const pa = toScreen(a), pb = toScreen(b);
+    const w = e.weight || 0.5;
     const alpha = Math.min(0.45, 0.08 + w * 0.1);
-    // 步长着色: step=1 蓝青, step 增大向橙红渐变(传播延迟直观化)
-    const stepT = Math.min(1, (step - 1) / 7); // 1→8 归一化
-    const r = Math.round(139 + stepT * (248 - 139));   // 139→248
-    const g = Math.round(148 - stepT * (148 - 100));   // 148→100
-    const b2 = Math.round(158 - stepT * (158 - 80));   // 158→80
+    const stepT = Math.min(1, (step - 1) / 7);
+    const r = Math.round(139 + stepT * (248 - 139));
+    const g = Math.round(148 - stepT * (148 - 100));
+    const b2 = Math.round(158 - stepT * (158 - 80));
     ctx.strokeStyle = `rgba(${r}, ${g}, ${b2}, ${alpha})`;
-    ctx.lineWidth = 0.6 + stepT * 1.4;  // 步长越大线越粗
+    ctx.lineWidth = (0.6 + stepT * 1.4) * Math.max(0.4, Math.min(1.2, z));
     ctx.beginPath();
-    ctx.moveTo(a.x, a.y);
-    ctx.lineTo(b.x, b.y);
+    ctx.moveTo(pa.x, pa.y);
+    ctx.lineTo(pb.x, pb.y);
     ctx.stroke();
   }
-  ctx.lineWidth = 0.6; // 恢复默认
+  ctx.lineWidth = 0.6;
 
-  // 画节点
+  // 节点
   const typeColor = {
     input: '#58a6ff',
+    exc: '#3fb950',
     hidden: '#3fb950',
+    inh: '#d29922',
+    inhibitory: '#d29922',
+    mod: '#bc8cff',
     output: '#f85149',
     relay: '#bc8cff',
-    inhibitory: '#d29922',
   };
-
-  for (const n of nodes) {
-    const pos = layout[n.id];
-    if (!pos) continue;
+  for (const n of visibleNodes) {
+    const p = layout[n.id];
+    if (!p) continue;
+    const sp = toScreen(p);
     const type = n.neuron_type || n.type || 'hidden';
     const color = typeColor[type] || '#8b949e';
-    const r = type === 'output' ? 8 : type === 'input' ? 6 : 5;
+    const r = (type === 'output' ? 8 : type === 'input' ? 6 : 5) * z;
+    if (r < 1.5) continue; // 缩放太小则跳过，保持性能
 
-    // 节点圈
     ctx.beginPath();
-    ctx.arc(pos.x, pos.y, r, 0, Math.PI * 2);
+    ctx.arc(sp.x, sp.y, r, 0, Math.PI * 2);
     ctx.fillStyle = color;
     ctx.globalAlpha = 0.85;
     ctx.fill();
@@ -300,22 +480,98 @@ function drawTopology(graph) {
     ctx.lineWidth = 1;
     ctx.stroke();
 
-    // 活跃节点高亮
     if (n.fire_count > 0) {
       ctx.beginPath();
-      ctx.arc(pos.x, pos.y, r + 3, 0, Math.PI * 2);
+      ctx.arc(sp.x, sp.y, r + 3 * z, 0, Math.PI * 2);
       ctx.strokeStyle = 'rgba(255, 255, 255, 0.5)';
       ctx.lineWidth = 1;
       ctx.stroke();
     }
 
-    // 输出层标签
     if (type === 'output') {
       ctx.fillStyle = '#e6edf3';
-      ctx.font = '10px sans-serif';
+      ctx.font = `${Math.max(10, 10 * z)}px sans-serif`;
       ctx.textAlign = 'center';
-      ctx.fillText(String(n.id), pos.x, pos.y + 18);
+      ctx.fillText(String(n.id), sp.x, sp.y + (r + 12 * z));
     }
+  }
+
+  updateTopoHud();
+}
+
+// 视口 HUD（当前可见/总数 + 缩放）
+function updateTopoHud() {
+  const el = document.getElementById('topo-hud');
+  if (!el) return;
+  el.textContent = `视口 ${topoView.visible}/${topoView.nodes.length} 节点 · 缩放 ${(topoView.zoom * 100).toFixed(0)}%`;
+}
+
+// 拓扑交互：拖拽平移 + 滚轮缩放
+function initTopoInteraction() {
+  const canvas = document.getElementById('snn-graph');
+  if (!canvas || canvas._topoInit) return;
+  canvas._topoInit = true;
+
+  canvas.addEventListener('mousedown', (ev) => {
+    topoView.dragging = true;
+    topoView.lastX = ev.clientX;
+    topoView.lastY = ev.clientY;
+    canvas.style.cursor = 'grabbing';
+  });
+  window.addEventListener('mousemove', (ev) => {
+    if (!topoView.dragging) return;
+    const rect = canvas.getBoundingClientRect();
+    // 缓冲区宽度（canvas.width）≠ CSS 显示宽度（rect.width），
+    // 鼠标屏幕位移需换算到缓冲区像素，再除 zoom 得世界位移。
+    const scale = canvas.width / (rect.width || canvas.width);
+    const dx = (ev.clientX - topoView.lastX) * scale;
+    const dy = (ev.clientY - topoView.lastY) * scale;
+    topoView.lastX = ev.clientX;
+    topoView.lastY = ev.clientY;
+    topoView.viewX -= dx / topoView.zoom;
+    topoView.viewY -= dy / topoView.zoom;
+    renderTopology();
+  });
+  window.addEventListener('mouseup', () => {
+    topoView.dragging = false;
+    if (canvas) canvas.style.cursor = 'grab';
+  });
+  canvas.style.cursor = 'grab';
+
+  canvas.addEventListener('wheel', (ev) => {
+    ev.preventDefault();
+    const rect = canvas.getBoundingClientRect();
+    const scale = canvas.width / (rect.width || canvas.width);
+    // 鼠标屏幕坐标 → 缓冲区坐标（画布缓冲区与显示尺寸可能不一致）
+    const mx = (ev.clientX - rect.left) * scale;
+    const my = (ev.clientY - rect.top) * scale;
+    // 缩放锚定到鼠标位置（世界坐标固定点）
+    const wx = topoView.viewX + mx / topoView.zoom;
+    const wy = topoView.viewY + my / topoView.zoom;
+    const factor = ev.deltaY < 0 ? 1.2 : 1 / 1.2;
+    const nz = Math.min(4, Math.max(0.3, topoView.zoom * factor));
+    topoView.zoom = nz;
+    topoView.viewX = wx - mx / nz;
+    topoView.viewY = wy - my / nz;
+    renderTopology();
+  }, { passive: false });
+
+  // 重置视图按钮
+  const reset = document.getElementById('topo-reset');
+  if (reset) {
+    reset.addEventListener('click', () => {
+      topoView.zoom = 1;
+      // 回到世界原点
+      let minX = Infinity, minY = Infinity;
+      for (const id in topoView.layout) {
+        const p = topoView.layout[id];
+        if (p.x < minX) minX = p.x;
+        if (p.y < minY) minY = p.y;
+      }
+      topoView.viewX = minX - 20;
+      topoView.viewY = minY - 20;
+      renderTopology();
+    });
   }
 }
 
@@ -362,9 +618,14 @@ function toggleTopoTable(kind) {
 }
 
 // 按类型分层布局
-// ── 网格布局（O(n)，大网络专用） ──────────────
+// ── 网格布局（O(n)，大网络专用，世界坐标） ──────────────
 // 力导向 O(n²) 全对斥力在 N>600 时冻结（N=1592 实测 16.3s），
 // 网格布局按类型分列、列内网格展开，1ms 内完成且无重叠。
+//
+// 2026-12-12 虚拟化改造：布局不再受画布 W/H 限制，在无限世界坐标
+// 计算（每类型固定列宽、列内固定行距，多子列向 x 展开），画布只
+// 渲染视口内节点——1592 节点全展开后世界约 1200×840，用户拖拽
+// 平移/滚轮缩放浏览。
 //
 // 注意：不能照搬 layoutNodes 的 `groups[type] ? type : 'hidden'` 首判。
 // layoutNodes 预置了 5 个空数组（空数组是 truthy）故能正常工作；
@@ -386,49 +647,29 @@ function layoutNodesGrid(nodes, W, H) {
     .concat(Object.keys(groups).filter(k => order.indexOf(k) < 0));
   if (!present.length) return layout;
 
-  const pad = 30;              // 画布内边距
+  const pad = 30;              // 世界内边距
   const gapY = 11;            // 行间距
-  const usableH = H - pad * 2;
-  const rowsPerCol = Math.max(1, Math.round(usableH / (10 + gapY)));
-  const nodeR = 5;            // 节点半径
-  const minColW = nodeR * 2 + 4; // 最小列宽（节点直径+余量）
+  const rowsPerCol = 40;      // 每列行数（世界坐标，不再受画布高限制）
+  const subW = 22;            // 子列间距（节点直径 10 + 间隙）
+  const stepY = 10 + gapY;    // 行距
+  const colGap = 60;          // 类型列间距（信号流方向留白，便于阅读）
 
-  // 按类型分列：每个类型至少 minColW，宽度按节点数占比分配（大类型
-  // 给更多水平空间，否则 1095 个 exc 挤在 231px 里列距仅 3px 连成一片）。
-  const totalWeight = present.reduce((s, t) => s + Math.max(1, groups[t].length), 0);
-  const usableW = W - pad * 2;
-
-  // 预计算各类型宽度（先需求后收敛），避免累计超画布
-  const widths = present.map(t => {
+  // 预计算各类型列宽 = 其占用的子列总宽（避免跨列重叠）。
+  // 2026-12-12 踩过的坑：固定 colW=120 但 exc 有 1095 个节点→子列 28×22=616px，
+  // 远超列宽 120，exc 节点会越过列边界叠到 inh/mod 列上。改为按子列数算列宽。
+  let cursor = pad;
+  present.forEach((t) => {
     const arr = groups[t];
     const subCols = Math.max(1, Math.ceil(arr.length / rowsPerCol));
-    const needW = subCols * (nodeR * 2 + 2);
-    const w = Math.max(minColW, usableW * Math.max(1, arr.length) / totalWeight);
-    return { t, subCols, w: Math.max(w, needW) };
-  });
-  // 总宽超出画布时按比例缩放（保证右边界不越界）
-  const totalW = widths.reduce((s, x) => s + x.w, 0);
-  if (totalW > usableW && totalW > 0) {
-    const scale = usableW / totalW;
-    for (const x of widths) x.w *= scale;
-  }
-
-  // 累计 x 基准
-  let cursor = 0;
-  const xBases = widths.map(x => { const b = cursor; cursor += x.w; return b; });
-
-  widths.forEach((item, ci) => {
-    const arr = groups[item.t];
-    const subCols = item.subCols;
-    const subW = item.w / subCols;
-    const xBase = pad + xBases[ci];
+    const xBase = cursor;
+    cursor += subCols * subW + colGap;
 
     arr.forEach((n, i) => {
       const row = i % rowsPerCol;
       const col = Math.floor(i / rowsPerCol);
       layout[n.id] = {
         x: xBase + col * subW + subW / 2,
-        y: pad + row * (10 + gapY),
+        y: pad + row * stepY,
       };
     });
   });

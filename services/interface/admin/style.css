@@ -265,7 +265,82 @@ tr:hover td { background: rgba(88, 166, 255, 0.04); }
   overflow: hidden;
   position: relative;
 }
-canvas#snn-graph { display: block; width: 100%; }
+canvas#snn-graph { display: block; width: 100%; height: 500px; }
+
+/* 拓扑工具栏（HUD + 重置） */
+.topo-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-elev);
+}
+.topo-hud {
+  font-size: 11px;
+  color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
+}
+.topo-reset {
+  font-size: 11px;
+  color: var(--accent);
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 2px 8px;
+  cursor: pointer;
+  transition: background 0.15s;
+}
+.topo-reset:hover { background: rgba(88, 166, 255, 0.1); }
+
+/* ── 神经元彩色阵列（横向滚动） ── */
+.neuron-strip-wrap {
+  margin-top: 12px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+}
+.neuron-strip-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  color: var(--text-dim);
+  margin-bottom: 6px;
+}
+.neuron-strip-legend { display: inline-flex; gap: 10px; flex-wrap: wrap; }
+.nsl-item { display: inline-flex; align-items: center; gap: 4px; }
+.nsl-dot {
+  width: 8px; height: 8px;
+  border-radius: 2px;
+  display: inline-block;
+}
+.neuron-strip {
+  display: flex;
+  overflow-x: auto;
+  padding: 6px 0;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: #0d1117;
+  scrollbar-width: thin;
+  cursor: grab;
+}
+.neuron-strip:active { cursor: grabbing; }
+.nsl-cell {
+  flex: 0 0 auto;
+  width: 10px;
+  height: 10px;
+  margin-right: 2px;
+  border-radius: 2px;
+  opacity: 0.9;
+}
+.nsl-active { outline: 1px solid rgba(255, 255, 255, 0.8); }
+.neuron-strip-hud {
+  font-size: 11px;
+  color: var(--text-dim);
+  margin-top: 4px;
+}
 
 /* ── 拓扑明细表 ── */
 .topo-link {
