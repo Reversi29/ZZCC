@@ -209,6 +209,29 @@ def _parse_snn_char(llm_text: str) -> Optional[str]:
     return ch
 
 
+def _parse_snn_phrase(llm_text: str) -> Optional[str]:
+    """从 LLM 回复解析 SNN 应学的目标语块（[SNN_PHRASE:正确语块]）。
+
+    LLM 老师判断 SNN 此刻应学会表达某个完整语块时输出（如
+    [SNN_PHRASE:北京今天多云转晴]），用于强化「意图概念→目标语块」路径。
+    这是 MEMORY 记录的「LLM 建议正确语块回灌」架构增强——纯惩罚竞争
+    （只回灌 SNN 实际说的对错）不足以让 SNN 切换到新候选槽位，必须由
+    LLM 直接给出正确语块作为正样本强化。无标记返回 None。
+
+    校验：非空、长度合理（≤32 字）、含中文。
+    """
+    import re
+    m = re.search(r"\[SNN_PHRASE:([^\]]+)\]", llm_text or "")
+    if not m:
+        return None
+    phrase = m.group(1).strip()
+    if not phrase or len(phrase) > 32:
+        return None
+    if not any(0x4E00 <= ord(c) <= 0x9FFF for c in phrase):
+        return None
+    return phrase
+
+
 def _build_llm_prompt(session: Dict[str, Any], user_text: str,
                       snn_text: str, snn_state: Dict[str, Any]) -> str:
     """构造 LLM 老师 prompt：用户发言 + SNN 表达 + 历史 + SNN 状态。"""
@@ -237,7 +260,12 @@ def _build_llm_prompt(session: Dict[str, Any], user_text: str,
         "4. 若你判断 SNN 此刻应该学会表达某个具体汉字（而非整句语块），"
         "可在结尾单独一行输出 [SNN_CHAR:字]（如 [SNN_CHAR:水]），"
         "用于位编码训练让 SNN 学会用位模式表达这个字。此标记可选，"
-        "通常只在 SNN 对某个字表现出兴趣或需求时给出\n\n"
+        "通常只在 SNN 对某个字表现出兴趣或需求时给出\n"
+        "5. 若你判断 SNN 此刻应学会表达某个完整语块（如用户问北京天气，"
+        "SNN 只说了“今天多云转晴”漏掉地点，你希望它学会说“北京今天多云转晴”），"
+        "可在结尾单独一行输出 [SNN_PHRASE:正确语块]（如 [SNN_PHRASE:北京今天多云转晴]），"
+        "用于强化「意图概念→目标语块」路径。此标记可选，引导为主，"
+        "仅在 SNN 表达已接近但缺关键要素、且你确信应引导它补全时给出\n\n"
         "语气要求：温和、有耐心、多引导。像老师陪牙牙学语的孩子慢慢说，"
         "不要直接给标准答案，而是帮它自己感受到用户在问什么。"
     )
@@ -407,7 +435,9 @@ async def run_round(engine, user_text: str, session_id: Optional[str] = None) ->
     #    位编码训练（[SNN_CHAR]）独立于 snn_lexeme_id：位编码说字时
     #    lexeme_id=None，若包在 if snn_lexeme_id 里会被跳过 → [SNN_CHAR]
     #    从不生效。故位编码训练用独立守卫（intent_elements 或 SNN_CHAR）。
-    if (snn_lexeme_id or _parse_snn_char(llm_text)) and intent_elements:
+    #    语块引导（[SNN_PHRASE]）同理由 LLM 主动给出，独立于 SNN 实际表达。
+    _target_phrase = _parse_snn_phrase(llm_text)
+    if (snn_lexeme_id or _parse_snn_char(llm_text) or _target_phrase) and intent_elements:
         try:
             from services.brain import snn_region as snn_mod
             region = snn_mod.snn_region
@@ -435,6 +465,25 @@ async def run_round(engine, user_text: str, session_id: Optional[str] = None) ->
                         signal=signal, correct_decision=snn_lexeme_id,
                         was_correct=True, eta=0.02)
                     logger.info("group_chat intent feedback: %s", fb)
+
+                # ── 语块引导（[SNN_PHRASE]）：LLM 教 SNN 说正确语块 ──
+                # MEMORY 记录的「LLM 建议正确语块回灌」架构增强。
+                # 纯惩罚竞争（只回灌 SNN 实际说的对错）不足以让 SNN 切换到
+                # 新候选槽位——新槽无权重，惩罚不改写 SNN 的选择。LLM 直接
+                # 给出正确语块作为正样本，强化「意图概念→目标语块」路径。
+                # _ensure_dynamic_output_slot 会自动注册未存在的语块槽。
+                if _target_phrase:
+                    try:
+                        phrase_id = f"lexeme:{_target_phrase}"
+                        # 确保语块已注册（register 幂等；未注册则创建）
+                        if region.lexeme is not None:
+                            region.lexeme.register(_target_phrase, source="llm_phrase")
+                        fb = region.train_from_feedback(
+                            signal=signal, correct_decision=phrase_id,
+                            was_correct=True, eta=0.03)
+                        logger.info("group_chat phrase feedback: %s", fb)
+                    except Exception as pe:
+                        logger.warning("group_chat phrase train failed: %s", pe)
 
                 # ── 位编码训练接入（A 方案）：LLM 教 SNN 说字 ──
                 # LLM 输出 [SNN_CHAR:字] → 强化**实际激活的语义域**→位模式。
@@ -498,5 +547,6 @@ async def run_round(engine, user_text: str, session_id: Optional[str] = None) ->
         "messages": session["messages"][-3:],
         "snn_verdict": verdict,
         "intent_elements": intent_elements,
+        "target_phrase": _target_phrase,
         "followup": followup,
     }
