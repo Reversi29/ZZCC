@@ -445,12 +445,16 @@ class DevelopmentDriver:
         max_new = max_new or 50
         created = 0
         # 边数上限：防过度生长（667 边暴涨前科）
+        # 2026-12-13 修复（生产死端停滞根因）：_count_dev_edges 只数动态区
+        # 40-199 内部边，但原闸 `>= max_dev_edges` 直接 return 0——把概念区
+        # （220+，不计入 dev_edges）的探索也一起闸住。生产 dev_edges=118 逼近
+        # 120 上限后，整个函数停摆：explored_edges=14 不再增长，概念区死端
+        # （语块槽动态注册产生）持续堆积。闸应只管动态区骨架，概念区探索
+        # 独立（其边本就不消耗 dev_edges 预算）。
         current_dev_edges = self._count_dev_edges()
-        if current_dev_edges >= self.p["max_dev_edges"]:
-            return 0
-        remaining = min(max_new, self.p["max_dev_edges"] - current_dev_edges)
-        if remaining <= 0:
-            return 0
+        dev_budget = self.p["max_dev_edges"] - current_dev_edges
+        remaining = min(max_new, max(0, dev_budget))
+        # 动态区探索受限（防过度生长）；概念区不受此限
 
         # v2: 输出链打通（最高优先，消除死端）
         # 注意：链边（输出→核心输出）目标 <40，不计入 _count_dev_edges，
@@ -465,9 +469,26 @@ class DevelopmentDriver:
         quota = self.p["zone_quota"]
         zones = self._dev_zones()
         # 每功能区探索（输入区优先连语义/中继；输出区连概念/核心输出）
+        # 2026-12-13 概念区独立预算：概念区（220+）边不计入 dev_edges，
+        # 其探索独立于 remaining（动态区骨架预算）。原逻辑 zones dict 顺序
+        # input/output/concept，concept 排最后——dev_budget 只剩 2 时
+        # remaining 被 input 消耗后 `remaining<=0` 提前 break，concept 区
+        # 永远轮不到（生产 dev_edges=118 逼近 120 上限 → 概念区冻结）。
+        # 概念区配额以死端数为目标（死端清零自然停止），防边暴涨——
+        # 语块动态注册持续产生新概念神经元，按边数导向会无限增长。
         for zone_name, neurons in zones.items():
+            if zone_name == "concept":
+                # 概念区独立收敛：配额 = min(zone_quota, 死端数)
+                dead_count = self._concept_dead_end_count()
+                if dead_count <= 0:
+                    continue  # 无死端，概念区不再探索（防边暴涨）
+                zone_new = self._explore_zone(zone_name, neurons, min(quota, dead_count))
+                created += zone_new
+                self._stats["zone_explored"][zone_name] = \
+                    self._stats["zone_explored"].get(zone_name, 0) + zone_new
+                continue
             if remaining <= 0:
-                break
+                continue  # 动态区预算耗尽则跳过（不 break——concept 独立预算）
             zone_new = self._explore_zone(zone_name, neurons, min(quota, remaining))
             created += zone_new
             remaining -= zone_new
@@ -484,9 +505,11 @@ class DevelopmentDriver:
             logger.info(
                 f"development: explored {created} synapses (total {self._stats['explored_edges']}, "
                 f"zones={self._stats['zone_explored']})")
-        # 探索后失效入边缓存（新边已加入，下次 tick 需重新构建）
+        # 探索后失效入边/死端缓存（新边已加入，下次 tick 需重新构建）
         if hasattr(self, "_all_targets_cache"):
             del self._all_targets_cache
+        if hasattr(self, "_concept_dead_cache"):
+            del self._concept_dead_cache
         return created
 
     def _count_dev_edges(self) -> int:
@@ -598,6 +621,29 @@ class DevelopmentDriver:
                 targets_set.update(self.snn.out_edges[src].keys())
             self._all_targets_cache = targets_set
         return nid in targets_set
+
+    def _concept_dead_end_count(self) -> int:
+        """概念区纯死端（无入边且无出边）数量。
+
+        2026-12-13：概念区探索的独立收敛判据。语块动态注册持续产生新
+        概念神经元，死端数会自然回升，故以死端清零为目标导向停止
+        （而非固定边数上限），避免概念区边无限增长。
+
+        复用 _all_targets_cache 做入边判断（首次调用一次 O(E) 扫描）。
+        """
+        cached = getattr(self, "_concept_dead_cache", None)
+        if cached is not None:
+            return cached
+        has_in = self._has_incoming  # 触发入边缓存构建
+        count = 0
+        for n in self.snn.neurons:
+            nid = n.id
+            if nid < _CONCEPT_START or n.neuron_type.value == "unused":
+                continue
+            if not self.snn.out_edges.get(nid) and not has_in(nid):
+                count += 1
+        self._concept_dead_cache = count
+        return count
 
     def _same_zone(self, a: int, b: int) -> bool:
         """两个神经元是否同功能区。"""
