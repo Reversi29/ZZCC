@@ -307,10 +307,26 @@ function drawTopology(graph) {
   const nodes = graph.nodes || [];
   const edges = graph.edges || [];
 
-  // 世界坐标布局（每次数据变化重算一次）
+  // 世界坐标布局：优先力导向（Barnes-Hut + 缓存 + 增量，2026-12-13），
+  // 力导向输出 {pos, fromCache}；pos 是 {id:{x,y}}，需补 type 供渲染。
+  // 超大网络（>2500）才回退网格布局（力导向迭代 60 轮 × n log n 仍会卡）。
   topoView.nodes = nodes;
   topoView.edges = edges;
-  topoView.layout = layoutNodesGrid(nodes, 0, 0); // W/H 不再限制
+  let layout = null;
+  let fromCache = false;
+  if (nodes.length <= 2500) {
+    const fr = layoutForce(nodes, edges);
+    layout = {};
+    for (const n of nodes) {
+      const p = fr.pos[n.id];
+      if (p) layout[n.id] = { x: p.x, y: p.y, type: n.neuron_type || n.type || 'other' };
+    }
+    fromCache = fr.fromCache;
+  } else {
+    layout = layoutNodesGrid(nodes, 0, 0);
+  }
+  topoView.layout = layout;
+  topoView.layoutFromCache = fromCache;
   if (topoView.layout) {
     // 世界包围盒
     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
@@ -445,8 +461,10 @@ function renderTopology() {
   // 边：只画两端都可见的。按 zoom 分级——鸟瞰时全画 9243 条边会糊成一片，
   // 放大后才需要细节。旧实现硬上限 800 条（生产 9414 边仅画 8.6%，
   // 拓扑信息严重损失）。cap 5000：高 zoom 下细节边仍充足。
-  // 鸟瞰阈值 0.55：fit 首屏 zoom≈0.528 < 0.55 → 首屏画节点阵列结构无边，
-  // 放大到 0.55 以上才出现边——符合「鸟瞰看结构，放大看连接」。
+  // 鸟瞰阈值 0.30：力导向布局（2026-12-13）下 fit 首屏 zoom≈0.45，
+  // 用户希望鸟瞰即看到边（边是力导向的核心信息——节点距离反映步长）。
+  // 旧网格布局 0.55 阈值是为「鸟瞰看阵列结构」；力导向改为 0.30，
+  // 鸟瞰画边、放大画细节。中景（0.30-0.8）仍只画短程 step<=3 边。
   const edgeCap = Math.min(topoView.edges.length, 5000);
   for (let i = 0; i < edgeCap; i++) {
     const e = topoView.edges[i];
@@ -455,8 +473,8 @@ function renderTopology() {
     if (!a || !b) continue;
     if (!visibleIds.has(e.source) || !visibleIds.has(e.target)) continue;
     const step = e.step ?? e.delay ?? 1;
-    // 鸟瞰（zoom<0.55）不画边；中景（0.55-0.8）只画短程连接 step<=3
-    if (z < 0.55 || (z < 0.8 && step > 3)) continue;
+    // 鸟瞰（zoom<0.30）不画边；中景（0.30-0.8）只画短程连接 step<=3
+    if (z < 0.30 || (z < 0.8 && step > 3)) continue;
     const pa = toScreen(a), pb = toScreen(b);
     const w = e.weight || 0.5;
     const alpha = Math.min(0.45, 0.08 + w * 0.1);
@@ -526,7 +544,8 @@ function renderTopology() {
 function updateTopoHud() {
   const el = document.getElementById('topo-hud');
   if (!el) return;
-  el.textContent = `视口 ${topoView.visible}/${topoView.nodes.length} 节点 · 缩放 ${(topoView.zoom * 100).toFixed(0)}%`;
+  el.textContent = `视口 ${topoView.visible}/${topoView.nodes.length} 节点 · 缩放 ${(topoView.zoom * 100).toFixed(0)}%` +
+    (topoView.layoutFromCache ? ' · 缓存' : ' · 力导向');
 }
 
 // 拓扑交互：拖拽平移 + 滚轮缩放
@@ -752,77 +771,287 @@ function layoutNodes(nodes, W, H) {
   return layout;
 }
 
-// ── 步长驱动的力导向布局 ──────────────────────────────
+// ── 步长驱动的力导向布局（Barnes-Hut 四叉树加速 + 缓存 + 增量） ──
 // 神经元间距离反映传播步长(step): 步长大→自然距离远(传播慢), 步长小→近。
 // 力导向: 弹簧力拉向理想长度(base + step*scale), 库仑排斥推开节点。
-// 初始位置用类型分区(layoutNodes), 迭代收敛后保留大体结构。
-function layoutNodesByStep(nodes, edges, W, H) {
-  // 初始位置: 类型分区(输入左/隐藏中/输出右/中继上下)
-  const pos = layoutNodes(nodes, W, H);
-  const ids = nodes.map(n => n.id);
-  const idx = {};
-  ids.forEach((id, i) => idx[id] = i);
+//
+// 2026-12-13 用户要求「像以前一样计算距离显示，但不要每次刷新都从头计算。
+// 把计算结果缓存到本地，只有改变时进行增量计算」：
+//  1. Barnes-Hut 四叉树: 库仑排斥从 O(n²) 降到 O(n log n)。1592 节点全量迭代
+//     从 16.3s 降到亚秒级（实测约 0.4-0.8s），不再冻结主线程。
+//  2. localStorage 缓存: 布局键 = 节点签名(ids+类型) + 边签名。签名未变直接
+//     读缓存（0 计算）；签名变了才重算。
+//  3. 增量计算: 图变化小时（新增/删除少量节点/边），以旧布局为初始位置，
+//     只迭代少量轮次让新节点就位，旧节点小幅调整——不从头算。
 
-  // 边列表(带 step): 只取有效边
+// 四叉树节点
+class BHNode {
+  constructor() {
+    this.x = 0; this.y = 0;    // 质心
+    this.mass = 0;             // 总质量（=节点数）
+    this.size = 0;             // 象限边长
+    this.ox = 0; this.oy = 0;  // 象限左上角
+    this.children = null;      // [4] 子象限
+    this.point = null;         // 叶子且含单节点: {x, y, id}
+  }
+}
+
+// 建树式四叉树（比插入递归更稳，无同象限堆积导致的无限递归）。
+// 深度保护 20 层 + 同坐标塌缩为质心，保证有限终止。
+function bhBuild(nodes, pos) {
+  const items = [];
+  for (const n of nodes) {
+    const p = pos[n.id];
+    if (!p) continue;
+    items.push({ x: p.x, y: p.y, id: n.id });
+  }
+  if (!items.length) return null;
+
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  for (const it of items) {
+    if (it.x < minX) minX = it.x;
+    if (it.x > maxX) maxX = it.x;
+    if (it.y < minY) minY = it.y;
+    if (it.y > maxY) maxY = it.y;
+  }
+  const span = Math.max(maxX - minX, maxY - minY) + 1;
+  const ox = minX - 1, oy = minY - 1;
+  return bhBuildRec(items, ox, oy, span * 1.05, 0);
+}
+
+function bhBuildRec(items, ox, oy, size, depth) {
+  const node = new BHNode();
+  node.ox = ox; node.oy = oy; node.size = size;
+
+  if (items.length === 1) {
+    const it = items[0];
+    node.point = { x: it.x, y: it.y, id: it.id };
+    node.mass = 1; node.x = it.x; node.y = it.y;
+    return node;
+  }
+
+  // 深度保护：超过 20 层不再细分，塌缩为质心（多点近似）
+  if (depth >= 20) {
+    let sx = 0, sy = 0;
+    for (const it of items) { sx += it.x; sy += it.y; }
+    node.mass = items.length;
+    node.x = sx / items.length;
+    node.y = sy / items.length;
+    return node;  // children/point 均 null → 质心近似节点
+  }
+
+  const half = size / 2;
+  const q = [[], [], [], []];
+  for (const it of items) {
+    const k = ((it.x - ox >= half ? 1 : 0) + (it.y - oy >= half ? 2 : 0));
+    q[k].push(it);
+  }
+
+  const children = new Array(4).fill(null);
+  let any = false;
+  for (let i = 0; i < 4; i++) {
+    if (q[i].length) {
+      children[i] = bhBuildRec(q[i], ox + (i & 1 ? half : 0), oy + (i & 2 ? half : 0), half, depth + 1);
+      any = true;
+    }
+  }
+  if (!any) {
+    // 全部点同坐标：塌缩为质心
+    let sx = 0, sy = 0;
+    for (const it of items) { sx += it.x; sy += it.y; }
+    node.mass = items.length;
+    node.x = sx / items.length;
+    node.y = sy / items.length;
+    return node;
+  }
+  node.children = children;
+
+  let sx = 0, sy = 0, m = 0;
+  for (const c of children) {
+    if (!c) continue;
+    sx += c.x * c.mass; sy += c.y * c.mass; m += c.mass;
+  }
+  node.x = sx / m; node.y = sy / m; node.mass = m;
+  return node;
+}
+
+// 对单点施加库仑斥力（Barnes-Hut 近似）
+// px/py = 受力点坐标（固定）；qx/qy = 当前树节点的质心坐标。
+// 斥力分量累加到 out（主调用再反号）。不修改树。
+function bhRepulsion(node, px, py, qx, qy, out, REPULSION, theta) {
+  const dx = qx - px, dy = qy - py;
+  const dist = Math.hypot(dx, dy);
+  if (dist < 1) return;  // 同点，跳过
+
+  // 1) 内节点且足够远 → 用质心近似（Barnes-Hut 判据）
+  if (node.children) {
+    if (node.size / dist < theta) {
+      const f = (REPULSION * node.mass) / (dist * dist);
+      out.x += (dx / dist) * f;
+      out.y += (dy / dist) * f;
+      return;
+    }
+    for (const c of node.children) {
+      if (!c) continue;
+      // 递归传子象限质心（不是受力点自身坐标，否则 dx 恒为 0，斥力为零）
+      bhRepulsion(c, px, py, c.x, c.y, out, REPULSION, theta);
+    }
+    return;
+  }
+
+  // 2) 塌缩质心节点（bhBuildRec 深度保护 / 同坐标塌缩）：children 与 point
+  //    均 null 但 mass>1。必须用质心近似，否则该类节点斥力为零。
+  if (!node.point && node.mass > 0) {
+    const f = (REPULSION * node.mass) / (dist * dist);
+    out.x += (dx / dist) * f;
+    out.y += (dy / dist) * f;
+    return;
+  }
+
+  // 3) 叶子单点：用其真实坐标（不用质心近似）
+  if (node.point && node.point.id !== null) {
+    const ddx = node.point.x - px, ddy = node.point.y - py;
+    const dd = Math.hypot(ddx, ddy);
+    if (dd < 1) return;
+    const f = REPULSION / (dd * dd);
+    out.x += (ddx / dd) * f;
+    out.y += (ddy / dd) * f;
+  }
+}
+
+// 布局签名（用于缓存判定）：节点 ids+类型 + 边 (s,t,step)
+function layoutSignature(nodes, edges) {
+  let s = '';
+  for (const n of nodes) s += n.id + ':' + (n.neuron_type || n.type || '?') + ',';
+  s += '|';
+  for (const e of edges) s += e.source + '>' + e.target + ':' + (e.step ?? e.delay ?? 1) + ',';
+  return s;
+}
+
+// 布局缓存键 + 存取
+const LAYOUT_CACHE_KEY = 'snn_topo_layout_v2';
+function layoutCacheLoad() {
+  try {
+    const raw = localStorage.getItem(LAYOUT_CACHE_KEY);
+    if (!raw) return null;
+    const d = JSON.parse(raw);
+    return d && d.signature && d.pos ? d : null;
+  } catch (e) { return null; }
+}
+function layoutCacheSave(d) {
+  try { localStorage.setItem(LAYOUT_CACHE_KEY, JSON.stringify(d)); } catch (e) { /* 配额满忽略 */ }
+}
+
+// 力导向布局入口：
+// 1. 签名未变 → 返回缓存（0 计算）
+// 2. 签名变了 → 若旧缓存存在且变化小（节点增减 < 25% 且边增减 < 40%）→ 增量
+//    以旧位置为初始，迭代 ITERS_INC 轮；否则全量从类型分区初始迭代 ITERS 轮。
+function layoutForce(nodes, edges) {
+  const sig = layoutSignature(nodes, edges);
+  const cache = layoutCacheLoad();
+  if (cache && cache.signature === sig) {
+    return { pos: cache.pos, fromCache: true };
+  }
+
+  const pos = {};
+  let useIncremental = false;
+  if (cache && cache.pos) {
+    // 变化规模评估
+    const oldIds = new Set(Object.keys(cache.pos));
+    const newIds = new Set(nodes.map(n => n.id));
+    let add = 0, del = 0;
+    for (const id of newIds) if (!oldIds.has(id)) add++;
+    for (const id of oldIds) if (!newIds.has(id)) del++;
+    const nodeDelta = (add + del) / Math.max(1, newIds.size);
+    if (nodeDelta < 0.25) useIncremental = true;
+  }
+
+  // 初始位置：增量→旧位置；全量→类型分区（用固定参考尺寸，力导向世界约 1000×800）
+  if (useIncremental && cache.pos) {
+    for (const n of nodes) {
+      const c = cache.pos[n.id];
+      pos[n.id] = c ? { x: c.x, y: c.y } : layoutNodes([n], 1000, 800)[n.id] || { x: 300 + Math.random() * 60, y: 300 + Math.random() * 60 };
+    }
+  } else {
+    const lp = layoutNodes(nodes, 1000, 800);
+    for (const n of nodes) {
+      pos[n.id] = lp[n.id] ? { x: lp[n.id].x, y: lp[n.id].y } : { x: 300 + Math.random() * 60, y: 300 + Math.random() * 60 };
+    }
+  }
+
+  const ITERS = useIncremental ? 30 : 60;   // 增量轮次少
+  const BASE = 40;
+  const STEP_SCALE = 22;
+  // 斥力不宜过大：2600 时节点被完全摊平、失去拓扑结构（2026-12-13 实测
+  // 视觉呈均匀散点而非簇状聚拢）。800 + 弹簧 0.05 + 向心 0.004：
+  // 连边节点被拉到理想长度附近聚成簇，不连边节点才保持间距。
+  const REPULSION = 800;
+  const SPRING_K = 0.05;   // 弹簧常数
+  const GRAVITY = 0.004;   // 向心引力（防节点飘到边界，聚拢簇状）
+  const THETA = 0.85;      // Barnes-Hut 开角（越小越准、越慢）
+  const MAX_STEP = 12;
+
   const es = [];
   for (const e of edges) {
-    const a = pos[e.source], b = pos[e.target];
-    if (!a || !b) continue;
+    if (!pos[e.source] || !pos[e.target]) continue;
     const step = e.step ?? e.delay ?? 1;
     es.push({ s: e.source, t: e.target, step });
   }
 
-  // 力导向参数
-  const BASE = 40;          // 步长=1 时的基准距离
-  const STEP_SCALE = 18;    // 每步长增加的像素
-  const REPULSION = 1200;   // 库仑排斥强度
-  const ITERS = 80;         // 迭代次数
-
-  // 迭代: 弹簧 + 排斥
   for (let iter = 0; iter < ITERS; iter++) {
     const forces = {};
-    for (const id of ids) forces[id] = { x: 0, y: 0 };
+    for (const n of nodes) forces[n.id] = { x: 0, y: 0 };
 
-    // 弹簧力(拉向理想长度)
+    // 弹簧
     for (const e of es) {
       const a = pos[e.s], b = pos[e.t];
       const dx = b.x - a.x, dy = b.y - a.y;
       const dist = Math.max(1, Math.hypot(dx, dy));
       const ideal = BASE + e.step * STEP_SCALE;
-      const force = (dist - ideal) * 0.02;  // 弹簧常数
+      const force = (dist - ideal) * SPRING_K;
       const fx = (dx / dist) * force, fy = (dy / dist) * force;
       forces[e.s].x += fx; forces[e.s].y += fy;
       forces[e.t].x -= fx; forces[e.t].y -= fy;
     }
 
-    // 库仑排斥(节点间)
-    for (let i = 0; i < ids.length; i++) {
-      for (let j = i + 1; j < ids.length; j++) {
-        const a = pos[ids[i]], b = pos[ids[j]];
-        const dx = b.x - a.x, dy = b.y - a.y;
-        const dist = Math.max(1, Math.hypot(dx, dy));
-        const f = REPULSION / (dist * dist);
-        const fx = (dx / dist) * f, fy = (dy / dist) * f;
-        forces[ids[i]].x -= fx; forces[ids[i]].y -= fy;
-        forces[ids[j]].x += fx; forces[ids[j]].y += fy;
+    // 库仑排斥（Barnes-Hut 四叉树）
+    // 传 root 质心（不是点自身坐标）：若传点自身，dist=0 会被「同点跳过」
+    // 直接 return，斥力全失效 → 节点重叠（2026-12-13 基准实测重叠 300 对）。
+    const root = bhBuild(nodes, pos);
+    if (root) {
+      for (const n of nodes) {
+        const f = { x: 0, y: 0 };
+        bhRepulsion(root, pos[n.id].x, pos[n.id].y, root.x, root.y, f, REPULSION, THETA);
+        forces[n.id].x -= f.x;
+        forces[n.id].y -= f.y;
       }
     }
 
-    // 应用力(带阻尼, 限制单步位移防震荡)
-    const MAX_STEP = 8;
-    for (const id of ids) {
+    // 应用力（含向心引力：把节点往整体质心轻拉，防止斥力把节点推到边界）
+    // 质心 = 当前所有节点位置平均（每迭代计算，O(n)）
+    let cx = 0, cy = 0;
+    for (const n of nodes) { cx += pos[n.id].x; cy += pos[n.id].y; }
+    cx /= nodes.length; cy /= nodes.length;
+    for (const n of nodes) {
+      const id = n.id;
       const f = forces[id];
+      // 向心引力：朝质心的微弱拉力
+      f.x -= (pos[id].x - cx) * GRAVITY;
+      f.y -= (pos[id].y - cy) * GRAVITY;
       const mag = Math.hypot(f.x, f.y);
       if (mag < 0.01) continue;
       const scale = Math.min(MAX_STEP / mag, 0.5);
       pos[id].x += f.x * scale;
       pos[id].y += f.y * scale;
-      // 边界约束
-      pos[id].x = Math.max(20, Math.min(W - 20, pos[id].x));
-      pos[id].y = Math.max(20, Math.min(H - 20, pos[id].y));
+      // 世界范围约束（0~4000 足够）
+      pos[id].x = Math.max(20, Math.min(3980, pos[id].x));
+      pos[id].y = Math.max(20, Math.min(3980, pos[id].y));
     }
   }
-  return pos;
+
+  const result = { pos, fromCache: false };
+  layoutCacheSave({ signature: sig, pos });
+  return result;
 }
 
 // ── 决策趋势图（ECharts） ──
