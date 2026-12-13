@@ -257,6 +257,23 @@ class ReasoningEngineV2:
         """感受是否显著（有维度超过阈值）。"""
         return any(v > 0.3 for v in sentiments.values())
 
+    # ── 代理：v2 未覆盖的接口委派给 base（v1） ──
+    # 2026-12-14 接线 v2：group_chat 用 engine._call_llm（LLM 老师通道），
+    # core 用 engine.stats()。v2 只实现 reason，需补代理避免 AttributeError。
+    async def _call_llm(self, prompt: str, timeout: float = 30.0) -> str:
+        """LLM 老师通道：委派 base（v1 的 _call_llm）。
+
+        注意：这是 LLM 老师角色（群聊层独立调用，教 SNN 意图），
+        不受 v2 的 chitchat 关断影响——关断只作用于推理层 LLM 脑区。
+        """
+        return await self.base._call_llm(prompt, timeout=timeout)
+
+    def stats(self) -> dict:
+        """统计：合并 v2 自身统计与 base（v1）统计。"""
+        s = dict(getattr(self.base, "stats", lambda: {})() or {})
+        s.update(self._stats)
+        return s
+
     def _validate_consistency(
         self,
         result: CognitionResult,

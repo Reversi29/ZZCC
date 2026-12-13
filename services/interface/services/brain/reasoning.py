@@ -769,3 +769,32 @@ class ReasoningEngine:
 
 # ── 单例 ──
 engine = ReasoningEngine()
+
+# ── 认知引擎接线：v1 为默认底层，v2 包装（感知+感受+诚意检查）──
+# 2026-12-14 用户 A 决策：接线 reasoning_v2，让 SNN 成为闲聊唯一表达来源
+# （v2 已实现 chitchat/chat 强制关断推理层 LLM，SNN lexeme 唯一生成 chat_reply）。
+# 此前 v2 从未被实例化，「LLM 脑区 chat_reply 冒充 SNN 表达」的根源之一。
+# 惰性包装避免循环导入（reasoning_v2 import 本模块，故本模块不能顶层 import 它）；
+# 任何失败回退 v1，不影响服务启动。
+_V2_ENABLED = os.environ.get("BRAIN_ENGINE_V2", "1") not in ("0", "false", "False")
+_engine_v2 = None
+_engine_v2_failed = False
+
+
+def get_engine():
+    """返回当前认知引擎（v2 包装优先，失败回退 v1）。
+
+    所有调用点用 rsn.get_engine() 而非 rsn.engine（routers/brain.py、core.py）。
+    v2 实例只构造一次（含 Perception/SentienceNet/CognitiveCoder）。
+    """
+    global _engine_v2, _engine_v2_failed
+    if not _V2_ENABLED or _engine_v2_failed:
+        return engine
+    if _engine_v2 is None:
+        try:
+            from services.brain.reasoning_v2 import ReasoningEngineV2
+            _engine_v2 = ReasoningEngineV2(engine)
+        except Exception as e:
+            logger.warning("brain: v2 engine init failed, fallback v1: %s", e)
+            _engine_v2_failed = True
+    return _engine_v2 if _engine_v2 is not None else engine

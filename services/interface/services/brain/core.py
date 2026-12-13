@@ -175,7 +175,7 @@ class BrainCore:
             "working_memory": self.broker.stats()["working_memory"],
             "memory": self.broker.stats(),
             "semantic": self.broker.semantic.status() if self.broker.semantic else {"enabled": False},
-            "reasoning": rsn.engine.stats(),
+            "reasoning": rsn.get_engine().stats(),
             "rules_loaded": len(rls.list_rules()),
             "actions": ae.list_executors(),
         }
@@ -275,7 +275,7 @@ class BrainCore:
 
                     memory_context = await self.broker.retrieve_for_signal(db, signal.to_dict())
                     working_memory = self.broker.get_working(f"queue_{signal.id}")
-                    cognition = await rsn.engine.reason(signal, working_memory, db, memory_context=memory_context)
+                    cognition = await rsn.get_engine().reason(signal, working_memory, db, memory_context=memory_context)
                     action_results = []
                     if self.execute_actions and cognition.actions:
                         action_results = await ae.executor.execute_all(cognition, db)

@@ -44,17 +44,13 @@ from services.brain import (
 from services.brain.snn_region import shadow_snn_region
 from services.brain.broker import broker
 
-# v2 引擎（感知+感受前置）：惰性单例，首次使用才创建
-# 保持 v1 (rsn.engine) 为默认，v2 通过 engine=v2 参数启用
-_v2_engine: Optional[Any] = None
-
+# v2 引擎（感知+感受前置）：统一用 reasoning.get_engine() 作为单一实例源。
+# 2026-12-14 接线 v2（用户 A 决策）：此前 routers 自行构造 _v2_engine、
+# core.py/group_chat 用 rsn.engine（v1）——双实例各自感知/感受层，行为不一致。
+# 现推理调用点与学习端点共享同一 v2 实例。
 def _get_v2_engine() -> Any:
-    """惰性获取 v2 推理引擎。"""
-    global _v2_engine
-    if _v2_engine is None:
-        from services.brain.reasoning_v2 import ReasoningEngineV2
-        _v2_engine = ReasoningEngineV2(rsn.engine)
-    return _v2_engine
+    """获取推理引擎（v2 包装优先，构造失败回退 v1）。"""
+    return rsn.get_engine()
 
 logger = logging.getLogger("brain.api")
 
@@ -240,7 +236,7 @@ class AskRequest(BaseModel):
     context: Dict[str, Any] = Field(default_factory=dict, description="附加上下文")
     session_id: Optional[str] = Field(None, description="会话 ID，用于工作记忆隔离")
     execute_actions: bool = Field(True, description="是否执行认知结果中的行动")
-    engine: str = Field("v1", description="推理引擎：v1=现有，v2=感知+感受前置")
+    engine: str = Field("v2", description="推理引擎：v1=现有，v2=感知+感受前置")
 
 
 class ObserveRequest(BaseModel):
@@ -417,12 +413,13 @@ async def ask(
     memory_context: Dict[str, Any] = {}
     async with managed_session() as db:
         memory_context = await broker.retrieve_for_signal(db, signal.to_dict())
-        # 选择推理引擎：v2（感知+感受前置）或 v1（现有）
-        if request.engine == "v2":
+        # 选择推理引擎：v2（感知+感受前置，默认）或 v1（显式回退）
+        if request.engine == "v1":
+            cognition = await rsn.engine.reason(
+                signal, working_memory, db, memory_context=memory_context)
+        else:
             v2 = _get_v2_engine()
             cognition = await v2.reason(signal, working_memory, db, memory_context=memory_context)
-        else:
-            cognition = await rsn.engine.reason(signal, working_memory, db, memory_context=memory_context)
 
         # 4. 写入决策日志
         log_payload = {
@@ -1644,7 +1641,7 @@ async def group_chat_message(req: GroupChatMessageRequest):
     """用户发言 → SNN 表达 → LLM 回应 → 反馈回灌。返回一轮三方消息。"""
     from services.brain import reasoning as rsn
     from services.brain.group_chat import run_round
-    result = await run_round(rsn.engine, req.text, req.session_id)
+    result = await run_round(rsn.get_engine(), req.text, req.session_id)
     return {"ok": True, **result}
 
 
