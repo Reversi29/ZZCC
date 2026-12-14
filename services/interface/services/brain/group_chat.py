@@ -283,7 +283,12 @@ async def _snn_express(engine, text: str, concepts: Dict[str, float],
     from models.brain import NeuralSignal
 
     signal = NeuralSignal(
-        type="user_request",
+        # 2026-12-14：群聊是闲聊/对话，用 type="chat" → _classify_signal 返回
+        # CHITCHAT → v2 的 chitchat 分支强制关断推理层 LLM + 激活 SNN（3000ms），
+        # SNN 成为唯一表达来源。此前用 "user_request" → BUSINESS → 走业务全
+        # 脑区路径（LLM 参与后又被 _snn_express 丢弃，浪费一次 LLM 调用且
+        # 语义错位）。LLM 老师通道不受影响（run_round 独立调 _call_llm）。
+        type="chat",
         modality="text",
         payload={"text": text, "question": text,
                  "_concept_vector": concepts},
@@ -462,8 +467,11 @@ async def run_round(engine, user_text: str, session_id: Optional[str] = None) ->
                 # 把 LLM 拆解的意图要素合并进信号概念向量（教 SNN 理解这些意图）
                 for elem in intent_elements:
                     sig_cv[elem] = max(sig_cv.get(elem, 0.0), 0.75)
+                # 与 _snn_express 一致用 type="chat"：SNN 经 chitchat 路径
+                # 表达，反馈也强化同一条分类路径（否则 SNN 学到的是 business
+                # 路径下的语块，与实际推理路径错位）。
                 signal = NeuralSignal(
-                    type="user_request", modality="text",
+                    type="chat", modality="text",
                     payload={"text": user_text, "question": user_text,
                              "_concept_vector": sig_cv},
                     source="group_chat", urgency=50,
