@@ -56,6 +56,14 @@ _DEV_END = 199
 # 功能链目标：核心输出神经元（决策输出 32-37）与概念区起点
 _CORE_OUTPUTS = (32, 33, 34, 35, 36, 37)   # 决策输出层
 _CONCEPT_START = 220                        # 概念区起点
+_EXPR_MODE_BASE = 3000                     # 表达模式槽起点（专属区，非概念区）
+_EXPR_MODE_END = _EXPR_MODE_BASE + 3       # 表达模式槽终点（3000-3003）
+
+
+def _is_expression_mode_zone(nid: int) -> bool:
+    """表达模式专属区（3000-3003），非概念区、非发育区。"""
+    return _EXPR_MODE_BASE <= nid <= _EXPR_MODE_END
+
 # 压力感知增殖扩展区（40-199 满后，向 240+ 增殖，避开专用槽 200-239）
 # 专用槽：200/201 连续、202-207 感受、210-215 连续中继、216-221 感受中继、
 #         220+ 概念输入、230+ 概念中继。增殖扩展区从 240 起，不冲突。
@@ -618,7 +626,9 @@ class DevelopmentDriver:
         概念区 220+ 用神经元存在判断）。"""
         if _DEV_START <= nid <= _DEV_END:
             return nid in self._proliferated_ids
-        if nid >= _CONCEPT_START:
+        if nid >= _CONCEPT_START and not _is_expression_mode_zone(nid):
+            return nid < len(self.snn.neurons) and self.snn.neurons[nid].neuron_type.value != "unused"
+        if _is_expression_mode_zone(nid):
             return nid < len(self.snn.neurons) and self.snn.neurons[nid].neuron_type.value != "unused"
         return False
 
@@ -641,7 +651,7 @@ class DevelopmentDriver:
                 zones["output"].append(nid)
         # 概念区：物理存在 + 未回收
         for n in self.snn.neurons:
-            if n.id >= _CONCEPT_START and n.id not in recycled:
+            if n.id >= _CONCEPT_START and n.id not in recycled and not _is_expression_mode_zone(n.id):
                 zones["concept"].append(n.id)
         return zones
 
@@ -757,8 +767,10 @@ class DevelopmentDriver:
             return "input"
         if _DEV_OUTPUT_START <= nid <= _DEV_OUTPUT_END:
             return "output"
-        if nid >= _CONCEPT_START:
+        if nid >= _CONCEPT_START and not _is_expression_mode_zone(nid):
             return "concept"
+        if _is_expression_mode_zone(nid):
+            return None  # 表达模式专属区，不属于任何发育功能区
         return None
 
     def _concept_targets(self) -> List[int]:

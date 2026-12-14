@@ -315,6 +315,39 @@ _SENTIENCE_RELAY_OUT_WEIGHT = 0.3   # 中继 → 输出层（弱驱动，不破�
 _SENTIENCE_RELAY_OUT_TARGETS = (32, 33, 34, 35, 36, 37)  # 输出层全部决策
 _CONCEPT_LEARN_ETA = 0.12    # 概念槽学习率（独立于微学习 eta，训练足够快）
 
+# ── 表达模式槽（决策维度，独立 ID 区）────────────────────────
+# 2026-12-14：expr_* 原走通用 output_registry，但 _MAX_OUTPUT_SLOTS=196
+# 已被 96 个 lexeme 槽占满（100-195），register 静默回退到 hash%6+32
+# 固定槽 → 功能从未真正生效。
+# 改用专属常量 ID 区（3000-3003，空闲区），且**不注册进 output_registry**：
+# 注册会让 expr 槽混入 all_actions() 的决策遍历（line 1893/1945/2037/2136），
+# 被 _decision_for_output 当普通动作参与决策竞争。
+# 专属区避开：核心区 0-39、动态区 40-199、感受/连续区 200-219、概念区 220-2939。
+_EXPR_MODE_BASE = 3000        # 表达模式槽起点
+_EXPR_MODE_ORDER = ("text", "voice", "both", "silent")   # 顺序 = ID 偏移
+_EXPR_MODE_NAMES = tuple("expr_" + m for m in _EXPR_MODE_ORDER)
+_EXPR_MODE_NIDS = tuple(_EXPR_MODE_BASE + i for i in range(4))
+
+# 表达模式槽是 SNN 的"说话方式偏好"（决策维度），不是业务动作。
+_EXPR_MODE_EXPLORATION_WEIGHT = 0.30   # 弱驱动（能触发但不稳定主导）
+
+
+def _is_expression_mode_slot(nid: int) -> bool:
+    """是否表达模式专属槽（供发育/概念区逻辑排除）。"""
+    return _EXPR_MODE_BASE <= nid < _EXPR_MODE_BASE + 4
+
+
+def _expression_mode_nid(mode: str) -> Optional[int]:
+    """表达模式名（text/voice/both/silent 或 expr_*）→ 专属槽 ID。"""
+    m = str(mode or "").lower()
+    if m.startswith("expr_"):
+        m = m[5:]
+    for i, name in enumerate(_EXPR_MODE_ORDER):
+        if m == name:
+            return _EXPR_MODE_BASE + i
+    return None
+
+
 
 def _normalize_magnitude(amount: float) -> float:
     """金额/数值大小 → 0.0-1.0 连续值(对数缩放)。
@@ -1205,16 +1238,15 @@ class SNNRegion:
         Returns: "text" | "voice" | "both" | "silent"
         """
         try:
-            modes = ("text", "voice", "both", "silent")
-            # 确保槽存在（幂等），并收集放电的模式槽
             fired_modes = []
-            for mode in modes:
-                slot = self._ensure_dynamic_output_slot(f"expr_{mode}")
+            created_any = False
+            for mode in _EXPR_MODE_ORDER:
+                slot = _expression_mode_nid(mode)
                 if slot is None:
                     continue
-                # 瞬时放电
-                # 已存在槽但无探索连接 → 补建（幂等，防单点固化）
-                self._ensure_expression_mode_exploration(slot)
+                # 幂等确保神经元 + 探索连接（专属槽，不进通用注册器）
+                if self._ensure_expression_mode_slot(slot):
+                    created_any = True
                 # 瞬时放电
                 if outputs.get(slot, False):
                     fired_modes.append(mode)
@@ -1225,12 +1257,18 @@ class SNNRegion:
             if not fired_modes:
                 # 未学会表达方式 → 默认 both（发育式：先探索，不急于收敛）
                 return "both"
-            # 多个模式放电 → 竞争强度排序（复用语块竞争逻辑）
-            # 简化：按放电次数多的优先，同次按注册序
+            # 多个模式放电 → 竞争强度排序（按放电次数多的优先，稳定）
             if len(fired_modes) > 1:
-                # 取放电最多的（window_fires 计数），稳定排序
-                fired_modes.sort(key=lambda m: -(window_fires.get(
-                    self.output_registry.get(f"expr_{m}") or 0, 0) if window_fires else 0))
+                def _wf(m):
+                    if not window_fires:
+                        return 0
+                    nid = _expression_mode_nid(m)
+                    return window_fires.get(nid, 0) if nid is not None else 0
+                fired_modes.sort(key=lambda m: -_wf(m))
+            # 2026-12-14：新槽创建后一次性持久化（含固定种子探索连接）。
+            # 原不保存 → 重启后槽丢失、连接重建，学习无法跨重启累积。
+            if created_any:
+                self._auto_save()
             return fired_modes[0]
         except Exception as e:
             logger.warning(f"snn_region: decide_expression_mode failed: {e}")
@@ -1642,6 +1680,27 @@ class SNNRegion:
         # 不预建连接:让训练时突触发生针对性创建(避免劫持)
         logger.info(f"snn_region: dynamic output {output_nid} exploration (lazy, synaptogenesis)")
 
+    def _ensure_expression_mode_slot(self, nid: int):
+        """幂等确保表达模式专属槽存在（神经元 + 探索连接）。
+
+        2026-12-14：专属 ID 区（3000-3003），不走通用 output_registry
+        （已耗尽）。若神经元不存在则创建为 OUTPUT，并补弱探索连接。
+        """
+        try:
+            was_new = nid >= self.snn.num_neurons
+            if was_new:
+                self.snn.add_neuron(nid, NeuronType.OUTPUT, threshold=1.0)
+            else:
+                n = self.snn.neurons[nid]
+                if n.neuron_type != NeuronType.OUTPUT:
+                    n.neuron_type = NeuronType.OUTPUT
+                    n.threshold = 1.0
+            self._ensure_expression_mode_exploration(nid)
+            return was_new
+        except Exception as e:
+            logger.warning(f"snn_region: ensure expression mode slot failed: {e}")
+            return False
+
     def _ensure_expression_mode_exploration(self, output_nid: int):
         """幂等确保表达模式槽有探索连接（已存在槽补连）。
 
@@ -1678,8 +1737,12 @@ class SNNRegion:
             hidden_pool = [h for h in range(16, 28) if h < self.snn.num_neurons]
             if not hidden_pool:
                 return
+            # 2026-12-14：固定种子（per slot）。原用全局 random.sample → 每次重启
+            # 探索连接不同，SNN 无法累积学习偏好（训练永不生效）。
+            # 固定种子让同一槽的探索连接跨重启稳定，学习可累积。
+            rng = random.Random(20241214 + output_nid)
             # 从隐藏层随机抽一半，弱驱动 0.30（能触发但不稳定主导）
-            picks = random.sample(hidden_pool, max(1, len(hidden_pool) // 2))
+            picks = rng.sample(hidden_pool, max(1, len(hidden_pool) // 2))
             for hid in picks:
                 self.snn.connect(hid, output_nid, weight=0.30, step=1)
             logger.info(
@@ -1936,6 +1999,7 @@ class SNNRegion:
             concept_relay_fired = [
                 nid for nid in range(_CONCEPT_RELAY_BASE, self.snn.num_neurons)
                 if self.snn.neurons[nid].last_fire_time >= 0
+                and not _is_expression_mode_slot(nid)
             ]
             if not concept_relay_fired:
                 return None  # 无概念激活，无预测可算
@@ -2012,6 +2076,7 @@ class SNNRegion:
             concept_relay_fired = [
                 nid for nid in range(_CONCEPT_RELAY_BASE, self.snn.num_neurons)
                 if self.snn.neurons[nid].last_fire_time >= 0
+                and not _is_expression_mode_slot(nid)
             ]
             # 若无放电（训练前无推理或概念未激活），主动用 _text_to_concepts
             # 驱动概念中继放电——训练路径必须让概念层真实参与，误差学习才有效。

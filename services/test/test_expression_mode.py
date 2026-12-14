@@ -52,7 +52,7 @@ def test_default_mode_is_both(monkeypatch):
     import services.brain.snn_region as sr
     region = sr.SNNRegion.__new__(sr.SNNRegion)
     # 模拟无槽（_ensure_dynamic_output_slot 返回 None）
-    region._ensure_dynamic_output_slot = lambda a: None
+    region._ensure_expression_mode_slot = lambda nid: None
     mode = region._decide_expression_mode({})
     assert mode == "both"
 
@@ -61,10 +61,9 @@ def test_silent_when_fired(monkeypatch):
     """SNN 放电 silent 槽 → 返回 silent。"""
     import services.brain.snn_region as sr
     region = sr.SNNRegion.__new__(sr.SNNRegion)
-    slots = {"expr_text": 300, "expr_voice": 301, "expr_both": 302, "expr_silent": 303}
-    region._ensure_dynamic_output_slot = lambda a: slots.get(a)
-    region.output_registry = type("R", (), {"get": lambda self, a: slots.get(a)})()
-    mode = region._decide_expression_mode({303: True})
+    # 专属固定 ID（3000-3003），mock slot ensure 为 no-op
+    region._ensure_expression_mode_slot = lambda nid: None
+    mode = region._decide_expression_mode({3003: True})
     assert mode == "silent"
 
 
@@ -72,10 +71,9 @@ def test_voice_when_fired(monkeypatch):
     """SNN 放电 voice 槽 → 返回 voice。"""
     import services.brain.snn_region as sr
     region = sr.SNNRegion.__new__(sr.SNNRegion)
-    slots = {"expr_text": 300, "expr_voice": 301, "expr_both": 302, "expr_silent": 303}
-    region._ensure_dynamic_output_slot = lambda a: slots.get(a)
-    region.output_registry = type("R", (), {"get": lambda self, a: slots.get(a)})()
-    mode = region._decide_expression_mode({301: True})
+    # 专属固定 ID（3000-3003），mock slot ensure 为 no-op
+    region._ensure_expression_mode_slot = lambda nid: None
+    mode = region._decide_expression_mode({3001: True})
     assert mode == "voice"
 
 
@@ -83,10 +81,9 @@ def test_window_fire_counts(monkeypatch):
     """窗口放电计数：both 放电 2 次胜 voice 1 次。"""
     import services.brain.snn_region as sr
     region = sr.SNNRegion.__new__(sr.SNNRegion)
-    slots = {"expr_text": 300, "expr_voice": 301, "expr_both": 302, "expr_silent": 303}
-    region._ensure_dynamic_output_slot = lambda a: slots.get(a)
-    region.output_registry = type("R", (), {"get": lambda self, a: slots.get(a)})()
-    mode = region._decide_expression_mode({}, {301: 1, 302: 2})
+    # 专属固定 ID（3000-3003），mock slot ensure 为 no-op
+    region._ensure_expression_mode_slot = lambda nid: None
+    mode = region._decide_expression_mode({}, {3001: 1, 3002: 2})
     assert mode == "both"
 
 
