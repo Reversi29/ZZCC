@@ -1636,6 +1636,27 @@ async def group_chat_create(req: GroupChatCreateRequest = None):
     return {"ok": True, "session": session}
 
 
+@router.get("/chat/voice/{filename}")
+async def group_chat_voice(filename: str):
+    """SNN 表达语音（微信语音气泡播放源）。
+
+    文件名白名单校验（只允许 snn_*.wav，防目录穿越）。
+    """
+    import os
+    from fastapi.responses import FileResponse
+    from fastapi import HTTPException
+    if not filename.startswith("snn_") or not filename.endswith(".wav"):
+        raise HTTPException(400, "无效语音文件")
+    # 禁止路径穿越
+    if "/" in filename or "\\" in filename or ".." in filename:
+        raise HTTPException(400, "无效语音文件")
+    config_dir = os.environ.get("BRAIN_CONFIG_DIR", "/app/config_data")
+    fpath = os.path.join(config_dir, "snn_voice", filename)
+    if not os.path.isfile(fpath):
+        raise HTTPException(404, "语音文件不存在")
+    return FileResponse(fpath, media_type="audio/wav")
+
+
 @router.post("/chat/message")
 async def group_chat_message(req: GroupChatMessageRequest):
     """用户发言 → SNN 表达 → LLM 回应 → 反馈回灌。返回一轮三方消息。"""

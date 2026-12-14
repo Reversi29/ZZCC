@@ -784,3 +784,12 @@ table.topo-table tr:hover td { background: rgba(88, 166, 255, 0.04); }
 .chat-audio { border-radius: 20px; }
 .chat-file { color: #58a6ff; }
 .chat-loc { color: #58a6ff; }
+
+/* SNN 表达语音气泡（微信语音样式） */
+.group-voice { display: flex; align-items: center; gap: 6px; margin-top: 6px; }
+.group-voice .voice-icon { font-size: 18px; }
+.group-voice .voice-bubble {
+  max-width: 220px; height: 36px; border-radius: 18px;
+  background: rgba(255,255,255,.08); border: 1px solid var(--border);
+  accent-color: var(--accent);
+}

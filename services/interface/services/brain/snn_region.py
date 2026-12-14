@@ -1189,6 +1189,53 @@ class SNNRegion:
             )
         return {"ok": True, "consolidated": consolidated, "count": len(consolidated)}
 
+    def _decide_expression_mode(self, outputs: Dict[int, bool],
+                               window_fires: Optional[Dict[int, int]] = None) -> str:
+        """SNN 自主决定表达方式（发育式：这是 SNN 学会的决策维度）。
+
+        注册 4 个表达模式输出动作槽，SNN 通过放电选择：
+          - expr_text   : 只发文字
+          - expr_voice  : 只发语音
+          - expr_both   : 文字+语音（默认，牙牙学语阶段最自然）
+          - expr_silent : 静默（SNN 选择不说话）
+
+        未学会（无放电/无槽）时默认 "both"——SNN 在学会表达方式之前
+        自然地同时用文字和语音，这与发育式架构一致（先广泛探索）。
+
+        Returns: "text" | "voice" | "both" | "silent"
+        """
+        try:
+            modes = ("text", "voice", "both", "silent")
+            # 确保槽存在（幂等），并收集放电的模式槽
+            fired_modes = []
+            for mode in modes:
+                slot = self._ensure_dynamic_output_slot(f"expr_{mode}")
+                if slot is None:
+                    continue
+                # 瞬时放电
+                # 已存在槽但无探索连接 → 补建（幂等，防单点固化）
+                self._ensure_expression_mode_exploration(slot)
+                # 瞬时放电
+                if outputs.get(slot, False):
+                    fired_modes.append(mode)
+                    continue
+                # 窗口放电（推理中间帧放电，最后帧可能已清零）
+                if window_fires and slot in window_fires and window_fires[slot] > 0:
+                    fired_modes.append(mode)
+            if not fired_modes:
+                # 未学会表达方式 → 默认 both（发育式：先探索，不急于收敛）
+                return "both"
+            # 多个模式放电 → 竞争强度排序（复用语块竞争逻辑）
+            # 简化：按放电次数多的优先，同次按注册序
+            if len(fired_modes) > 1:
+                # 取放电最多的（window_fires 计数），稳定排序
+                fired_modes.sort(key=lambda m: -(window_fires.get(
+                    self.output_registry.get(f"expr_{m}") or 0, 0) if window_fires else 0))
+            return fired_modes[0]
+        except Exception as e:
+            logger.warning(f"snn_region: decide_expression_mode failed: {e}")
+            return "both"
+
     def _fired_lexeme_ids(self, outputs: Dict[int, bool],
                            intent: Optional[str] = None) -> List[str]:
         """从放电输出中提取语块动作 ID（按竞争强度排序）。
@@ -1368,6 +1415,7 @@ class SNNRegion:
                         "lexeme_id": None,
                         "bitcode": True,
                         "bit_char": bit_char,
+                        "expression_mode": self._decide_expression_mode(outputs, window_fires),
                     },
                 )]
                 self._stats["lexeme_replies"] = self._stats.get("lexeme_replies", 0) + 1
@@ -1471,6 +1519,7 @@ class SNNRegion:
                     "reply_text": text,
                     "lexeme_id": lexeme_id,
                     "lexeme_roots": gen.get("roots", {}),
+                    "expression_mode": self._decide_expression_mode(outputs, window_fires),
                     # 组合生成兜底时，附加字根组合的字源结构注释
                     # （SNN 知道每个字由什么构字部件组成、为什么这样组合）
                     "composition": getattr(self, "_composition_used", None),
@@ -1560,6 +1609,11 @@ class SNNRegion:
                 self._ensure_dynamic_output_neuron(nid)
                 # 建立探索连接(隐藏层 → 新输出)
                 self._connect_dynamic_output_exploration(nid)
+                # 表达模式槽（expr_*）是决策维度，需弱驱动探索：
+                # 预建中等弱连接让 SNN 早期能均匀触发任一模式，
+                # 而非 lazy 永不放电（text 单点固化）。
+                if action.startswith("expr_"):
+                    self._connect_expression_mode_exploration(nid)
                 # 立即持久化
                 self._auto_save()
             return nid
@@ -1587,6 +1641,53 @@ class SNNRegion:
         """
         # 不预建连接:让训练时突触发生针对性创建(避免劫持)
         logger.info(f"snn_region: dynamic output {output_nid} exploration (lazy, synaptogenesis)")
+
+    def _ensure_expression_mode_exploration(self, output_nid: int):
+        """幂等确保表达模式槽有探索连接（已存在槽补连）。
+
+        2026-12-14：表达模式槽初建走 lazy（无连接），导致 text 单点固化。
+        此方法对已存在槽补建中等弱连接（与 _connect_expression_mode_exploration
+        同策略），使 SNN 能重新探索 voice/both/silent。
+
+        判据：槽无任何入边（in_edges 空）才补建。
+        """
+        try:
+            # 已有入边则不补（幂等）
+            has_in = False
+            for src, conns in self.snn.in_edges.items():
+                if output_nid in conns:
+                    has_in = True
+                    break
+            if has_in:
+                return
+            self._connect_expression_mode_exploration(output_nid)
+        except Exception as e:
+            logger.warning(f"snn_region: ensure expression mode exploration failed: {e}")
+    def _connect_expression_mode_exploration(self, output_nid: int):
+        """表达模式槽（expr_*）探索连接：中等弱驱动，均匀覆盖。
+
+        表达方式（text/voice/both/silent）是 SNN 的**决策维度**，不是
+        业务动作。若走 lazy 突触发生，只有偶然被强化的模式能放电，
+        其余永不放电路径 → 模式卡死单一（实测 text 单点固化）。
+
+        预建中等弱连接（0.30），让 SNN 早期能均匀触发任一模式，再通过
+        反馈学习收敛偏好——发育式「先广泛探索，后竞争收敛」。
+        """
+        import random
+        try:
+            hidden_pool = [h for h in range(16, 28) if h < self.snn.num_neurons]
+            if not hidden_pool:
+                return
+            # 从隐藏层随机抽一半，弱驱动 0.30（能触发但不稳定主导）
+            picks = random.sample(hidden_pool, max(1, len(hidden_pool) // 2))
+            for hid in picks:
+                self.snn.connect(hid, output_nid, weight=0.30, step=1)
+            logger.info(
+                f"snn_region: expression mode {output_nid} exploration → {picks} (w=0.30)"
+            )
+        except Exception as e:
+            logger.warning(f"snn_region: expression mode exploration failed: {e}")
+
 
     # ── 概念认知通道（通用认知学习）────────────────────────
 

@@ -146,6 +146,48 @@ def list_sessions() -> List[Dict[str, Any]]:
 _FOLLOWUP_CONF_THRESHOLD = 0.45
 
 
+def _snn_voice_url(session_id: Optional[str], snn_state: Dict[str, Any],
+                  reply_text: str) -> Optional[str]:
+    """SNN 表达方式 → 语音（微信语音气泡）。
+
+    依据 SNN 自己放电决定的 expression_mode（text/voice/both/silent）
+    决定是否合成语音：
+      - voice / both → 合成 wav，返回可访问 URL
+      - text / silent → 不发语音，返回 None
+
+    合成失败不影响主链路（牙牙学语阶段 SNN 说不清没关系）。
+    """
+    mode = str(snn_state.get("expression_mode") or "both")
+    if mode in ("text", "silent"):
+        return None
+    text = (reply_text or "").strip()
+    # silent 已排除；voice/text 不发语音；其余（voice/both）才合成
+    if mode not in ("voice", "both"):
+        return None
+    if not text:
+        return None
+    try:
+        import os
+        from services.brain.acoustic import synthesize_text, save_wav
+        # 只合成可发音内容：去掉模板话术（非 SNN 真实表达）与标点
+        if text.startswith("(SNN 暂时无法表达") or text.startswith("我判断这是"):
+            return None
+        pcm = synthesize_text(text)
+        if not pcm:
+            return None
+        config_dir = os.environ.get("BRAIN_CONFIG_DIR", "/app/config_data")
+        voice_dir = os.path.join(config_dir, "snn_voice")
+        os.makedirs(voice_dir, exist_ok=True)
+        sid = (session_id or "anon").replace("/", "_")[:24]
+        fname = f"snn_{sid}_{_now().replace(':', '').replace('-', '').replace(' ', '_')[:14]}_{os.urandom(2).hex()}.wav"
+        fpath = os.path.join(voice_dir, fname)
+        save_wav(pcm, fpath)
+        return f"/api/v1/brain/chat/voice/{fname}"
+    except Exception as e:
+        logger.warning("group_chat: snn voice synth failed: %s", e)
+        return None
+
+
 def _append(session: Dict[str, Any], sender: str, text: str,
             meta: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """追加一条消息并持久化。"""
@@ -306,9 +348,13 @@ async def _snn_express(engine, text: str, concepts: Dict[str, float],
     reply = None
     lexeme_id = None
     bit_char = None
+    expr_mode = "both"
     for act in (getattr(result, "actions", None) or []):
         if str(getattr(act, "type", "")) == "chat_reply":
             a_params = getattr(act, "params", None) or {}
+            # 表达方式：SNN 自己放电决定（text/voice/both/silent）。
+            # 未决定时默认 both（发育式：先探索，不急于收敛）。
+            expr_mode = a_params.get("expression_mode") or "both"
             # 只认带 lexeme_id 的（SNN 语块）；LLM 脑区产的 chat_reply 无
             # lexeme_id，跳过（不冒充 SNN 表达）。
             if a_params.get("lexeme_id"):
@@ -333,6 +379,7 @@ async def _snn_express(engine, text: str, concepts: Dict[str, float],
         "decision": getattr(result, "decision", None),
         "confidence": getattr(result, "confidence", 0.0),
         "reasoning": getattr(result, "reasoning", None),
+        "expression_mode": expr_mode,
     }
     if bit_char:
         state["bit_char"] = bit_char
@@ -416,9 +463,13 @@ async def run_round(engine, user_text: str, session_id: Optional[str] = None) ->
         logger.warning("group_chat SNN reason failed: %s", e)
         snn_text = f"(SNN 暂时无法表达：{e})"
 
+    # SNN 表达 → 语音（若 SNN 自己选择发语音）
+    voice_url = _snn_voice_url(session["id"], snn_state, snn_text)
+    if voice_url:
+        snn_state["voice_url"] = voice_url
     _append(session, "snn", snn_text,
             meta={"lexeme_id": snn_lexeme_id, "state": snn_state,
-                  "followup": followup})
+                  "followup": followup, "voice_url": voice_url})
 
     # 3. LLM 老师回应（评判+对话）
     llm_text = ""

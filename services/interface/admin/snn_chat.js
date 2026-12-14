@@ -110,11 +110,23 @@ function groupMessageHTML(m) {
   const body = m.sender === 'llm'
     ? String(m.text || '').replace(/\[SNN_VERDICT:(?:correct|wrong)\]/g, '').replace(/\n{3,}/g, '\n\n').trim()
     : m.text;
+  // SNN 表达语音（微信语音气泡）：SNN 自己选择发语音时合成
+  let voiceHTML = '';
+  const voiceUrl = (m.sender === 'snn') && (m.meta && (m.meta.voice_url || (m.meta.state && m.meta.state.voice_url)));
+  if (voiceUrl) {
+    voiceHTML = '<div class="group-voice"><span class="voice-icon">\ud83d\udc41\ufe0f</span>'
+      + '<audio controls preload="none" src="' + esc(voiceUrl) + '" class="voice-bubble"></audio></div>';
+  }
+  // SNN 静默（选择不说话）：显示静默提示
+  let silentHTML = '';
+  if (m.sender === 'snn' && m.meta && m.meta.state && m.meta.state.expression_mode === 'silent') {
+    silentHTML = '<div class="group-meta">\ud83e\udd14 SNN 保持静默</div>';
+  }
   return '<div class="chat-row ' + side + '">\n'
     + '  <div class="chat-avatar">' + meta.avatar + '</div>\n'
     + '  <div class="chat-bubble-wrap">\n'
     + '    <div class="chat-name">' + esc(meta.name) + '</div>\n'
-    + '    <div class="chat-bubble"><div class="chat-text">' + esc(body).replace(/\n/g, '<br>') + '</div>' + extra + '</div>\n'
+    + '    <div class="chat-bubble"><div class="chat-text">' + esc(body).replace(/\n/g, '<br>') + '</div>' + extra + voiceHTML + silentHTML + '</div>\n'
     + '    <div class="chat-time">' + time + '</div>\n'
     + '  </div>\n</div>';
 }
