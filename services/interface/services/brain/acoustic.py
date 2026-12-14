@@ -696,3 +696,83 @@ def synthesize_full_syllable(
         scale = 30000.0 / peak
         out = [int(v * scale) for v in out]
     return out
+
+
+# ── 完整句子 TTS（2026-12-14）──
+# 汉字序列 → 拼音（TONE3，数字附尾）→ 声母/韵母/声调拆分
+# → 逐音节 synthesize_full_syllable → 拼接。多音节句子。
+#
+# 复用 _INITIALS 声母表（与 phoneme_channel 同源），保证音节拆分一致。
+
+# 本地声母表（避免导入 phoneme_channel 的依赖，保持 acoustic 独立）
+_LOCAL_INITIALS = [
+    "zh", "ch", "sh", "b", "p", "m", "f", "d", "t", "n", "l",
+    "g", "k", "h", "j", "q", "x", "r", "z", "c", "s", "y", "w",
+]
+
+
+def _split_pinyin_syllable(py: str) -> Tuple[str, str, str]:
+    """拼音音节（TONE3）→ (声母, 韵母, 声调)。
+
+    "ni3" → ("n", "i", "3")；"hao3" → ("h", "ao", "3")；
+    "ai1" → ("", "ai", "1")（零声母）。
+    """
+    if not py:
+        return "", "", ""
+    # 声调数字在末尾
+    tone = ""
+    rest = py
+    if rest and rest[-1] in "1234":
+        tone = rest[-1]
+        rest = rest[:-1]
+    # 声母
+    initial = ""
+    for i in _LOCAL_INITIALS:
+        if rest.startswith(i):
+            initial = i
+            rest = rest[len(i):]
+            break
+    return initial, rest, tone
+
+
+def synthesize_text(
+    text: str,
+    duration_s: float = 0.25,
+    sample_rate: int = 16000,
+    amplitude: float = 0.5,
+    gap_s: float = 0.05,
+) -> List[int]:
+    """汉字/文本 → 整句 PCM（多音节拼接）。
+
+    Args:
+        text: 中文文本（逐字合成）
+        duration_s: 每音节时长
+        sample_rate: 采样率
+        amplitude: 振幅
+        gap_s: 音节间间隙
+
+    Returns:
+        16-bit PCM 列表（单声道）
+    """
+    try:
+        from pypinyin import lazy_pinyin, Style
+        pys = lazy_pinyin(text, style=Style.TONE3)
+    except ImportError:
+        return synthesize_syllable("a", "", duration_s, sample_rate, amplitude)
+
+    out: List[int] = []
+    gap = [0] * int(sample_rate * gap_s)
+    for py in pys:
+        initial, final, tone = _split_pinyin_syllable(py)
+        if not final:
+            continue
+        syl = synthesize_full_syllable(initial, final, tone, duration_s,
+                                       sample_rate, amplitude)
+        out.extend(syl)
+        out.extend(gap)
+
+    peak = max(1, max(abs(v) for v in out)) if out else 1
+    if peak > 30000:
+        scale = 30000.0 / peak
+        out = [int(v * scale) for v in out]
+    return out
