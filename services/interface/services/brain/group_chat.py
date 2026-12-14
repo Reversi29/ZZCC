@@ -300,6 +300,7 @@ async def _snn_express(engine, text: str, concepts: Dict[str, float],
     # 的假象，且反馈回灌的是 LLM 的话（训练信号失真）。
     reply = None
     lexeme_id = None
+    bit_char = None
     for act in (getattr(result, "actions", None) or []):
         if str(getattr(act, "type", "")) == "chat_reply":
             a_params = getattr(act, "params", None) or {}
@@ -308,6 +309,13 @@ async def _snn_express(engine, text: str, concepts: Dict[str, float],
             if a_params.get("lexeme_id"):
                 reply = a_params.get("reply_text") or str(getattr(act, "reason", "") or "")
                 lexeme_id = a_params.get("lexeme_id")
+                break
+            # 位编码表达（bitcode=True）：SNN 真正产出的字素，lexeme_id=None
+            # 但这是 SNN 自己的表达（非 LLM 冒充）。2026-12-14 修复：
+            # 此前只认 lexeme_id 导致 bitcode 回复被丢 → 牙牙学语模板。
+            if a_params.get("bitcode") or (getattr(act, "reason", "") and a_params.get("bit_char")):
+                reply = a_params.get("reply_text") or a_params.get("bit_char") or str(getattr(act, "reason", "") or "")
+                bit_char = a_params.get("bit_char") or str(getattr(act, "reason", "") or "")
                 break
     if not reply:
         # 无 SNN 语块：牙牙学语。用决策名表达（真实暴露 SNN 不会说/没拿稳），
@@ -321,6 +329,8 @@ async def _snn_express(engine, text: str, concepts: Dict[str, float],
         "confidence": getattr(result, "confidence", 0.0),
         "reasoning": getattr(result, "reasoning", None),
     }
+    if bit_char:
+        state["bit_char"] = bit_char
     return result, reply, lexeme_id, state
 
 
@@ -337,7 +347,8 @@ def _snn_uncertain(result: Any, lexeme_id: Optional[str],
     conf = float(state.get("confidence") or 0.0)
     if conf and conf < _FOLLOWUP_CONF_THRESHOLD:
         return True
-    if not lexeme_id:
+    # 位编码表达（bit_char）也算 SNN 真的说了话（字素），不判不确定
+    if not lexeme_id and not state.get("bit_char"):
         # 没选中任何语块 = 表达失败（牙牙学语）
         # 但要排除“本来就不该有语块”的情况（reason 本身失败已在外层捕获）
         return True
@@ -388,7 +399,7 @@ async def run_round(engine, user_text: str, session_id: Optional[str] = None) ->
             fu_cv["confused"] = max(fu_cv.get("confused", 0.0), 0.9)
             fu_result, fu_text, fu_lexeme_id, fu_state = await _snn_express(
                 engine, user_text, fu_cv, source="group_chat_followup")
-            if fu_text and fu_lexeme_id and "我判断这是" not in fu_text:
+            if fu_text and (fu_lexeme_id or fu_state.get("bit_char")) and "我判断这是" not in fu_text:
                 # SNN 成功说出疑问语块 → 追加为追问表达
                 followup = True
                 snn_text = fu_text
@@ -435,7 +446,8 @@ async def run_round(engine, user_text: str, session_id: Optional[str] = None) ->
     #    从不生效。故位编码训练用独立守卫（intent_elements 或 SNN_CHAR）。
     #    语块引导（[SNN_PHRASE]）同理由 LLM 主动给出，独立于 SNN 实际表达。
     _target_phrase = _parse_snn_phrase(llm_text)
-    if (snn_lexeme_id or _parse_snn_char(llm_text) or _target_phrase) and intent_elements:
+    _snn_bit_char = snn_state.get("bit_char")
+    if (snn_lexeme_id or _snn_bit_char or _parse_snn_char(llm_text) or _target_phrase) and intent_elements:
         try:
             from services.brain import snn_region as snn_mod
             region = snn_mod.snn_region
