@@ -26,6 +26,7 @@
 """
 from __future__ import annotations
 
+import math
 import struct
 import wave
 from typing import List, Optional, Tuple
@@ -382,3 +383,158 @@ def synthetic_vowel(freq_a: float = 400.0, freq_b: float = 1000.0,
              + 0.6 * math.sin(2 * math.pi * freq_b * t))
         out.append(int(16000 * v))
     return out
+
+
+# ═══════════════════════════════════════════════════════════
+# 声带 TTS 合成（2026-12-14）—— SNN 表达 → 可听语音
+# ═══════════════════════════════════════════════════════════
+# source-filter 模型：浊音源（声带脉冲串）→ 共振峰滤波器（声道）
+# → 时长包络（元音/辅音时长）。最小可行：单音节韵母合成。
+#
+# 设计：
+#   source  : glottal pulse（Rosenberg 类脉冲近似），周期 = 1/F0
+#   filter  : 级联 2-3 个二阶谐振器（共振峰 F1/F2/F3）
+#   contour : 声调 1/2/3/4 → F0 轨迹（阴平/阳平/上声/去声）
+#
+# 闭环自验证：合成 PCM → extract_f0 还原基频 → tone_contour_signature
+# 还原声调；→ extract_mfcc 还原共振峰。这是「听反馈闭环」的自动化替代。
+
+# 普通话韵母 → 共振峰（F1/F2/F3 Hz）。近似成人语音值。
+_FINALS_FORMANTS = {
+    "a":   (800, 1200, 2400),
+    "o":   (500, 900, 2400),
+    "e":   (500, 1500, 2500),
+    "i":   (300, 2200, 3000),
+    "u":   (350, 800, 2400),
+    "v":   (300, 2100, 2900),
+    "ai":  (750, 1500, 2500),
+    "ei":  (450, 2000, 2600),
+    "ao":  (700, 1100, 2400),
+    "ou":  (450, 950, 2400),
+    "an":  (750, 1300, 2500),
+    "en":  (500, 1600, 2500),
+    "ang": (750, 1200, 2400),
+    "eng": (500, 1400, 2500),
+    "ong": (550, 900, 2400),
+    "ia":  (750, 1300, 2400),
+    "ie":  (350, 2100, 2800),
+    "uo":  (500, 900, 2400),
+    "in":  (350, 2100, 2900),
+    "ing": (350, 2000, 2800),
+}
+
+# 声调 → F0 轮廓（起点/终点 Hz）。中文基频 70~500Hz。
+_TONE_F0 = {
+    "1": (220.0, 220.0),   # 阴平：高平
+    "2": (180.0, 240.0),   # 阳平：中升
+    "3": (180.0, 150.0),   # 上声：降升（简化降）
+    "4": (240.0, 150.0),   # 去声：全降
+    "":  (200.0, 200.0),   # 轻声：中平
+}
+
+
+def _glottal_pulse(n: int, period: float, sr: int) -> float:
+    """Rosenberg 近似声门脉冲：周期 period（采样），返回第 n 采样幅值。
+
+    脉冲集中在每周期前段（开放相），后段近零（闭合相）。
+    """
+    phase = (n % period) / period
+    if phase < 0.4:
+        return math.sin(math.pi * phase / 0.4) ** 2
+    return 0.0
+
+
+def _formant_filter(samples: List[float], formants: List[float],
+                    sr: int, q: float = 8.0) -> List[float]:
+    """级联二阶谐振器（共振峰滤波）。formants 为 F1/F2/F3 Hz。
+
+    每个共振峰一个二阶带通（谐振峰），Q 控制带宽。
+    """
+    out = list(samples)
+    for f in formants:
+        if f <= 0:
+            continue
+        r = math.exp(-math.pi * f / (q * sr))
+        theta = 2.0 * math.pi * f / sr
+        a1 = -2.0 * r * math.cos(theta)
+        a2 = r * r
+        gain = 1.0 - a1 - a2
+        y = [0.0, 0.0]
+        for i, x in enumerate(out):
+            y0 = gain * x - a1 * y[0] - a2 * y[1]
+            y[1], y[0] = y[0], y0
+            out[i] = y0
+    return out
+
+
+def synthesize_syllable(
+    final: str,
+    tone: str = "",
+    duration_s: float = 0.3,
+    sample_rate: int = 16000,
+    amplitude: float = 0.5,
+) -> List[int]:
+    """韵母+声调 → PCM（声带 TTS 最小可行）。
+
+    Args:
+        final: 韵母（如 "a"/"i"/"ao"）
+        tone: 声调 "1"~"4" 或 ""（轻声）
+        duration_s: 时长
+        sample_rate: 采样率
+        amplitude: 振幅（0-1）
+
+    Returns:
+        16-bit PCM 列表（单声道）
+    """
+    import math as _m
+    formants = _FINALS_FORMANTS.get(final, (800, 1200, 2400))
+    f0_start, f0_end = _TONE_F0.get(tone, (200.0, 200.0))
+    n = int(sample_rate * duration_s)
+
+    # F0 轨迹（线性插值，声调轮廓）
+    f0_traj = []
+    for i in range(n):
+        frac = i / max(1, n - 1)
+        f0_traj.append(f0_start + (f0_end - f0_start) * frac)
+
+    # 源：声门脉冲串，周期 = 1/F0（逐帧变周期）
+    source = []
+    for i in range(n):
+        f0 = f0_traj[i]
+        period = max(2.0, sample_rate / max(50.0, f0))
+        source.append(_glottal_pulse(i, period, sample_rate))
+
+    # 滤波：共振峰级联
+    filtered = _formant_filter(source, formants, sample_rate)
+
+    # 时长包络（起音/收尾防爆）
+    attack = max(1, int(sample_rate * 0.02))
+    release = max(1, int(sample_rate * 0.05))
+    out = []
+    for i, v in enumerate(filtered):
+        env = 1.0
+        if i < attack:
+            env = i / attack
+        elif i > n - release:
+            env = max(0.0, (n - i) / release)
+        out.append(int(amplitude * 20000 * env * v))
+
+    # 归一化防削波
+    peak = max(1, max(abs(v) for v in out))
+    if peak > 30000:
+        scale = 30000.0 / peak
+        out = [int(v * scale) for v in out]
+    return out
+
+
+def save_wav(samples: List[int], path: str, sample_rate: int = 16000) -> str:
+    """PCM → WAV 文件（人工听辨入口）。
+
+    声带 TTS 的「听反馈闭环」需要人工听辨，本方法产出标准 WAV 供播放。
+    """
+    with wave.open(path, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(struct.pack("<" + "h" * len(samples), *samples))
+    return path
