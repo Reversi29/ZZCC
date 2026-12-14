@@ -210,6 +210,99 @@ def compute_max_proliferate(hw: Dict, cpu_ratio: float = 0.7,
     return int(cap // 10 * 10)
 
 
+def nearest_neighbor_lags(src_hist: List, tgt_hist: List) -> List[int]:
+    """最近邻配对传播时延（v4，2026-12-14「step=4 集中」修复）。
+
+    对 src 的每次放电时间戳 st，找 tgt 在 st **之后最近的一次**放电时间 tt，
+    差值 d = tt - st 即一次传播时延证据。返回所有有效 d。
+
+    为什么不用 src_hist × tgt_hist 全笛卡尔积（v3 旧判据）：
+    两个独立活跃的神经元各自产生均匀时间戳，任意配对的差值中位数必然聚在
+    时间窗中值附近，不携带因果时延信息——生产实测因此坍缩成
+    {4: 5419, 5: 5391} 对称双峰。最近邻配对只取「紧跟其后」的传播事件，
+    才是真正的因果时延，分布随之拉开。
+
+    复杂度：src_hist 每次 bisect tgt_hist，O(|src| log |tgt|)。
+    """
+    import bisect
+    lags: List[int] = []
+    if not src_hist or not tgt_hist:
+        return lags
+    for st in src_hist:
+        i = bisect.bisect_right(tgt_hist, st)
+        if i < len(tgt_hist):
+            d = tgt_hist[i] - st
+            if d > 0:
+                lags.append(d)
+    return lags
+
+
+def all_pair_lags(src_hist: List, tgt_hist: List) -> List[int]:
+    """全配对传播时延（v3 旧判据，保留供对照测试/回归对比）。
+
+    已知缺陷：独立活跃神经元上产生窗口中值附近的伪相关双峰。
+    保留此函数仅为验证 v4 修复有效性（见 test_step_lag_pairing.py）。
+    """
+    return [tt - st for st in src_hist for tt in tgt_hist if 0 < tt - st]
+
+
+def _percentile(value: float, sorted_vals: List[float]) -> float:
+    """value 在已排序集合中的百分位（ties 取中位，全同值 → 0.5）。"""
+    import bisect
+    n = len(sorted_vals)
+    if n == 0:
+        return 0.5
+    less = bisect.bisect_left(sorted_vals, value)
+    upper = bisect.bisect_right(sorted_vals, value)
+    eq = upper - less
+    return (less + eq * 0.5) / n
+
+
+def relative_step_map(items: List, min_lag: int = 1, max_lag: int = 6,
+                      inverse: bool = False) -> Dict:
+    """相对快慢分位 → 目标步长（v5「step=4 集中」修复核心）。
+
+    为什么用分位而不是绝对时延/权重：
+    生产所有传播时延本身集中在 4-5 步，绝对判据把全网 step 压成
+    {4: 5434, 5: 5409} 对称双峰；更糟的是 step 反哺放电时序，形成
+    「step 大→传播慢→时延大→step 更大」的自证锁定。快慢是**相对**量：
+    这条边比别的边快还是慢，只有相对位置才携带信息。
+
+    映射方式：按 (value, 稳定出现序) 排序取全局秩，fraction = k/(n-1)，
+    step = round(min_lag + fraction * span)。这样
+      - 端点精确命中（最小值→min_lag、最大值→max_lag），分布铺满量程；
+      - 同值 ties 在排序后相邻，自然在其秩区间内均匀铺开（否则生产
+        {4: 5419, 5: 5409} 这类 ties 双峰分位后仍聚成双峰，修复失效）。
+
+    Args:
+        items: [(key, value)]，value 是时延（越小越快）或权重（越大越强）。
+        min_lag / max_lag: 目标步长范围。
+        inverse: False=默认（value 小 → step 小，用于时延）；
+                True（value 大 → step 小，用于权重：权重强=路径快）。
+
+    复杂度 O(n log n)。
+    """
+    if not items:
+        return {}
+    n = len(items)
+    span = max(0.0, float(max_lag) - float(min_lag))
+    if n == 1:
+        k, v = items[0]
+        q = 0.5
+        if inverse:
+            q = 1.0 - q
+        return {k: int(round(min_lag + q * span))}
+    order = sorted(range(n), key=lambda i: (items[i][1], i))
+    out: Dict = {}
+    for rank, idx in enumerate(order):
+        key, _v = items[idx]
+        q = rank / (n - 1)
+        if inverse:
+            q = 1.0 - q
+        out[key] = int(round(min_lag + q * span))
+    return out
+
+
 class DevelopmentDriver:
     """发育式结构形成驱动器。
 
@@ -793,50 +886,62 @@ class DevelopmentDriver:
         if not candidates:
             return 0
 
-        # v3：连续时延判据替代二值化。原判据 `conn.weight >= 0.4` 把 83 条
-        # 权重 0.38-0.40 的边全判为「弱相关」，一路加到 step_max=8——双端坍缩
-        # 的直接原因。现按「目标相对源的实测放电时延」定目标步长：时延 d 的
-        # 边目标步长就是 d，无放电证据的边保持当前步长不动。
+        # v5（2026-12-14「step=4 集中」）：相对快慢分位判据。
+        # 前几版失败的根因链：
+        #   v3 二值化 weight>=0.4 → 弱边全顶到 step_max，双端坍缩
+        #   v4 最近邻配对绝对时延 → 全网时延本身集中在 4-5，依旧对称双峰；
+        #       且 step 反哺放电时序形成自证锁定（step大→传播慢→时延大→step更大）
+        # 结论：快慢是**相对**量，绝对时延不携带「这条边比别的快还是慢」的信息。
+        # 本版：有放电证据的边按最近邻时延做**全局分位**映射到 [step_min,6]；
+        #       无证据边保持当前 step（不强行扰动）。
         MIN_LAG, MAX_LAG = self.p["step_min"], self.p["step_max"]
+        CAP = min(MAX_LAG, 6)  # 生产实测时延中位数最大 6，封顶避免极端
 
-        def _weight_target(w):
-            """权重 → 目标步长粗映射（无放电证据时的回退判据）。
-
-            权重高 = 强协同 = 路径应快 = 时延短（step 小）。
-            映射区间收到 6（生产实测放电时延中位数最大 6），避免弱边走到
-            step_max=8 的极端值。
-            """
-            keep = self.p["keep_weight"]
-            span = max(0.01, 1.0 - keep)
-            norm = max(0.0, min(1.0, (w - keep) / span))
-            cap = min(MAX_LAG, 6)
-            return max(MIN_LAG, int(round(cap - norm * (cap - MIN_LAG))))
-
-        def _lag_target(src, tgt, conn):
-            """实测放电时延 → 目标步长；无证据回退到权重映射（永不 None）。
-
-            有证据时优先实测时延（连续值，抗离群取中位）；无证据的边（长期
-            不参与激活的弱连接）用权重粗映射，保证步长分布不被二值化到两端。
-            """
+        # 1. 收集有证据边的最近邻时延中位（用于全局分位）
+        lag_items = []      # [(src,tgt), med_lag]
+        lag_cache = {}      # (src,tgt) -> med_lag or None
+        for src, tgt, conn in candidates:
             src_hist = recent_fire.get(src, [])
             tgt_hist = recent_fire.get(tgt, [])
-            if src_hist and tgt_hist:
-                lags = [tt - st for st in src_hist for tt in tgt_hist if 0 < tt - st]
-                if lags:
-                    lags.sort()
-                    med = lags[len(lags) // 2]
-                    return max(MIN_LAG, min(MAX_LAG, med))
-            return _weight_target(conn.weight)
+            lags = nearest_neighbor_lags(src_hist, tgt_hist)
+            if lags:
+                lags.sort()
+                med = lags[len(lags) // 2]
+                lag_cache[(src, tgt)] = med
+                lag_items.append(((src, tgt), med))
+            else:
+                lag_cache[(src, tgt)] = None
 
-        # 确定性取边：优先「有放电证据且步长不匹配」的边（可演化），
-        # 避免取到无证据边导致空转。按权重降序保证确定性。
+        # 2. 两类边各自全局分位 → 目标步长（时延越小越快；权重越强越快）
+        lag_step_map = relative_step_map(lag_items, MIN_LAG, CAP, inverse=False)
+
+        # 无证据边（长期不激活的弱连接）按**权重全局分位**映射，保证步长
+        # 分布不被压到端点。此前用绝对权重映射（cap - norm*(cap-min)）会把
+        # 权重 0.38-0.40 的边全顶到 step_max（双端坍缩根因）；分位版按相对
+        # 强弱铺开，弱边自然落在大步长侧但不越界。
+        weight_items = [
+            ((src, tgt), conn.weight)
+            for src, tgt, conn in candidates
+            if lag_cache.get((src, tgt)) is None
+        ]
+        weight_step_map = relative_step_map(
+            weight_items, MIN_LAG, CAP, inverse=True)
+
+        # 3. 确定性取边：优先「有证据且步长不匹配」，其次无证据边按权重分位，
+        #    同档内按权重降序保证确定性。
         scored = []
         for src, tgt, conn in candidates:
-            ts = _lag_target(src, tgt, conn)
-            if ts != conn.step:
-                scored.append((0, ts, -conn.weight, src, tgt, conn))
+            med = lag_cache.get((src, tgt))
+            if med is not None and (src, tgt) in lag_step_map:
+                ts = lag_step_map[(src, tgt)]
+                pri = 0 if ts != conn.step else 1
+            elif (src, tgt) in weight_step_map:
+                ts = weight_step_map[(src, tgt)]
+                pri = 1 if ts != conn.step else 2
             else:
-                scored.append((1, ts, -conn.weight, src, tgt, conn))
+                ts = conn.step
+                pri = 3
+            scored.append((pri, ts, -conn.weight, src, tgt, conn))
         scored.sort(key=lambda e: (e[0], e[2], e[3], e[4]))
         n_evolve = max(1, int(len(candidates) * self.p["step_evolve_rate"]))
         for _pri, ts, _w, src, tgt, conn in scored[:n_evolve]:
