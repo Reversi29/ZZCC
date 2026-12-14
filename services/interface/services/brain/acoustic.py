@@ -467,12 +467,54 @@ def _formant_filter(samples: List[float], formants: List[float],
     return out
 
 
+def _split_f0_span(total_s: float, init_s: float, tone: str,
+                   sample_rate: int) -> Tuple[Tuple[float, float],
+                                              Tuple[float, float]]:
+    """声母段/韵母段各自的 F0 区间（按总时长切片，保证轨迹连续单调）。
+
+    浊音声母段占据音节总时长的 init_s/total_s 比例，F0 从声调起点
+    走到该比例的进度点；韵母段从进度点走到终点。这样拼接后整体单调，
+    声调签名不被声母段破坏。
+
+    Args:
+        total_s: 音节总时长（声母+韵母）
+        init_s: 声母段时长
+        tone: 声调
+
+    Returns:
+        ((init_f0_start, init_f0_end), (final_f0_start, final_f0_end))
+    """
+    f0_start, f0_end = _TONE_F0.get(tone, (200.0, 200.0))
+    if init_s <= 0 or total_s <= 0:
+        return (f0_start, f0_start), (f0_start, f0_end)
+    ratio = min(1.0, init_s / total_s)
+    init_end = f0_start + (f0_end - f0_start) * ratio
+    return (f0_start, init_end), (init_end, f0_end)
+
+
+def _voiced_source(n: int, f0_start: float, f0_end: float,
+                   sr: int) -> List[float]:
+    """声门脉冲源（共享 F0 轨迹）。
+
+    声母段与韵母段复用同一 F0 轮廓（线性插值），保证拼接后
+    F0 连续，声调签名不被声母段破坏。
+    """
+    out = []
+    for i in range(n):
+        frac = i / max(1, n - 1)
+        f0 = f0_start + (f0_end - f0_start) * frac
+        period = max(2.0, sr / max(50.0, f0))
+        out.append(_glottal_pulse(i, period, sr))
+    return out
+
+
 def synthesize_syllable(
     final: str,
     tone: str = "",
     duration_s: float = 0.3,
     sample_rate: int = 16000,
     amplitude: float = 0.5,
+    f0_range: Optional[Tuple[float, float]] = None,
 ) -> List[int]:
     """韵母+声调 → PCM（声带 TTS 最小可行）。
 
@@ -482,27 +524,22 @@ def synthesize_syllable(
         duration_s: 时长
         sample_rate: 采样率
         amplitude: 振幅（0-1）
+        f0_range: 可选 F0 区间（起点/终点 Hz）。缺省用声调完整轮廓；
+                  传了则覆盖（声母拼接时用切片保证轨迹连续）。
 
     Returns:
         16-bit PCM 列表（单声道）
     """
     import math as _m
     formants = _FINALS_FORMANTS.get(final, (800, 1200, 2400))
-    f0_start, f0_end = _TONE_F0.get(tone, (200.0, 200.0))
+    if f0_range is not None:
+        f0_start, f0_end = f0_range
+    else:
+        f0_start, f0_end = _TONE_F0.get(tone, (200.0, 200.0))
     n = int(sample_rate * duration_s)
 
-    # F0 轨迹（线性插值，声调轮廓）
-    f0_traj = []
-    for i in range(n):
-        frac = i / max(1, n - 1)
-        f0_traj.append(f0_start + (f0_end - f0_start) * frac)
-
-    # 源：声门脉冲串，周期 = 1/F0（逐帧变周期）
-    source = []
-    for i in range(n):
-        f0 = f0_traj[i]
-        period = max(2.0, sample_rate / max(50.0, f0))
-        source.append(_glottal_pulse(i, period, sample_rate))
+    # 源：声门脉冲串（共享 F0 轨迹）
+    source = _voiced_source(n, f0_start, f0_end, sample_rate)
 
     # 滤波：共振峰级联
     filtered = _formant_filter(source, formants, sample_rate)
@@ -538,3 +575,124 @@ def save_wav(samples: List[int], path: str, sample_rate: int = 16000) -> str:
         wf.setframerate(sample_rate)
         wf.writeframes(struct.pack("<" + "h" * len(samples), *samples))
     return path
+
+
+# ── 声母（辅音）合成（2026-12-14）──
+# 声母分两类：
+#   浊音声母（m/n/l/r）：有周期性声源，用声门脉冲 + 鼻腔/舌位共振峰
+#   清音声母（b/p/d/t/g/k/j/q/x/zh/ch/sh/z/c/s/f/h）：噪声源 + 短促时长
+#
+# 实现：清音 = 白噪声 × 短时包络（爆破/擦音），浊音 = 声门脉冲 × 共振峰。
+# 完整音节 = 声母段 + 韵母段（声调轮廓横跨声母段→韵母段，切片保证连续）。
+
+# 浊音声母（周期声源）
+_VOICED_INITIALS = {"m", "n", "l", "r"}
+# 清音声母（噪声源）
+_UNVOICED_INITIALS = {
+    "b", "p", "d", "t", "g", "k", "j", "q", "x",
+    "zh", "ch", "sh", "z", "c", "s", "f", "h",
+}
+# 零声母（y/w 在 pypinyin 中作声母处理，但实际是介音，直接并入韵母）
+_GLIDE_INITIALS = {"y", "w"}
+
+
+def _noise_source(n: int, sr: int, seed: int = 42) -> List[float]:
+    """白噪声源（清音声母）。固定 seed 保证可复现。"""
+    import random as _r
+    rng = _r.Random(seed)
+    return [rng.uniform(-1.0, 1.0) for _ in range(n)]
+
+
+def _fricative_env(n: int, sr: int, attack_ms: float = 5.0,
+                   release_ms: float = 20.0) -> List[float]:
+    """擦音包络：快速起音 + 缓慢收尾（擦音持续段）。"""
+    attack = max(1, int(sr * attack_ms / 1000.0))
+    release = max(1, int(sr * release_ms / 1000.0))
+    out = []
+    for i in range(n):
+        env = 1.0
+        if i < attack:
+            env = i / attack
+        elif i > n - release:
+            env = max(0.0, (n - i) / release)
+        out.append(env)
+    return out
+
+
+def _initial_formant(initial: str) -> List[float]:
+    """声母 → 共振峰近似（浊音用）。"""
+    # 唇音（b/p/m/f）→ 低 F1；舌根音（g/k/h）→ 中 F1；舌尖音→ 高 F1
+    if initial in ("m",):
+        return (250.0, 1000.0, 2400.0)   # 鼻音：低 F1，鼻腔共振
+    if initial in ("n",):
+        return (280.0, 1600.0, 2500.0)
+    if initial in ("l",):
+        return (350.0, 1300.0, 2500.0)
+    if initial in ("r",):
+        return (350.0, 1200.0, 2100.0)
+    return (300.0, 1100.0, 2400.0)
+
+
+def synthesize_full_syllable(
+    initial: str = "",
+    final: str = "",
+    tone: str = "",
+    duration_s: float = 0.3,
+    sample_rate: int = 16000,
+    amplitude: float = 0.5,
+) -> List[int]:
+    """完整音节（声母+韵母+声调）→ PCM。
+
+    Args:
+        initial: 声母（如 "b"/"zh"/""），y/w 视为介音并入韵母
+        final: 韵母（如 "a"/"ao"）
+        tone: 声调 "1"~"4" 或 ""（轻声）
+        duration_s: 韵母段时长（声母段另加）
+        sample_rate: 采样率
+        amplitude: 振幅（0-1）
+
+    Returns:
+        16-bit PCM 列表（单声道）
+    """
+    # y/w 介音：并入韵母（pypinyin 把它们当声母，实际是零声母介音）
+    if initial in _GLIDE_INITIALS:
+        initial = ""
+
+    # 无声母 → 直接返回纯韵母段（不生成噪声/声母段）
+    if not initial:
+        return synthesize_syllable(final, tone, duration_s, sample_rate,
+                                   amplitude)
+
+    init_s = duration_s * 0.4
+    if initial in _VOICED_INITIALS:
+        # 浊音：声门脉冲 + 声母共振峰
+        # F0 按总时长切片（声母段走前 ratio，韵母段走后 1-ratio），
+        # 拼接后轨迹单调，声调签名不被破坏。
+        (i_fs, i_fe), (f_fs, f_fe) = _split_f0_span(
+            duration_s + init_s, init_s, tone, sample_rate)
+        n_init = int(sample_rate * init_s)
+        source = _voiced_source(n_init, i_fs, i_fe, sample_rate)
+        init_pcm_f = _formant_filter(source, list(_initial_formant(initial)),
+                                    sample_rate)
+        init_pcm = [int(amplitude * 18000 * v) for v in init_pcm_f]
+        # 韵母段用切片 F0（轨迹连续）
+        final_pcm = synthesize_syllable(final, tone, duration_s, sample_rate,
+                                        amplitude, f0_range=(f_fs, f_fe))
+    else:
+        # 清音：噪声 × 短促包络（爆破/擦音）
+        n_init = int(sample_rate * duration_s * 0.25)
+        noise = _noise_source(n_init, sample_rate)
+        env = _fricative_env(n_init, sample_rate)
+        init_pcm = [int(amplitude * 8000 * noise[i] * env[i])
+                    for i in range(n_init)]
+        # 韵母段完整轮廓（清音声母无周期源，无连续性约束）
+        final_pcm = synthesize_syllable(final, tone, duration_s, sample_rate,
+                                        amplitude)
+
+    # 拼接：声母段 + 韵母段（韵母包络攻击从声母末端自然衔接）
+    out = init_pcm + final_pcm
+    peak = max(1, max(abs(v) for v in out))
+    if peak > 30000:
+        scale = 30000.0 / peak
+        out = [int(v * scale) for v in out]
+    return out
