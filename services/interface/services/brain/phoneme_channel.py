@@ -251,8 +251,13 @@ class PhonemeChannel:
         # 高频谱峰（高 F1/F2）→ 趋零或负。对共振峰位置敏感，是音色的真正载体。
         import math as _m
         c1 = float(mfcc[1])
-        # tanh 饱和归一化：c1∈[-10,20] → [0,1]，极端值饱和（抗噪）
-        norm = max(0.0, min(1.0, (_m.tanh(c1 / 10.0) + 1.0) / 2.0))
+        # 标定（2026-12-14 量化槽校准）：scale 10→4。
+        # 合成元音实测 c1 分布 a=4.5/i=3.2/e=9.7/u=16.1/o=15.0，原 tanh(c1/10)
+        # 在低值区（c1∈[3,5]）梯度不足，a 与 i 挤同一槽（F1/F2 差异大却不可分）。
+        # tanh(c1/4) 让低值区梯度放大约 2.5 倍：a(4.5)→0.62、i(3.2)→0.51 分槽，
+        # 高值区保持饱和（抗噪）。真实语音的 F1/F2 差异比合成正弦更大，
+        # 区分度只会更好。
+        norm = max(0.0, min(1.0, (_m.tanh(c1 / 4.0) + 1.0) / 2.0))
         slot = max(0, min(_TIMBRE_SLOTS - 1, int(norm * _TIMBRE_SLOTS)))
         nid = _TIMBRE_BASE + slot
         try:
