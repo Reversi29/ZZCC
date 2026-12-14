@@ -63,7 +63,7 @@ def test_silent_when_fired(monkeypatch):
     region = sr.SNNRegion.__new__(sr.SNNRegion)
     # 专属固定 ID（3000-3003），mock slot ensure 为 no-op
     region._ensure_expression_mode_slot = lambda nid: None
-    mode = region._decide_expression_mode({3003: True})
+    mode = region._decide_expression_mode({2943: True})
     assert mode == "silent"
 
 
@@ -73,7 +73,7 @@ def test_voice_when_fired(monkeypatch):
     region = sr.SNNRegion.__new__(sr.SNNRegion)
     # 专属固定 ID（3000-3003），mock slot ensure 为 no-op
     region._ensure_expression_mode_slot = lambda nid: None
-    mode = region._decide_expression_mode({3001: True})
+    mode = region._decide_expression_mode({2941: True})
     assert mode == "voice"
 
 
@@ -83,7 +83,7 @@ def test_window_fire_counts(monkeypatch):
     region = sr.SNNRegion.__new__(sr.SNNRegion)
     # 专属固定 ID（3000-3003），mock slot ensure 为 no-op
     region._ensure_expression_mode_slot = lambda nid: None
-    mode = region._decide_expression_mode({}, {3001: 1, 3002: 2})
+    mode = region._decide_expression_mode({}, {2941: 1, 2942: 2})
     assert mode == "both"
 
 

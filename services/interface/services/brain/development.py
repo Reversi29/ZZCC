@@ -56,8 +56,8 @@ _DEV_END = 199
 # 功能链目标：核心输出神经元（决策输出 32-37）与概念区起点
 _CORE_OUTPUTS = (32, 33, 34, 35, 36, 37)   # 决策输出层
 _CONCEPT_START = 220                        # 概念区起点
-_EXPR_MODE_BASE = 3000                     # 表达模式槽起点（专属区，非概念区）
-_EXPR_MODE_END = _EXPR_MODE_BASE + 3       # 表达模式槽终点（3000-3003）
+_EXPR_MODE_BASE = 2940                     # 表达模式槽起点（紧邻生产 max_id，非概念区）
+_EXPR_MODE_END = _EXPR_MODE_BASE + 3       # 表达模式槽终点（2940-2943）
 
 
 def _is_expression_mode_zone(nid: int) -> bool:

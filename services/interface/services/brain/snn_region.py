@@ -319,11 +319,11 @@ _CONCEPT_LEARN_ETA = 0.12    # 概念槽学习率（独立于微学习 eta，训
 # 2026-12-14：expr_* 原走通用 output_registry，但 _MAX_OUTPUT_SLOTS=196
 # 已被 96 个 lexeme 槽占满（100-195），register 静默回退到 hash%6+32
 # 固定槽 → 功能从未真正生效。
-# 改用专属常量 ID 区（3000-3003，空闲区），且**不注册进 output_registry**：
+# 改用专属常量 ID 区（2940-2943，紧邻 max_id，避免 add_neuron 填充间隙），且**不注册进 output_registry**：
 # 注册会让 expr 槽混入 all_actions() 的决策遍历（line 1893/1945/2037/2136），
 # 被 _decision_for_output 当普通动作参与决策竞争。
 # 专属区避开：核心区 0-39、动态区 40-199、感受/连续区 200-219、概念区 220-2939。
-_EXPR_MODE_BASE = 3000        # 表达模式槽起点
+_EXPR_MODE_BASE = 2940        # 表达模式槽起点（紧邻生产 max_id=2939，无填充间隙）
 _EXPR_MODE_ORDER = ("text", "voice", "both", "silent")   # 顺序 = ID 偏移
 _EXPR_MODE_NAMES = tuple("expr_" + m for m in _EXPR_MODE_ORDER)
 _EXPR_MODE_NIDS = tuple(_EXPR_MODE_BASE + i for i in range(4))
