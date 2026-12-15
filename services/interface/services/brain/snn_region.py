@@ -324,6 +324,7 @@ _CONCEPT_LEARN_ETA = 0.12    # 概念槽学习率（独立于微学习 eta，训
 # 被 _decision_for_output 当普通动作参与决策竞争。
 # 专属区避开：核心区 0-39、动态区 40-199、感受/连续区 200-219、概念区 220-2939。
 _EXPR_MODE_BASE = 2940        # 表达模式槽起点（紧邻生产 max_id=2939，无填充间隙）
+_EXPR_MODE_THRESHOLD = 0.45      # expr 槽放电阈值（软决策：弱驱动可触发，多源竞争）
 _EXPR_MODE_ORDER = ("text", "voice", "both", "silent")   # 顺序 = ID 偏移
 _EXPR_MODE_NAMES = tuple("expr_" + m for m in _EXPR_MODE_ORDER)
 _EXPR_MODE_NIDS = tuple(_EXPR_MODE_BASE + i for i in range(4))
@@ -582,6 +583,22 @@ class SNNRegion:
         self._tonic_levels: Dict[int, float] = {}
         # tonic/phasic 分离开关（生产默认关，观测验证后再开）
         self._tonic_phasic_enabled = False
+
+        # 2026-12-15：启动即补连表达模式探索边。
+        # 根因（实测）：补连块原在 __init__ 早期（SNN.load 后），补连成功
+        # 但被 __init__ 后续流程（channel/development 初始化）清除 → 探索边
+        # 永不持久化。移到 __init__ 最末尾，所有初始化完成后补连，确保
+        # 探索边（w=0.60, cLTP）在内存态与落盘中都存在。
+        # 权重 0.60（原 0.30）：阈值降至 0.45 后，单源放电即可过阈值
+        # （隐藏层稀疏放电，0.30 单源不足）。
+        try:
+            for _mode in _EXPR_MODE_ORDER:
+                _nid = _expression_mode_nid(_mode)
+                if _nid is not None:
+                    self._ensure_expression_mode_slot(_nid)
+            self._auto_save()
+        except Exception as _e:
+            logger.warning(f"snn_region: init expr mode slot failed: {_e}")
 
     def _register_signal_type(self, sig_type: str) -> int:
         """注册信号类型到动态输入槽(新类型有新槽,不挤占旧槽)。
@@ -1689,12 +1706,16 @@ class SNNRegion:
         try:
             was_new = nid >= self.snn.num_neurons
             if was_new:
-                self.snn.add_neuron(nid, NeuronType.OUTPUT, threshold=1.0)
+                self.snn.add_neuron(nid, NeuronType.OUTPUT, threshold=_EXPR_MODE_THRESHOLD)
             else:
                 n = self.snn.neurons[nid]
                 if n.neuron_type != NeuronType.OUTPUT:
                     n.neuron_type = NeuronType.OUTPUT
-                    n.threshold = 1.0
+                # 阈值统一压低：expr 槽是软决策维度，弱驱动（隐藏层稀疏放电）
+                # 也应能触发。2026-12-15 实测 threshold=1.0 下隐藏层仅放电 1/16
+                # （单源 0.30）永不达阈值 → expr 槽永不放电 → 模式卡死默认。
+                # 0.45：单源 0.30 不触发，双源 0.60 触发（竞争仍有效）。
+                n.threshold = _EXPR_MODE_THRESHOLD
             self._ensure_expression_mode_exploration(nid)
             return was_new
         except Exception as e:
@@ -1711,13 +1732,15 @@ class SNNRegion:
         判据：槽无任何入边（in_edges 空）才补建。
         """
         try:
-            # 已有入边则不补（幂等）
-            has_in = False
-            for src, conns in self.snn.in_edges.items():
-                if output_nid in conns:
-                    has_in = True
-                    break
-            if has_in:
+            # 已有**探索边**（src in 16-27）则不补（幂等）
+            # 2026-12-15：判据改为「是否已有隐藏层探索边」，而非「是否有任何入边」。
+            # 原判据（是否有入边）会因 2940 已有 1420→2940 学习边而跳过补连 →
+            # text 槽无探索边，竞争不公平。改判据：只要 16-27 源未连本槽就补。
+            _existing_srcs = self.snn.in_edges.get(output_nid, {})
+            _has_exploration = any(
+                _src for _src in _existing_srcs if 16 <= _src <= 27
+            )
+            if _has_exploration:
                 return
             self._connect_expression_mode_exploration(output_nid)
         except Exception as e:
@@ -1744,7 +1767,7 @@ class SNNRegion:
             # 从隐藏层随机抽一半，弱驱动 0.30（能触发但不稳定主导）
             picks = rng.sample(hidden_pool, max(1, len(hidden_pool) // 2))
             for hid in picks:
-                self.snn.connect(hid, output_nid, weight=0.30, step=1)
+                self.snn.connect(hid, output_nid, weight=0.60, step=1)
                 # cLTP 永久记忆豁免：探索连接不被睡眠/稳态修剪清除。
                 # 2026-12-15：实测探索连接 w=0.30 被 sleep_prune 剪掉（落盘 0 入边），
                 # expr 槽永不放电 → 模式卡死。设 memory_stage=2 永久豁免修剪。
@@ -2804,6 +2827,101 @@ class SNNRegion:
             return {"signal_type": signal_type, "total": 0, "distribution": {}, "error": str(e)}
 
     # ── 反馈学习 ────────────────────────────────────────────
+
+    def train_expression_mode(self, signal: NeuralSignal, mode: str,
+                              was_correct: bool = True,
+                              eta: float = 0.02) -> dict:
+        """训练 SNN 学会选择表达模式（text/voice/both/silent）。
+
+        表达模式是 SNN 的决策维度，与业务决策同等重要——用户说
+        「SNN 早晚要自己说话」，voice 偏好必须靠反馈学会，
+        不能靠默认值硬填。
+
+        难点：expr 槽 2940-2943 落在 concept_freeze_start=220 冻结区内，
+        _reward_modulated_strengthen 的目标冻结保护会直接 return（保护
+        概念区 220+ 不被外部驱动污染）。此处训练的是**专属决策槽**，
+        不是概念内容，故临时关闭 plasticity_core_freeze（仅本次训练）。
+
+        Args:
+            signal: 原始信号（重放输入模式，让隐藏层放电形成因果链）
+            mode: "text" | "voice" | "both" | "silent"
+            was_correct: True 强化该模式；False 削弱该模式（竞争收敛）
+            eta: 学习步长
+
+        Returns: 学习结果摘要
+        """
+        slot = _expression_mode_nid(mode)
+        if slot is None:
+            return {"ok": False, "reason": f"unknown expression mode: {mode}"}
+        try:
+            self._ensure_expression_mode_slot(slot)
+        except Exception:
+            pass
+        try:
+            input_neurons = self._encode_signal(signal)
+        except Exception as e:
+            return {"ok": False, "reason": f"encode failed: {e}"}
+
+        strength = 2.0 + (signal.urgency / 100.0) * 3.0
+        # expr 槽在概念冻结区内；临时关闭冻结允许它成为学习目标。
+        # 恢复在 finally，不泄漏到其他训练路径。
+        saved_freeze = self.snn.plasticity_core_freeze
+        self.snn.plasticity_core_freeze = False
+        try:
+            if was_correct:
+                strengthened = 0
+                fired = False
+                for _ in range(3):
+                    self.snn.reset_learning_state()
+                    self.snn.inject_pattern(input_neurons, strength)
+                    self.snn.step()  # 输入放电 → 隐藏层
+                    self.snn.step()  # 隐藏层放电
+                    # 外部注入目标槽 → 放电 → 回溯强化因果链（隐藏层→slot）
+                    self.snn.inject_input(slot, 2.0)
+                    outputs = self.snn.step()
+                    if outputs.get(slot, False):
+                        fired = True
+                        strengthened += self.snn._reward_modulated_strengthen(
+                            slot, eta=eta, auto_create=True,
+                            auto_create_weight=0.30,
+                            restrict_to_hidden=True, cap_weight=1.5,
+                        )
+                        break
+                # 训练累积保护：本次创建的/已有的 slot 入边全部设 cLTP（豁免修剪）。
+                # 2026-12-15 实测：auto_create 创建 w=0.15 边（fLTP）被回收 →
+                # 训练不累积，25→2941 训练后即消失。设 memory_stage=2 永久豁免。
+                for src, conns in self.snn.out_edges.items():
+                    conn = conns.get(slot)
+                    if conn is not None and conn.memory_stage < 2:
+                        conn.memory_stage = 2
+                self._stats["training_count"] += 1
+                return {"ok": True, "mode": mode, "slot": slot,
+                        "was_correct": True, "fired": fired,
+                        "strengthened": strengthened}
+            else:
+                # 惩罚该模式：削弱驱动源→slot 的兴奋性入边（温和，保留下限）
+                self.snn.reset_learning_state()
+                self.snn.inject_pattern(input_neurons, strength)
+                self.snn.step()
+                self.snn.step()
+                weakened = 0
+                for src, conns in self.snn.out_edges.items():
+                    conn = conns.get(slot)
+                    if conn is not None and conn.weight > 0:
+                        # 只削弱本次放电路径（与 train_from_feedback 方向2 一致）
+                        if src == slot:
+                            continue
+                        src_neuron = self.snn.neurons[src] if src < len(self.snn.neurons) else None
+                        if src_neuron is None or src_neuron.last_fire_time < 0:
+                            continue
+                        conn.weight = max(0.10, conn.weight * 0.92)
+                        weakened += 1
+                self._stats["training_count"] += 1
+                self._stats["edges_penalized"] += weakened
+                return {"ok": True, "mode": mode, "slot": slot,
+                        "was_correct": False, "weakened": weakened}
+        finally:
+            self.snn.plasticity_core_freeze = saved_freeze
 
     def train_from_feedback(
         self,
