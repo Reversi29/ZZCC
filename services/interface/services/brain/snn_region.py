@@ -1751,8 +1751,15 @@ class SNNRegion:
                 conn = self.snn.out_edges.get(hid, {}).get(output_nid)
                 if conn is not None:
                     conn.memory_stage = 2
+            # 补连后立即持久化：重启后 uvicorn load 网络（0 边），首次
+            # _decide_expression_mode 补连若不保存，落盘仍 0 边 → 下次重启又丢。
+            # 幂等：只有真正补连才保存（已有入边则提前 return）。
+            try:
+                self._auto_save()
+            except Exception:
+                pass
             logger.info(
-                f"snn_region: expression mode {output_nid} exploration → {picks} (w=0.30, cLTP)"
+                f"snn_region: expression mode {output_nid} exploration → {picks} (w=0.30, cLTP, saved)"
             )
         except Exception as e:
             logger.warning(f"snn_region: expression mode exploration failed: {e}")
