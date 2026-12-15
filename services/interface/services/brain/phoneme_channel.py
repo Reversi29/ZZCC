@@ -46,10 +46,23 @@ _PHONEME_MAX = 1300          # 上限（防爆炸，2026-12-12 从 1200 提高�
 _TIMBRE_BASE = 1080
 _TIMBRE_SLOTS = 8             # 8 个 MFCC 量化槽（0-7）
 
+# ── F0 轨迹频带槽（2026-12-15，感知侧句内韵律记忆）──
+# F0 轨迹逐帧量化到 4 个频带，让 SNN 感知「基频随时间移动」：
+#   高频带 → 低频带 = 句调下沉（declination）
+#   低频带 → 高频带 = 句调上升（疑问句）
+#   中段突起 = 重音
+# 与声调槽（1060-1063 单帧方向）互补：声调槽是单帧静态方向，
+# F0 轨迹槽是**跨帧动态轨迹**——SNN 时序记忆的载体。
+_F0_TRAJ_BASE = 1088
+_F0_TRAJ_BANDS = 4            # 4 个频带（低/中低/中高/高）
+_F0_TRAJ_LO = 70.0            # 频带下限 Hz
+_F0_TRAJ_HI = 500.0           # 频带上限 Hz
+
 # ── 固定块保护区间：动态 init/fin 不得落入 ──
-# 声调槽 1060-1063、中继 1070-1077、音色槽 1080-1087
+# 声调槽 1060-1063、中继 1070-1077、音色槽 1080-1087、
+# F0 轨迹频带槽 1088-1091
 _FIXED_BLOCK_START = 1060
-_FIXED_BLOCK_END = 1087
+_FIXED_BLOCK_END = 1091
 
 # ── 音素中继子网（隔离精确放电组合，与字源通道同架构）──
 _PHONEME_RELAY_BASE = 1070    # 音素中继神经元起点
@@ -306,6 +319,102 @@ class PhonemeChannel:
             else:
                 temporal.append({})
         return temporal
+
+    # ── F0 轨迹频带注入（2026-12-15，感知侧句内韵律记忆）──
+    # F0 逐帧轨迹 → 4 个频带槽，逐时间步注入。让 SNN 感知整句 F0
+    # 如何随时间移动（下沉/上升/重音），而非单帧静态声调方向。
+    def f0_temporal_from_frames(
+        self, f0_frames: List[Tuple[int, float, float]],
+        max_steps: int = 10,
+    ) -> List[Dict[int, float]]:
+        """F0 帧序列 → 逐时间步频带槽注入权重。
+
+        Args:
+            f0_frames: [(frame_idx, f0_hz, voiced_prob), ...]
+                （extract_f0 输出；f0=0 清音段）
+            max_steps: 决策窗口步数上限（step_with_learning 默认 10）
+
+        Returns:
+            [{nid: strength}, ...]，列表下标 = 时间步；
+            清音帧/无有效 F0 返回对应空 dict（该步不注入）。
+        """
+        import math as _m
+        # 提取有声音帧的 F0 序列
+        frames = [(f[0], f[1]) for f in f0_frames if f[1] > 0.0]
+        if not frames:
+            return []
+        # 帧数超过决策窗口时均匀下采样（保留首末，中间均匀取）
+        if len(frames) > max_steps:
+            step_size = len(frames) / max_steps
+            frames = [frames[int(i * step_size)] for i in range(max_steps)]
+
+        # ── 句内相对归一化（2026-12-15 关键修复）──
+        # 绝对 Hz 映射对句内相对变化不敏感：一句 F0 全在 160-220Hz（band 2 范围内）
+        # 时，句调下沉（212→166Hz）被完全抹平，频带恒不变。
+        # 改用句内 F0 的 min/max 归一化：句内最低→频带 0，最高→频带 3。
+        # 这样 SNN 感知的是「F0 在句内的相对位置」——下沉/上升/重音
+        # 作为**相对轨迹**涌现，而非绝对音高。绝对音高由声调槽承载。
+        f0s = [f[1] for f in frames]
+        # 稳健极值（IQR 法）：起音瞬态（清音噪声段 F0 估计器误判 500Hz）
+        # 会拉高句内 max，把整条相对轨迹压到频带 0。用四分位 + 1.5 IQR
+        # 界定离群，只取**句内主体**的 F0 范围作归一化基准——长短序列
+        # 都稳健（分位法在短序列上剔除力不足）。
+        _srt = sorted(f0s)
+        _q1 = _srt[len(_srt) // 4]
+        _q3 = _srt[(len(_srt) * 3) // 4]
+        _iqr = _q3 - _q1
+        _lo_bound = _q1 - 1.5 * _iqr
+        _hi_bound = _q3 + 1.5 * _iqr
+        _inlier = [f for f in _srt
+                   if _lo_bound <= f <= _hi_bound] or _srt
+        _lo = _inlier[0]
+        _hi = _inlier[-1]
+        _span = max(1e-6, _hi - _lo)
+
+        temporal: List[Dict[int, float]] = []
+        for _idx, f0 in frames:
+            # 句内相对位置 0.0（句内最低）→ 1.0（句内最高）
+            rel = (f0 - _lo) / _span
+            rel = max(0.0, min(0.999, rel))
+            band = max(0, min(_F0_TRAJ_BANDS - 1, int(rel * _F0_TRAJ_BANDS)))
+            nid = _F0_TRAJ_BASE + band
+            try:
+                self._ensure(nid)
+            except Exception:
+                temporal.append({})
+                continue
+            temporal.append({nid: 2.5})
+        return temporal
+
+    def _f0_traj_nid(self, f0: float) -> Optional[int]:
+        """F0 Hz → 频带槽神经元 ID（对数映射）。
+
+        对数映射：人耳对频率感知近似对数，低频分辨率高。
+        f0 ∈ [_F0_TRAJ_LO, _F0_TRAJ_HI] 对数映射到 [0, bands)。
+        """
+        import math as _m
+        if f0 <= 0:
+            return None
+        lo, hi = _F0_TRAJ_LO, _F0_TRAJ_HI
+        norm = (_m.log(f0) - _m.log(lo)) / (_m.log(hi) - _m.log(lo))
+        norm = max(0.0, min(0.999, norm))
+        band = int(norm * _F0_TRAJ_BANDS)
+        nid = _F0_TRAJ_BASE + band
+        try:
+            self._ensure(nid)
+        except Exception:
+            return None
+        return nid
+
+    def f0_band_from_hz(self, f0: float) -> int:
+        """F0 Hz → 频带索引 0.._F0_TRAJ_BANDS-1（诊断用）。"""
+        import math as _m
+        if f0 <= 0:
+            return 0
+        lo, hi = _F0_TRAJ_LO, _F0_TRAJ_HI
+        norm = (_m.log(f0) - _m.log(lo)) / (_m.log(hi) - _m.log(lo))
+        norm = max(0.0, min(0.999, norm))
+        return int(norm * _F0_TRAJ_BANDS)
 
     def encode_text(self, text: str) -> List[int]:
         """文本 → 音素输入神经元列表（逐字去重）。"""

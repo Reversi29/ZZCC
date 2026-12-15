@@ -919,8 +919,12 @@ def synthesize_text(
     _base = 200.0
     if f0_override:
         _base = (f0_override[0] + f0_override[1]) / 2.0
-    # 疑问句检测：末尾有 ？/吗/呢/么
-    _is_q = any(c in text for c in "？?吗呢么")
+    # 疑问句检测：**句末**有 ？/吗/呢/么（2026-12-15 修复）。
+    # 原 any(c in text) 会把「怎么样」的「么」误判为疑问句（句中么）。
+    # 改为只查句末字符——疑问标记在句尾，句中「么」不影响。
+    _stripped = text.strip()
+    _is_q = bool(_stripped) and any(
+        _stripped.endswith(q) for q in ("？", "?", "吗", "呢", "么"))
     try:
         _plan = _prosody_plan(pys, base_f0=_base, is_question=_is_q)
     except Exception:

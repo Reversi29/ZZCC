@@ -625,6 +625,10 @@ class SNNRegion:
         # 帧级时序注入重置：每信号开始清空，仅当本信号含 MFCC 帧序列时
         # 由 audio_mfcc 分支重新填充（避免上次推理的时序权重泄漏到本次）。
         self._last_timbre_temporal = None
+        # F0 轨迹频带时序注入（2026-12-15，感知侧句内韵律记忆）
+        self._last_f0_temporal = None
+        # 音色+F0 合并后的统一声学时序（step_with_learning 只吃一个 temporal）
+        self._last_acoustic_temporal = None
         sig_type = (signal.type or "").lower()
         nid = _SIGNAL_TO_NEURON.get(sig_type)
         if nid is not None:
@@ -743,6 +747,44 @@ class SNNRegion:
                                 if nid not in neurons:
                                     neurons.append(nid)
                 except Exception:
+                    pass
+                # ── F0 轨迹时序（2026-12-15，感知侧句内韵律记忆）──
+                # F0 逐帧序列 → 4 个频带槽逐帧注入，让 SNN 感知整句 F0
+                # 轨迹（下沉/上升/重音）。与声调槽（单帧方向）互补：
+                # 轨迹槽是**跨帧动态**——SNN 时序记忆的载体。
+                try:
+                    payload = signal.payload or {}
+                    af0 = payload.get("audio_f0")
+                    if af0 and self._has_phoneme():
+                        # extract_f0 输出 [(frame_idx, f0_hz, voiced_prob), ...]
+                        if isinstance(af0, list) and af0 and isinstance(
+                                af0[0], (list, tuple)) and len(af0[0]) >= 2:
+                            f0_temporal = self._phoneme_ch.f0_temporal_from_frames(
+                                [tuple(f) for f in af0])
+                            self._last_f0_temporal = f0_temporal
+                        else:
+                            self._last_f0_temporal = None
+                        # 合并音色 + F0 轨迹为统一声学时序（step_with_learning
+                        # 只吃一个 temporal_weights 列表）。逐步合并：
+                        # 同一时间步的音色槽与 F0 频带槽一起注入。
+                        _merged: List[Dict[int, float]] = []
+                        _n_t = max(
+                            len(self._last_timbre_temporal or []),
+                            len(self._last_f0_temporal or []),
+                        )
+                        for _si in range(_n_t):
+                            _s: Dict[int, float] = {}
+                            _tt = self._last_timbre_temporal or []
+                            if _si < len(_tt):
+                                _s.update(_tt[_si])
+                            _ft = self._last_f0_temporal or []
+                            if _si < len(_ft):
+                                _s.update(_ft[_si])
+                            _merged.append(_s)
+                        self._last_acoustic_temporal = _merged or None
+                except Exception:
+                    self._last_f0_temporal = None
+                    self._last_acoustic_temporal = None
                     pass
                 # ── 音素语义域统计学习(多模态共现) ──
                 # 音素共现 → 语音语义域（「听」维度）。与字形域平行：
@@ -2541,7 +2583,9 @@ class SNNRegion:
                 sustain_weights = {**sustain_weights, **tonic_weights}
             outputs, boundary_detected, window_fires, activity_trace = self.snn.step_with_learning(
                 input_neurons, strength, weights=cont_weights, sustain_weights=sustain_weights or None
-                , temporal_weights=getattr(self, "_last_timbre_temporal", None)
+                , temporal_weights=getattr(
+                    self, "_last_acoustic_temporal",
+                    getattr(self, "_last_timbre_temporal", None))
             )
 
             # 活动流：最近一次推理的逐帧放电序列（供流式消费/反刍）
