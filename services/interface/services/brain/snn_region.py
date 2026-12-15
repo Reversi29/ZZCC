@@ -1745,8 +1745,14 @@ class SNNRegion:
             picks = rng.sample(hidden_pool, max(1, len(hidden_pool) // 2))
             for hid in picks:
                 self.snn.connect(hid, output_nid, weight=0.30, step=1)
+                # cLTP 永久记忆豁免：探索连接不被睡眠/稳态修剪清除。
+                # 2026-12-15：实测探索连接 w=0.30 被 sleep_prune 剪掉（落盘 0 入边），
+                # expr 槽永不放电 → 模式卡死。设 memory_stage=2 永久豁免修剪。
+                conn = self.snn.out_edges.get(hid, {}).get(output_nid)
+                if conn is not None:
+                    conn.memory_stage = 2
             logger.info(
-                f"snn_region: expression mode {output_nid} exploration → {picks} (w=0.30)"
+                f"snn_region: expression mode {output_nid} exploration → {picks} (w=0.30, cLTP)"
             )
         except Exception as e:
             logger.warning(f"snn_region: expression mode exploration failed: {e}")
