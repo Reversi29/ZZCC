@@ -474,6 +474,12 @@ class Perception:
                             f0 = extract_f0(samples, sr)
                             fr.features["audio_f0_track"] = [
                                 round(x[1], 3) for x in f0]
+                            # 完整帧元组（帧号, F0, voiced_prob）——F0 轨迹时序注入
+                            # 用完整元组而非纯 F0 列表，保留帧序号与浊音度，
+                            # f0_temporal_from_frames 按帧序做下采样。
+                            fr.features["audio_f0"] = [
+                                [int(x[0]), round(float(x[1]), 3), float(x[2])]
+                                for x in f0]
                             fr.features["audio_f0_voiced"] = float(
                                 sum(1 for x in f0 if x[1] > 0.0) / max(1, len(f0)))
                             fr.features["audio_tone"] = tone_contour_signature(f0)

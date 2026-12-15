@@ -226,7 +226,8 @@ class ReasoningEngineV2:
         # （list[list[float]]），均非 float——不能走上面 visual_/audio_
         # 的 float 过滤，需单独按原始类型回写。
         pfeats_ac = perception.features or {}
-        for _k in ("audio_tone", "audio_mfcc", "audio_f0_track", "audio_f0_voiced"):
+        for _k in ("audio_tone", "audio_mfcc", "audio_f0_track",
+                   "audio_f0", "audio_f0_voiced"):
             if _k in pfeats_ac and pfeats_ac[_k] is not None:
                 signal.payload = dict(signal.payload or {})
                 signal.payload[_k] = pfeats_ac[_k]

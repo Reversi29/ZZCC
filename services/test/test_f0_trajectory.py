@@ -86,3 +86,48 @@ class TestF0Temporal:
         inlier = [f for f in srt if f <= hi_bound] or srt
         hi = inlier[-1]
         assert hi < 300, f"瞬态未剔除: hi={hi}"
+
+
+class TestInferenceChain:
+    """推理链注入：audio_f0 → F0 轨迹频带槽 → 跨帧时序注入。"""
+
+    def _make_sig(self):
+        from models.brain import NeuralSignal
+        # 构造下降句 F0 帧序列
+        frames = [[i, round(220.0 - i * 5.0, 3), 0.9] for i in range(12)]
+        return NeuralSignal(
+            type="chat", modality="audio",
+            payload={"text": "今天天气怎么样", "audio_f0": frames},
+            source="group_chat", urgency=50)
+
+    def test_encode_signal_sets_f0_temporal(self):
+        """_encode_signal 后 _last_f0_temporal 非空（跨帧轨迹注入）。"""
+        import os
+        os.environ.setdefault("BRAIN_LEXEME_GENERATION", "1")
+        from services.brain import snn_region as sr
+        r = sr.snn_region
+        sig = self._make_sig()
+        try:
+            r._encode_signal(sig)
+        except Exception:
+            pass
+        assert r._last_f0_temporal, "F0 轨迹时序未注入"
+
+    def test_f0_band_trajectory_descending(self):
+        """F0 轨迹频带序列：首高末低（句调下沉）。"""
+        import os
+        os.environ.setdefault("BRAIN_LEXEME_GENERATION", "1")
+        from services.brain import snn_region as sr
+        r = sr.snn_region
+        sig = self._make_sig()
+        try:
+            r._encode_signal(sig)
+        except Exception:
+            pass
+        bands = []
+        for s in (r._last_f0_temporal or []):
+            for k in s:
+                if 1088 <= k <= 1091:
+                    bands.append(k - 1088)
+        assert bands, "无频带槽"
+        assert bands[0] > bands[-1], f"句调下沉未捕捉: {bands}"
