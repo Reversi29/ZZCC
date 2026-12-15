@@ -58,6 +58,21 @@ _F0_TRAJ_BANDS = 4            # 4 个频带（低/中低/中高/高）
 _F0_TRAJ_LO = 70.0            # 频带下限 Hz
 _F0_TRAJ_HI = 500.0           # 频带上限 Hz
 
+# ── 停顿槽（2026-12-15，跨句停顿感知）──
+# 感知侧第 3 维度：停顿时长。F0 轨迹槽感知「句内相对音高移动」，
+# 停顿槽感知「句界/词间停顿时长」——清音连续帧数 → 停顿强度。
+# 2 槽：短停顿（词界）/长停顿（句界）。SNN 从停顿感知节奏结构。
+_PAUSE_BASE = 1092
+_PAUSE_SHORT = 0              # 短停顿（词界，1-3 清音帧）
+_PAUSE_LONG = 1               # 长停顿（句界，≥4 清音帧）
+_PAUSE_NIDS = (_PAUSE_BASE, _PAUSE_BASE + 1)
+# 停顿分档（帧移 25ms）：
+#   1-4 帧（25-100ms）= 短停顿（词界/轻声）
+#   ≥15 帧（≥375ms）  = 长停顿（句界/语义停顿）
+# 中间 5-14 帧是合成音节间隙（0.35s），不作停顿——那是字界正常呼吸，
+# 不是 SNN 需要感知的语义结构。句界停顿明显更长（人类句间 0.4-0.8s）。
+_PAUSE_LONG_THRESHOLD = 15    # ≥15 帧（375ms）→ 长停顿（句界）
+
 # ── 固定块保护区间：动态 init/fin 不得落入 ──
 # 声调槽 1060-1063、中继 1070-1077、音色槽 1080-1087、
 # F0 轨迹频带槽 1088-1091
@@ -384,6 +399,103 @@ class PhonemeChannel:
                 temporal.append({})
                 continue
             temporal.append({nid: 2.5})
+        return temporal
+
+    def pause_temporal_from_f0_frames(
+        self, f0_frames: List[Tuple[int, float, float]],
+        max_steps: int = 10,
+    ) -> List[Dict[int, float]]:
+        """F0 帧序列 → 逐时间步停顿槽注入权重。
+
+        停顿 = 连续清音帧（f0=0 或 voiced_prob 低）。相邻有声帧的
+        帧号跳跃反映停顿时长。检测到停顿（≥1 清音帧）时在对应时间步
+        注入停顿槽：
+          - 短停顿（1-3 帧）→ _PAUSE_SHORT 槽（词界）
+          - 长停顿（≥4 帧）→ _PAUSE_LONG 槽（句界）
+        让 SNN 感知「节奏结构」——词间小停、句界大停，而非只知音高。
+
+        Args:
+            f0_frames: [(frame_idx, f0_hz, voiced_prob), ...]
+            max_steps: 决策窗口步数上限
+
+        Returns:
+            [{nid: strength}, ...]，列表下标 = 时间步；
+            无停顿帧返回空 dict。
+        """
+        if not f0_frames:
+            return []
+        # 逐帧判定有声/清音：f0>0 且 voiced_prob 不低 → 有声
+        voiced_flags = []
+        for f in f0_frames:
+            _f0 = float(f[1]) if len(f) > 1 else 0.0
+            _vp = float(f[2]) if len(f) > 2 else (1.0 if _f0 > 0 else 0.0)
+            voiced_flags.append(1 if (_f0 > 0.0 and _vp > 0.3) else 0)
+
+        # 找停顿段：只检测**两个有声段之间**的清音段（句内停顿）。
+        # 音频首尾的静音是正常起止，不是句界停顿——忽略。
+        # 有声段 = 连续 voiced=1 的帧；两段之间的清音 = 停顿。
+        n = len(voiced_flags)
+        # 找有声段
+        voiced_segs = []  # [(start_idx, end_idx_exclusive)]
+        i = 0
+        while i < n:
+            if voiced_flags[i] == 1:
+                j = i
+                while j < n and voiced_flags[j] == 1:
+                    j += 1
+                voiced_segs.append((i, j))
+                i = j
+            else:
+                i += 1
+
+        pauses = []  # [(start_frame_idx, duration_frames)]
+        # 相邻有声段之间的清音段才是停顿（≥1 帧）
+        for k in range(len(voiced_segs) - 1):
+            seg_end = voiced_segs[k][1]
+            next_start = voiced_segs[k + 1][0]
+            dur = next_start - seg_end
+            if dur >= 1:
+                start = f0_frames[seg_end][0] if seg_end < len(f0_frames) else seg_end
+                pauses.append((start, dur))
+
+        if not pauses:
+            return []
+
+        # 停顿在时间轴上的位置 → 时间步映射（均匀下采样到决策窗口）
+        total = len(f0_frames)
+        temporal: List[Dict[int, float]] = []
+        # 构建帧级停顿标记（每帧：该帧是否停顿中）
+        pause_at_frame = [0] * total
+        for start_f, dur in pauses:
+            # 找到对应帧索引（帧号可能不等于索引）
+            for fi in range(total):
+                if f0_frames[fi][0] >= start_f:
+                    for k in range(min(dur, total - fi)):
+                        pause_at_frame[fi + k] = max(pause_at_frame[fi + k], dur)
+                    break
+
+        # 均匀下采样到 max_steps 步
+        for step in range(max_steps):
+            # 该步对应帧范围
+            f_start = int(step * total / max_steps)
+            f_end = max(f_start + 1, int((step + 1) * total / max_steps))
+            # 该步内最大停顿
+            max_pause = max(pause_at_frame[f_start:f_end], default=0)
+            if max_pause > 0:
+                # 长停顿 → 句界槽；短停顿 → 词界槽
+                slot = (_PAUSE_LONG if max_pause >= _PAUSE_LONG_THRESHOLD
+                        else _PAUSE_SHORT)
+                nid = _PAUSE_BASE + slot
+                try:
+                    self._ensure(nid)
+                except Exception:
+                    temporal.append({})
+                    continue
+                # 停顿强度：时长越强，注入越强（封顶 3.0）
+                strength = min(3.0, 1.0 + max_pause * 0.3)
+                temporal.append({nid: strength})
+            else:
+                temporal.append({})
         return temporal
 
     def _f0_traj_nid(self, f0: float) -> Optional[int]:

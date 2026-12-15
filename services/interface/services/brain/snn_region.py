@@ -690,7 +690,9 @@ class SNNRegion:
         self._last_timbre_temporal = None
         # F0 轨迹频带时序注入（2026-12-15，感知侧句内韵律记忆）
         self._last_f0_temporal = None
-        # 音色+F0 合并后的统一声学时序（step_with_learning 只吃一个 temporal）
+        # 停顿感知时序注入（2026-12-15，跨句停顿）
+        self._last_pause_temporal = None
+        # 音色+F0+停顿 合并后的统一声学时序（step_with_learning 只吃一个 temporal）
         self._last_acoustic_temporal = None
         sig_type = (signal.type or "").lower()
         nid = _SIGNAL_TO_NEURON.get(sig_type)
@@ -827,13 +829,23 @@ class SNNRegion:
                             self._last_f0_temporal = f0_temporal
                         else:
                             self._last_f0_temporal = None
-                        # 合并音色 + F0 轨迹为统一声学时序（step_with_learning
-                        # 只吃一个 temporal_weights 列表）。逐步合并：
-                        # 同一时间步的音色槽与 F0 频带槽一起注入。
+                        # 停顿感知（2026-12-15）：F0 帧序列 → 停顿槽
+                        # （词界/句界）。清音连续帧检测停顿时长，让 SNN
+                        # 感知节奏结构——词间小停、句界大停。
+                        try:
+                            _pause_temporal = self._phoneme_ch.pause_temporal_from_f0_frames(
+                                [tuple(f) for f in af0]) if af0 else None
+                            self._last_pause_temporal = _pause_temporal
+                        except Exception:
+                            self._last_pause_temporal = None
+                        # 合并音色 + F0 轨迹 + 停顿为统一声学时序
+                        # （step_with_learning 只吃一个 temporal_weights 列表）。
+                        # 同一时间步的三种槽一起注入。
                         _merged: List[Dict[int, float]] = []
                         _n_t = max(
                             len(self._last_timbre_temporal or []),
                             len(self._last_f0_temporal or []),
+                            len(self._last_pause_temporal or []),
                         )
                         for _si in range(_n_t):
                             _s: Dict[int, float] = {}
@@ -843,10 +855,14 @@ class SNNRegion:
                             _ft = self._last_f0_temporal or []
                             if _si < len(_ft):
                                 _s.update(_ft[_si])
+                            _pt = self._last_pause_temporal or []
+                            if _si < len(_pt):
+                                _s.update(_pt[_si])
                             _merged.append(_s)
                         self._last_acoustic_temporal = _merged or None
                 except Exception:
                     self._last_f0_temporal = None
+                    self._last_pause_temporal = None
                     self._last_acoustic_temporal = None
                     pass
                 # ── 音素语义域统计学习(多模态共现) ──
