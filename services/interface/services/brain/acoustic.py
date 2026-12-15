@@ -27,9 +27,10 @@
 from __future__ import annotations
 
 import math
+import os
 import struct
 import wave
-from typing import List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 # ── 参数 ──────────────────────────────────────────────
 _F0_MIN = 70.0        # Hz，中文基频下限（男声约 90~150）
@@ -515,6 +516,7 @@ def synthesize_syllable(
     sample_rate: int = 16000,
     amplitude: float = 0.5,
     f0_range: Optional[Tuple[float, float]] = None,
+    timbre_slot: Optional[str] = None,
 ) -> List[int]:
     """韵母+声调 → PCM（声带 TTS 最小可行）。
 
@@ -532,6 +534,18 @@ def synthesize_syllable(
     """
     import math as _m
     formants = _FINALS_FORMANTS.get(final, (800, 1200, 2400))
+    # 神经音频流：SNN 放电音色槽（0-7）→ 共振峰形状微调
+    # 音色槽 0-7 对应 MFCC 量化档；用其位置微调 F1（低频偏移）。
+    # 槽 0（低 F1）→ 共振峰下移，槽 7（高 F1）→ 上移。
+    if timbre_slot is not None:
+        try:
+            _slot = int(timbre_slot)
+            _shift = (_slot - 3.5) * 30.0  # 槽中心 3.5，±3.5 → ±105Hz
+            formants = (formants[0] + _shift,
+                         formants[1] + _shift * 0.5,
+                         formants[2])
+        except Exception:
+            pass
     if f0_range is not None:
         f0_start, f0_end = f0_range
     else:
@@ -640,6 +654,8 @@ def synthesize_full_syllable(
     duration_s: float = 0.3,
     sample_rate: int = 16000,
     amplitude: float = 0.5,
+    f0_range_override: Optional[Tuple[float, float]] = None,
+    timbre_slot: Optional[str] = None,
 ) -> List[int]:
     """完整音节（声母+韵母+声调）→ PCM。
 
@@ -658,16 +674,42 @@ def synthesize_full_syllable(
     if initial in _GLIDE_INITIALS:
         initial = ""
 
+    # 神经音频流：SNN 放电声调槽 → F0 轮廓（覆盖默认声调表）
+    # 让 SNN「自己的放电」决定音高，而非规则查表。
+    if f0_range_override:
+        _f0_ov = f0_range_override
+        _split = _split_f0_span(duration_s, duration_s * 0.5, tone, sample_rate)
+
     # 无声母 → 直接返回纯韵母段（不生成噪声/声母段）
     if not initial:
         return synthesize_syllable(final, tone, duration_s, sample_rate,
-                                   amplitude)
+                                   amplitude, f0_range=f0_range_override,
+                                   timbre_slot=timbre_slot)
 
     init_s = duration_s * 0.4
     if initial in _VOICED_INITIALS:
         # 浊音：声门脉冲 + 声母共振峰
         # F0 按总时长切片（声母段走前 ratio，韵母段走后 1-ratio），
         # 拼接后轨迹单调，声调签名不被破坏。
+        if f0_range_override:
+            # 神经音频流：SNN 放电决定 F0——用 override 直接控制韵母段
+            final_pcm = synthesize_syllable(final, tone, duration_s,
+                                            sample_rate, amplitude,
+                                            f0_range=_f0_ov,
+                                            timbre_slot=timbre_slot)
+            # 声母段用 override 起点（保持 F0 连续）
+            (i_fs, i_fe) = (_f0_ov[0], _f0_ov[0])
+            n_init = int(sample_rate * init_s)
+            source = _voiced_source(n_init, i_fs, i_fe, sample_rate)
+            init_pcm_f = _formant_filter(
+                source, list(_initial_formant(initial)), sample_rate)
+            init_pcm = [int(amplitude * 18000 * v) for v in init_pcm_f]
+            out = init_pcm + final_pcm
+            peak = max(1, max(abs(v) for v in out))
+            if peak > 30000:
+                scale = 30000.0 / peak
+                out = [int(v * scale) for v in out]
+            return out
         (i_fs, i_fe), (f_fs, f_fe) = _split_f0_span(
             duration_s + init_s, init_s, tone, sample_rate)
         n_init = int(sample_rate * init_s)
@@ -677,7 +719,8 @@ def synthesize_full_syllable(
         init_pcm = [int(amplitude * 18000 * v) for v in init_pcm_f]
         # 韵母段用切片 F0（轨迹连续）
         final_pcm = synthesize_syllable(final, tone, duration_s, sample_rate,
-                                        amplitude, f0_range=(f_fs, f_fe))
+                                        amplitude, f0_range=(f_fs, f_fe),
+                                        timbre_slot=timbre_slot)
     else:
         # 清音：噪声 × 短促包络（爆破/擦音）
         n_init = int(sample_rate * duration_s * 0.25)
@@ -687,7 +730,8 @@ def synthesize_full_syllable(
                     for i in range(n_init)]
         # 韵母段完整轮廓（清音声母无周期源，无连续性约束）
         final_pcm = synthesize_syllable(final, tone, duration_s, sample_rate,
-                                        amplitude)
+                                        amplitude, f0_range=f0_range_override,
+                                        timbre_slot=timbre_slot)
 
     # 拼接：声母段 + 韵母段（韵母包络攻击从声母末端自然衔接）
     out = init_pcm + final_pcm
@@ -741,6 +785,7 @@ def synthesize_text(
     sample_rate: int = 16000,
     amplitude: float = 0.5,
     gap_s: float = 0.05,
+    acoustic_profile: Optional[Dict[str, Any]] = None,
 ) -> List[int]:
     """汉字/文本 → 整句 PCM（多音节拼接）。
 
@@ -750,10 +795,39 @@ def synthesize_text(
         sample_rate: 采样率
         amplitude: 振幅
         gap_s: 音节间间隙
+        acoustic_profile: SNN 放电率生成的声学参数（神经音频流）。
+            键：timbre（音色索引 0-7）、rate（语速倍率）、
+            f0_range（(起点,终点) Hz）、timbre_rate（音色放电率）。
+            None 时用默认规则表。
 
     Returns:
         16-bit PCM 列表（单声道）
     """
+    # ── 神经音频流：SNN 放电率调制声学参数 ──
+    # SNN 放电音色槽（1080-1087）→ 音色索引 → 共振峰形状；
+    # 放电声调槽（1060-1063）→ F0 轮廓；放电率 → 语速。
+    # profile 为 None 时完全回退规则表（零回归）。
+    timbre_hint: Optional[str] = None
+    f0_override: Optional[Tuple[float, float]] = None
+    rate = 1.0
+    if acoustic_profile:
+        try:
+            # 语速：放电率调制时长（率越高 → 音节越短）
+            rate = float(acoustic_profile.get("rate") or 1.0)
+            # F0：声调槽放电映射的轮廓（覆盖默认 _TONE_F0 表）
+            _fr = acoustic_profile.get("f0_range")
+            if _fr and len(_fr) == 2:
+                f0_override = (float(_fr[0]), float(_fr[1]))
+            # 音色：音色槽放电峰值 → 共振峰微调基准
+            _tim = acoustic_profile.get("timbre")
+            if _tim is not None and 0 <= int(_tim) <= 7:
+                timbre_hint = str(int(_tim))
+        except Exception:
+            pass
+
+    # 语速调制音节时长
+    eff_duration = duration_s / max(0.4, rate)
+
     try:
         from pypinyin import lazy_pinyin, Style
         pys = lazy_pinyin(text, style=Style.TONE3)
@@ -766,8 +840,12 @@ def synthesize_text(
         initial, final, tone = _split_pinyin_syllable(py)
         if not final:
             continue
-        syl = synthesize_full_syllable(initial, final, tone, duration_s,
-                                       sample_rate, amplitude)
+        syl = synthesize_full_syllable(
+            initial, final, tone, eff_duration,
+            sample_rate, amplitude,
+            f0_range_override=f0_override,
+            timbre_slot=timbre_hint,
+        )
         out.extend(syl)
         out.extend(gap)
 
@@ -775,4 +853,131 @@ def synthesize_text(
     if peak > 30000:
         scale = 30000.0 / peak
         out = [int(v * scale) for v in out]
+    return out
+
+
+# ── 对比训练：真实语音(say) vs 合成语音(手搓) ──
+# 2026-12-15：say 作对比训练目标（用户提出）。
+# say 产真实韵律（整句连读、轻声、变调、句界停顿），手搓合成器是理想化
+# 逐字拼。把 say 的 wav 喂回声学桥提取 F0/MFCC，与手搓合成对比，
+# 让 SNN 感知层向真实语音分布校准，而非手搓合成器的理想分布。
+#
+# 关键：say 只用于「对比训练的正样本」，不替代表达侧合成。
+# 感知侧（SNN 听的能力）必须自己长出来。
+
+
+def say_synthesize(text: str, voice: str = "Tingting",
+                   out_path: Optional[str] = None,
+                   speed: float = 0.0) -> Optional[str]:
+    """系统 say 合成中文语音（真实韵律）。
+
+    用于对比训练：say 产真实韵律，作为声学桥的「老师」样本。
+    仅 macOS 可用；Linux/容器返回 None（回退手搓合成）。
+
+    Args:
+        text: 中文文本（整句，保留标点和声调）
+        voice: 声线（Tingting=普通话，Meijia=台湾，Sinji=港普）
+        out_path: 输出 wav 路径（None 则自动生成）
+        speed: 语速（0=默认，>0 加速，<0 减速）
+
+    Returns:
+        wav 文件路径；say 不可用或失败时 None。
+    """
+    import shutil
+    import subprocess
+    import tempfile
+    say_bin = shutil.which("say")
+    if not say_bin:
+        return None
+    if out_path is None:
+        import uuid
+        out_path = os.path.join(tempfile.gettempdir(),
+                                f"snn_say_{uuid.uuid4().hex[:8]}.wav")
+    try:
+        aiff_path = out_path.replace(".wav", ".aiff")
+        cmd = [say_bin, "-v", voice]
+        if speed:
+            cmd += ["-r", str(int(speed))]
+        cmd += ["-o", aiff_path, text]
+        r = subprocess.run(cmd, capture_output=True, timeout=30)
+        if r.returncode != 0 or not os.path.exists(aiff_path):
+            return None
+        # AIFF → WAV（顺序关键：afconvert 需要 aiff 作为输入，不可先删）
+        cmd2 = ["afconvert", "-f", "WAVE", "-d", "LEI16", aiff_path, out_path]
+        r2 = subprocess.run(cmd2, capture_output=True, timeout=30)
+        # 清理中间文件
+        try:
+            if os.path.exists(aiff_path):
+                os.remove(aiff_path)
+        except Exception:
+            pass
+        if r2.returncode != 0 or not os.path.exists(out_path):
+            return None
+        return out_path
+    except Exception:
+        return None
+
+
+def compare_say_vs_synth(text: str, voice: str = "Tingting") -> Dict[str, Any]:
+    """say 真实语音 vs 手搓合成语音的声学特征对比。
+
+    产出对比报告，供 SNN 感知层校准（真实分布 vs 理想分布）。
+    say 不可用时返回 is_available=False（回退纯手搓）。
+
+    Returns:
+        {
+            "is_available": say 是否可用
+            "say": {f0_min/max/mean, c1_min/max, mfcc_frames, f0_frames}
+            "synth": 同上（手搓合成）
+            "gap": {f0_mean_diff, c1_range_diff} 差异度量
+        }
+    """
+    import wave
+    import struct
+    out: Dict[str, Any] = {"is_available": False}
+    try:
+        # say 真实语音
+        say_path = say_synthesize(text, voice=voice)
+        if not say_path or not os.path.exists(say_path):
+            return out
+        say_s, say_rate = load_pcm(say_path)
+        say_mfcc = extract_mfcc(say_s, say_rate)
+        say_f0 = extract_f0(say_s, say_rate)
+        os.remove(say_path)
+    except Exception:
+        return out
+
+    out["is_available"] = True
+
+    def _stats(samples, rate, mfcc, f0):
+        voiced = [f[1] for f in f0 if f[1] > 0]
+        c1 = [m[1] for m in mfcc if len(m) >= 2]
+        return {
+            "f0_min": round(min(voiced), 1) if voiced else 0,
+            "f0_max": round(max(voiced), 1) if voiced else 0,
+            "f0_mean": round(sum(voiced) / len(voiced), 1) if voiced else 0,
+            "c1_min": round(min(c1), 2) if c1 else 0,
+            "c1_max": round(max(c1), 2) if c1 else 0,
+            "mfcc_frames": len(mfcc),
+            "f0_frames": len(f0),
+        }
+
+    out["say"] = _stats(say_s, say_rate, say_mfcc, say_f0)
+
+    # 手搓合成
+    synth_pcm = synthesize_text(text)
+    synth_mfcc = extract_mfcc(synth_pcm, 16000)
+    synth_f0 = extract_f0(synth_pcm, 16000)
+    out["synth"] = _stats(synth_pcm, 16000, synth_mfcc, synth_f0)
+
+    # 差异度量：SNN 感知层校准的目标
+    s, y = out["say"], out["synth"]
+    out["gap"] = {
+        "f0_mean_diff": round(s["f0_mean"] - y["f0_mean"], 1),
+        "f0_range_diff": round(s["f0_max"] - s["f0_min"]
+                              - (y["f0_max"] - y["f0_min"]), 1),
+        "c1_range_diff": round((s["c1_max"] - s["c1_min"])
+                               - (y["c1_max"] - y["c1_min"]), 2),
+        "frame_ratio": round(s["mfcc_frames"] / max(1, y["mfcc_frames"]), 2),
+    }
     return out

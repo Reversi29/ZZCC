@@ -147,7 +147,8 @@ _FOLLOWUP_CONF_THRESHOLD = 0.45
 
 
 def _snn_voice_url(session_id: Optional[str], snn_state: Dict[str, Any],
-                  reply_text: str) -> Optional[str]:
+                  reply_text: str,
+                  acoustic_profile: Optional[Dict[str, Any]] = None) -> Optional[str]:
     """SNN 表达方式 → 语音（微信语音气泡）。
 
     依据 SNN 自己放电决定的 expression_mode（text/voice/both/silent）
@@ -172,7 +173,7 @@ def _snn_voice_url(session_id: Optional[str], snn_state: Dict[str, Any],
         # 只合成可发音内容：去掉模板话术（非 SNN 真实表达）与标点
         if text.startswith("(SNN 暂时无法表达") or text.startswith("我判断这是"):
             return None
-        pcm = synthesize_text(text)
+        pcm = synthesize_text(text, acoustic_profile=acoustic_profile)
         if not pcm:
             return None
         config_dir = os.environ.get("BRAIN_CONFIG_DIR", "/app/config_data")
@@ -185,6 +186,58 @@ def _snn_voice_url(session_id: Optional[str], snn_state: Dict[str, Any],
         return f"/api/v1/brain/chat/voice/{fname}"
     except Exception as e:
         logger.warning("group_chat: snn voice synth failed: %s", e)
+        return None
+
+
+def _say_contrast_profile(
+    text: str, snn_profile: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    """say 对比训练：SNN 表达文本的真实韵律 vs SNN 自己放电的声学参数。
+
+    关键：say 生成同样文本的真实语音，提取其 F0/MFCC 分布。
+    SNN 的放电 profile（音色槽/声调槽/语速）与 say 真实韵律的差距
+    = 训练信号——SNN 向真实语音分布校准，而非手搓合成器的理想分布。
+
+    Args:
+        text: SNN 说的文本
+        snn_profile: SNN 自己放电生成的声学参数
+
+    Returns:
+        {"say_profile": {...}, "gap": {...}, "snn_profile": {...}}
+        say 不可用或文本为空时 None。
+    """
+    if not text or not text.strip():
+        return None
+    try:
+        from services.brain import acoustic
+        if not hasattr(acoustic, "compare_say_vs_synth"):
+            return None
+        report = acoustic.compare_say_vs_synth(text)
+        if not report.get("is_available"):
+            return None
+        say_p = report["say"]
+        synth_p = report["synth"]
+        gap = report["gap"]
+        out = {
+            "say_profile": {
+                "f0_mean": say_p["f0_mean"],
+                "f0_min": say_p["f0_min"],
+                "f0_max": say_p["f0_max"],
+                "c1_min": say_p["c1_min"],
+                "c1_max": say_p["c1_max"],
+            },
+            "synth_profile": {
+                "f0_mean": synth_p["f0_mean"],
+                "f0_min": synth_p["f0_min"],
+                "f0_max": synth_p["f0_max"],
+            },
+            "gap": gap,
+        }
+        if snn_profile:
+            out["snn_profile"] = snn_profile
+        return out
+    except Exception as e:
+        logger.debug("group_chat say contrast failed: %s", e)
         return None
 
 
@@ -349,12 +402,18 @@ async def _snn_express(engine, text: str, concepts: Dict[str, float],
     lexeme_id = None
     bit_char = None
     expr_mode = "both"
+    acoustic_profile: Optional[Dict[str, Any]] = None
     for act in (getattr(result, "actions", None) or []):
         if str(getattr(act, "type", "")) == "chat_reply":
             a_params = getattr(act, "params", None) or {}
             # 表达方式：SNN 自己放电决定（text/voice/both/silent）。
             # 未决定时默认 both（发育式：先探索，不急于收敛）。
             expr_mode = a_params.get("expression_mode") or "both"
+            # 2026-12-15：神经音频流——SNN 放电率 → 声学参数。
+            # SNN 放电音色槽（1080-1087）/声调槽（1060-1063）的频率
+            # 映射到 F0/共振峰/语速，让 SNN「自己的放电」驱动发声，
+            # 而非规则合成器查固定表读字。
+            acoustic_profile = a_params.get("acoustic_profile") or None
             # 只认带 lexeme_id 的（SNN 语块）；LLM 脑区产的 chat_reply 无
             # lexeme_id，跳过（不冒充 SNN 表达）。
             if a_params.get("lexeme_id"):
@@ -380,6 +439,8 @@ async def _snn_express(engine, text: str, concepts: Dict[str, float],
         "confidence": getattr(result, "confidence", 0.0),
         "reasoning": getattr(result, "reasoning", None),
         "expression_mode": expr_mode,
+        # 2026-12-15：神经音频流——SNN 放电率的声学参数，供语音合成使用
+        "acoustic_profile": acoustic_profile,
     }
     if bit_char:
         state["bit_char"] = bit_char
@@ -464,9 +525,17 @@ async def run_round(engine, user_text: str, session_id: Optional[str] = None) ->
         snn_text = f"(SNN 暂时无法表达：{e})"
 
     # SNN 表达 → 语音（若 SNN 自己选择发语音）
-    voice_url = _snn_voice_url(session["id"], snn_state, snn_text)
+    voice_url = _snn_voice_url(session["id"], snn_state, snn_text,
+                                snn_state.get("acoustic_profile"))
     if voice_url:
         snn_state["voice_url"] = voice_url
+    # 2026-12-15：say 对比训练——真实韵律 vs SNN 放电声学参数。
+    # say 只作对比训练的正样本（真实韵律目标），不替代表达侧合成。
+    # gap 作为反馈信号，校准 SNN 感知层向真实语音分布收敛。
+    _say_cmp = _say_contrast_profile(
+        snn_text, snn_state.get("acoustic_profile"))
+    if _say_cmp:
+        snn_state["say_contrast"] = _say_cmp
     _append(session, "snn", snn_text,
             meta={"lexeme_id": snn_lexeme_id, "state": snn_state,
                   "followup": followup, "voice_url": voice_url})
@@ -534,6 +603,21 @@ async def run_round(engine, user_text: str, session_id: Optional[str] = None) ->
                         signal=signal, correct_decision=snn_lexeme_id,
                         was_correct=True, eta=0.02)
                     logger.info("group_chat intent feedback: %s", fb)
+
+                # ── say 对比校准（2026-12-15）：真实韵律 vs SNN 放电声学 ──
+                # say 生成 SNN 所说文本的真实语音（真实韵律），与 SNN 自己
+                # 放电的声学参数对比。gap 作训练信号，校准 SNN 声调槽/音色槽
+                # 放电向真实语音分布收敛（感知-表达对齐）。
+                # say 只作对比训练正样本，不替代表达侧合成。
+                _say_cmp = snn_state.get("say_contrast")
+                if _say_cmp:
+                    try:
+                        ac = region.train_acoustic_calibration(
+                            signal=signal, say_contrast=_say_cmp)
+                        logger.info("group_chat say calibration: %s", ac)
+                    except Exception as ace:
+                        logger.warning(
+                            "group_chat say calibration failed: %s", ace)
 
                 # ── 语块引导（[SNN_PHRASE]）：LLM 教 SNN 说正确语块 ──
                 # MEMORY 记录的「LLM 建议正确语块回灌」架构增强。

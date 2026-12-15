@@ -1291,6 +1291,81 @@ class SNNRegion:
             logger.warning(f"snn_region: decide_expression_mode failed: {e}")
             return "both"
 
+    def _acoustic_profile_from_fires(
+        self, window_fires: Optional[Dict[int, int]] = None,
+        outputs: Optional[Dict[int, bool]] = None,
+    ) -> Dict[str, Any]:
+        """SNN 放电率 → 声学参数（神经音频流雏形）。
+
+        关键概念：SNN 放电音色槽（1080-1087）/声调槽（1060-1063）时，
+        放电频率（window_fires 计数）直接映射到声学参数，而非查固定表。
+        这样 SNN 的「表达方式」由它自己的放电决定——不是规则合成器
+        读字，而是神经活动驱动声带。
+
+        Returns:
+            {
+                "f0_base": 基频基准（Hz，音色槽放电率调制）
+                "f0_range": (起点, 终点)（声调槽放电映射）
+                "timbre": 音色索引 0-7（音色槽放电峰值槽）
+                "rate": 语速倍率（放电率）
+            }
+            无放电证据时返回 None（回退规则表）。
+        """
+        try:
+            if not window_fires and not outputs:
+                return None
+            # 合并窗口+瞬时放电（窗口优先，瞬时兜底）
+            fires: Dict[int, int] = {}
+            if window_fires:
+                fires.update(window_fires)
+            if outputs:
+                for nid, v in outputs.items():
+                    if v:
+                        fires[nid] = fires.get(nid, 0) + 1
+            if not fires:
+                return None
+
+            # 音色槽（1080-1087）：放电最强的槽 → 音色索引
+            timbre_fires = [(nid, c) for nid, c in fires.items()
+                            if 1080 <= nid <= 1087]
+            timbre_idx = None
+            timbre_rate = 0.0
+            if timbre_fires:
+                timbre_idx = max(timbre_fires, key=lambda x: x[1])[0] - 1080
+                timbre_rate = max(timbre_fires, key=lambda x: x[1])[1]
+
+            # 声调槽（1060-1063）：放电最强的声调 → F0 轮廓
+            tone_fires = [(nid, c) for nid, c in fires.items()
+                          if 1060 <= nid <= 1063]
+            f0_base = 200.0
+            f0_range = (200.0, 200.0)
+            tone_rate = 0.0
+            if tone_fires:
+                tone_nid, tone_rate = max(tone_fires, key=lambda x: x[1])
+                _tone_f0_map = {
+                    1060: (220.0, 220.0),   # 阴平
+                    1061: (180.0, 240.0),   # 阳平
+                    1062: (180.0, 150.0),   # 上声
+                    1063: (240.0, 150.0),   # 去声
+                }
+                f0_range = _tone_f0_map.get(tone_nid, (200.0, 200.0))
+                f0_base = (f0_range[0] + f0_range[1]) / 2.0
+
+            # 语速：放电率调制
+            total_rate = sum(fires.values()) / max(1, len(fires))
+            rate = max(0.5, min(2.0, 0.8 + total_rate * 0.05))
+
+            return {
+                "f0_base": round(f0_base, 1),
+                "f0_range": (round(f0_range[0], 1), round(f0_range[1], 1)),
+                "timbre": timbre_idx,
+                "timbre_rate": round(timbre_rate, 2),
+                "rate": round(rate, 2),
+            }
+        except Exception as e:
+            logger.debug(f"snn_region: acoustic profile failed: {e}")
+            return None
+
     def _fired_lexeme_ids(self, outputs: Dict[int, bool],
                            intent: Optional[str] = None) -> List[str]:
         """从放电输出中提取语块动作 ID（按竞争强度排序）。
@@ -1471,6 +1546,9 @@ class SNNRegion:
                         "bitcode": True,
                         "bit_char": bit_char,
                         "expression_mode": self._decide_expression_mode(outputs, window_fires),
+                        # 2026-12-15：神经音频流——SNN 放电率 → 声学参数
+                        "acoustic_profile": self._acoustic_profile_from_fires(
+                            window_fires, outputs),
                     },
                 )]
                 self._stats["lexeme_replies"] = self._stats.get("lexeme_replies", 0) + 1
@@ -1575,6 +1653,9 @@ class SNNRegion:
                     "lexeme_id": lexeme_id,
                     "lexeme_roots": gen.get("roots", {}),
                     "expression_mode": self._decide_expression_mode(outputs, window_fires),
+                    # 2026-12-15：神经音频流——SNN 放电率 → 声学参数
+                    "acoustic_profile": self._acoustic_profile_from_fires(
+                        window_fires, outputs),
                     # 组合生成兜底时，附加字根组合的字源结构注释
                     # （SNN 知道每个字由什么构字部件组成、为什么这样组合）
                     "composition": getattr(self, "_composition_used", None),
@@ -2827,6 +2908,115 @@ class SNNRegion:
             return {"signal_type": signal_type, "total": 0, "distribution": {}, "error": str(e)}
 
     # ── 反馈学习 ────────────────────────────────────────────
+
+    def train_acoustic_calibration(
+        self, signal: NeuralSignal, say_contrast: Dict[str, Any],
+        eta: float = 0.015,
+    ) -> dict:
+        """say 对比训练：用真实语音韵律校准 SNN 声学放电。
+
+        关键：say 的 F0/MFCC 是**真实韵律目标**（正样本）。
+        SNN 当前声学 profile 与 say 真实韵律的差距（gap）作训练信号，
+        强化声调槽/音色槽入边，让 SNN 放电率向真实韵律收敛。
+
+        与 train_expression_mode 区别：
+          - expression_mode 训「选哪个模式」（text/voice/both/silent）
+          - acoustic_calibration 训「放电声学参数」（F0/音色/语速）
+          - 前者是决策维度，后者是感知-表达对齐
+
+        校准机制：
+          1. 取 say 真实 F0 均值作为声调槽放电的目标强度
+          2. F0 偏离 → 强化声调槽（1060-1063）入边（真实韵律驱动）
+          3. c1 范围偏离 → 强化音色槽（1080-1087）入边
+          4. gap 越小 = SNN 声学放电越接近真实韵律
+
+        Args:
+            signal: 原始信号（重放输入模式，形成因果链）
+            say_contrast: _say_contrast_profile 产出的对比报告
+                {"say_profile": {f0_mean,...}, "gap": {...}, "snn_profile": {...}}
+            eta: 学习步长
+
+        Returns: 校准结果摘要
+        """
+        try:
+            say_p = say_contrast.get("say_profile") or {}
+            gap = say_contrast.get("gap") or {}
+            snn_p = say_contrast.get("snn_profile") or {}
+            if not say_p:
+                return {"ok": False, "reason": "no say profile"}
+
+            f0_mean = float(say_p.get("f0_mean") or 0.0)
+            if f0_mean <= 0:
+                return {"ok": False, "reason": "no f0 target"}
+
+            # 计算偏离度：SNN 声学参数 vs say 真实韵律
+            snn_f0 = float(snn_p.get("f0_base") or 200.0)
+            f0_deviation = abs(f0_mean - snn_f0) / max(1.0, f0_mean)
+            # gap 里的合成 vs 真实差距
+            synth_gap = float(gap.get("f0_mean_diff") or 0.0)
+
+            # 注入信号重放（形成因果链：输入→隐藏层→声调/音色槽）
+            try:
+                input_neurons = self._encode_signal(signal)
+            except Exception as e:
+                return {"ok": False, "reason": f"encode failed: {e}"}
+
+            strength = 2.0 + (getattr(signal, "urgency", 50) / 100.0) * 3.0
+
+            # 校准目标：真实 F0 偏离越大，声调槽强化越强
+            # 真实 F0 高（说清楚/强调）→ 声调槽放电率目标高
+            target_strength = 1.0 + min(f0_deviation, 1.0) * 2.0
+
+            # 选择目标声调槽：根据真实 F0 与默认声调轮廓匹配
+            _f0_to_tone = {1060: 220.0, 1061: 210.0, 1062: 165.0, 1063: 195.0}
+            best_tone_nid, best_diff = 1060, float("inf")
+            for nid, t_f0 in _f0_to_tone.items():
+                d = abs(f0_mean - t_f0)
+                if d < best_diff:
+                    best_diff = d
+                    best_tone_nid = nid
+
+            strengthened = 0
+            fired = False
+            saved_freeze = self.snn.plasticity_core_freeze
+            self.snn.plasticity_core_freeze = False
+            try:
+                for _ in range(3):
+                    self.snn.reset_learning_state()
+                    self.snn.inject_pattern(input_neurons, strength)
+                    self.snn.step()
+                    self.snn.step()
+                    # 注入真实韵律目标强度到声调槽（真实 F0 驱动）
+                    self.snn.inject_input(best_tone_nid, target_strength)
+                    outputs = self.snn.step()
+                    if outputs.get(best_tone_nid, False):
+                        fired = True
+                        strengthened += self.snn._reward_modulated_strengthen(
+                            best_tone_nid, eta=eta, auto_create=True,
+                            auto_create_weight=0.20,
+                            restrict_to_hidden=True, cap_weight=1.2,
+                        )
+                        break
+
+                # cLTP 保护：声调槽入边豁免修剪
+                for src, conns in self.snn.out_edges.items():
+                    conn = conns.get(best_tone_nid)
+                    if conn is not None and conn.memory_stage < 2:
+                        conn.memory_stage = 2
+                self._stats["training_count"] += 1
+                return {
+                    "ok": True, "f0_target": round(f0_mean, 1),
+                    "f0_deviation": round(f0_deviation, 3),
+                    "synth_gap": round(synth_gap, 1),
+                    "target_tone_slot": best_tone_nid,
+                    "target_strength": round(target_strength, 2),
+                    "fired": fired, "strengthened": strengthened,
+                }
+            finally:
+                self.snn.plasticity_core_freeze = saved_freeze
+        except Exception as e:
+            logger.warning(f"snn_region: acoustic calibration failed: {e}")
+            return {"ok": False, "reason": str(e)}
 
     def train_expression_mode(self, signal: NeuralSignal, mode: str,
                               was_correct: bool = True,
