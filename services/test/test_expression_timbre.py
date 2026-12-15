@@ -99,3 +99,23 @@ class TestExpressionTimbreSlot:
     def test_no_expression_timbre_gives_none(self, region):
         """无放电 → profile None（回退规则表）。"""
         assert region._acoustic_profile_from_fires({}) is None
+
+    def test_tie_break_by_weight(self, region):
+        """平局时入边权重高的槽胜出（竞争收敛，不靠低 ID）。"""
+        # 构造：档 3 与 档 6 都放电 1 次；但档 6 入边权重更高（训练强化过）
+        # 用 region 真实网络：找到权重和高的槽，构造平局 fire
+        n3 = _expression_timbre_nid(3)
+        n6 = _expression_timbre_nid(6)
+        w3 = sum(c.weight for c in region.snn.out_edges.get(n3, {}).values())
+        w6 = sum(c.weight for c in region.snn.out_edges.get(n6, {}).values())
+        # 构造 window_fires 两者各 1 次
+        wf = {n3: 1, n6: 1}
+        prof = region._acoustic_profile_from_fires(wf)
+        assert prof is not None
+        if w6 > w3:
+            assert prof["timbre"] == 6, f"档6权重更高({w6:.2f}>{w3:.2f}) 却选{prof}"
+        elif w3 > w6:
+            assert prof["timbre"] == 3
+        else:
+            # 完全平局 → 低 ID（可接受，无法分辨）
+            assert prof["timbre"] in (3, 6)

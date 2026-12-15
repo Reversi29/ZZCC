@@ -1442,7 +1442,13 @@ class SNNRegion:
             timbre_idx = None
             timbre_rate = 0.0
             if timbre_fires:
-                _tb_nid = max(timbre_fires, key=lambda x: x[1])[0]
+                # 竞争决胜：放电次数为主，入边权重和为辅（训练强化过的
+                # 槽在平局时胜出——发育式竞争收敛，不靠低 ID 默认）。
+                def _timbre_key(item):
+                    _nid, _cnt = item
+                    _w = sum(c.weight for c in self.snn.out_edges.get(_nid, {}).values())
+                    return (_cnt, _w)
+                _tb_nid = max(timbre_fires, key=_timbre_key)[0]
                 if _is_expression_timbre_zone(_tb_nid):
                     timbre_idx = _tb_nid - _EXPR_TIMBRE_BASE
                 else:
@@ -1465,7 +1471,11 @@ class SNNRegion:
             f0_range = (200.0, 200.0)
             tone_rate = 0.0
             if tone_fires:
-                tone_nid, tone_rate = max(tone_fires, key=lambda x: x[1])
+                def _tone_key(item):
+                    _nid, _cnt = item
+                    _w = sum(c.weight for c in self.snn.out_edges.get(_nid, {}).values())
+                    return (_cnt, _w)
+                tone_nid, tone_rate = max(tone_fires, key=_tone_key)
                 if _tone_src == "expression":
                     # 表达侧：按槽位映射（2944-2947 对应 _EXPR_TONE_ORDER）
                     _idx = tone_nid - _EXPR_TONE_BASE
@@ -3221,9 +3231,17 @@ class SNNRegion:
             # 真实 F0 高（说清楚/强调）→ 声调槽放电率目标高
             target_strength = 1.0 + min(f0_deviation, 1.0) * 2.0
 
-            # 选择目标声调槽：根据真实 F0 与默认声调轮廓匹配
-            _f0_to_tone = {1060: 220.0, 1061: 210.0, 1062: 165.0, 1063: 195.0}
-            best_tone_nid, best_diff = 1060, float("inf")
+            # 选择目标声调槽：根据真实 F0 与默认声调轮廓匹配。
+            # 2026-12-15：改训**表达侧**声调槽（2944-2947，SNN 自己选调），
+            # 不再训感知侧（1060-1063，那是输入，训了纯文本推理也不放电）。
+            # 表达侧槽让 SNN 学会「这个信号 → 用这个调说话」。
+            _f0_to_tone = {
+                2944: 220.0,   # yinping 阴平高平
+                2945: 210.0,   # yangping 阳平中升
+                2946: 165.0,   # shang 上声降
+                2947: 195.0,   # qu 去声全降
+            }
+            best_tone_nid, best_diff = 2944, float("inf")
             for nid, t_f0 in _f0_to_tone.items():
                 d = abs(f0_mean - t_f0)
                 if d < best_diff:
@@ -3252,6 +3270,39 @@ class SNNRegion:
                         )
                         break
 
+                # ── 音色校准：say 真实 c1 分布 → 表达侧音色槽 ──
+                # c1（DCT 系数1）反映共振峰位置。say 真实语音的 c1 范围
+                # 映射到音色档（0-7），强化对应表达侧音色槽（2948-2955）。
+                # 让 SNN 学会「这个信号 → 用这个音色说话」。
+                timbre_result = {"ok": True, "slot": None, "strengthened": 0}
+                try:
+                    c1_min = float(say_p.get("c1_min") or 0.0)
+                    c1_max = float(say_p.get("c1_max") or 0.0)
+                    if c1_max > c1_min:
+                        # 用 say 真实 c1 中点映射到音色档（0-7）
+                        c1_mid = (c1_min + c1_max) / 2.0
+                        # 与 timbre_nids_from_mfcc 同映射：tanh(c1/4) 归一化
+                        import math as _m
+                        norm = max(0.0, min(1.0, (_m.tanh(c1_mid / 4.0) + 1.0) / 2.0))
+                        timbre_slot = max(0, min(7, int(norm * 8)))
+                        timbre_nid = _EXPR_TIMBRE_BASE + timbre_slot
+                        self._ensure_expression_timbre_slot(timbre_nid)
+                        self.snn.inject_input(timbre_nid, target_strength)
+                        outputs2 = self.snn.step()
+                        if outputs2.get(timbre_nid, False):
+                            timbre_result["slot"] = timbre_nid
+                            timbre_result["strengthened"] += self.snn._reward_modulated_strengthen(
+                                timbre_nid, eta=eta, auto_create=True,
+                                auto_create_weight=0.30,
+                                restrict_to_hidden=True, cap_weight=1.5)
+                        # cLTP 保护
+                        for src, conns in self.snn.out_edges.items():
+                            conn = conns.get(timbre_nid)
+                            if conn is not None and conn.memory_stage < 2:
+                                conn.memory_stage = 2
+                except Exception as te:
+                    timbre_result = {"ok": False, "error": str(te)}
+
                 # cLTP 保护：声调槽入边豁免修剪
                 for src, conns in self.snn.out_edges.items():
                     conn = conns.get(best_tone_nid)
@@ -3265,6 +3316,7 @@ class SNNRegion:
                     "target_tone_slot": best_tone_nid,
                     "target_strength": round(target_strength, 2),
                     "fired": fired, "strengthened": strengthened,
+                    "timbre": timbre_result,
                 }
             finally:
                 self.snn.plasticity_core_freeze = saved_freeze
