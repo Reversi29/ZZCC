@@ -348,6 +348,14 @@ _EXPR_TONE_F0 = {
     "qu": (240.0, 150.0),         # 去声：全降
 }
 
+# ── 表达侧音色槽（2026-12-15）──
+# 感知侧音色槽 1080-1087 = **输入**（phoneme_channel 从 MFCC 注入）。
+# 表达侧音色槽 2948-2955 = **输出**（SNN 放电决定自己用什么音色说话）。
+# 与声调槽同架构：8 槽对应 MFCC 量化档（0-7），SNN 放电最强槽 → 音色索引。
+_EXPR_TIMBRE_BASE = 2948                    # 表达侧音色槽起点（紧邻声调 2944-2947）
+_EXPR_TIMBRE_SLOTS = 8                      # 8 个音色档（0-7）
+_EXPR_TIMBRE_NIDS = tuple(_EXPR_TIMBRE_BASE + i for i in range(_EXPR_TIMBRE_SLOTS))
+
 # 表达模式槽是 SNN 的"说话方式偏好"（决策维度），不是业务动作。
 _EXPR_MODE_EXPLORATION_WEIGHT = 0.30   # 弱驱动（能触发但不稳定主导）
 
@@ -363,6 +371,18 @@ def _expression_tone_nid(tone: str) -> Optional[int]:
         if tone in (t, "expr_" + t, t.upper()):
             return _EXPR_TONE_BASE + i
     return None
+
+
+def _expression_timbre_nid(slot: int) -> Optional[int]:
+    """表达侧音色槽号（0-7）→ 神经元 ID（2948-2955）。"""
+    if 0 <= slot < _EXPR_TIMBRE_SLOTS:
+        return _EXPR_TIMBRE_BASE + slot
+    return None
+
+
+def _is_expression_timbre_zone(nid: int) -> bool:
+    """表达侧音色槽区（2948-2955）。"""
+    return _EXPR_TIMBRE_BASE <= nid < _EXPR_TIMBRE_BASE + _EXPR_TIMBRE_SLOTS
 
 
 def _is_expression_tone_zone(nid: int) -> bool:
@@ -634,6 +654,11 @@ class SNNRegion:
                 _nid = _expression_tone_nid(_tone)
                 if _nid is not None:
                     self._ensure_expression_tone_slot(_nid)
+            # 表达侧音色槽（2948-2955）：SNN 自己决定输出音色。
+            for _slot in range(_EXPR_TIMBRE_SLOTS):
+                _nid = _expression_timbre_nid(_slot)
+                if _nid is not None:
+                    self._ensure_expression_timbre_slot(_nid)
             self._auto_save()
         except Exception as _e:
             logger.warning(f"snn_region: init expr mode slot failed: {_e}")
@@ -1405,13 +1430,23 @@ class SNNRegion:
             if not fires:
                 return None
 
-            # 音色槽（1080-1087）：放电最强的槽 → 音色索引
+            # 音色槽：优先**表达侧**（2948-2955，SNN 自己选音色），
+            # 回退感知侧（1080-1087，音频 MFCC 注入）。
+            # 关键（2026-12-15）：感知侧音色槽是输入，纯文本推理永不放电 →
+            # timbre 恒 None。表达侧槽让 SNN 的放电直接决定输出音色。
             timbre_fires = [(nid, c) for nid, c in fires.items()
-                            if 1080 <= nid <= 1087]
+                            if _is_expression_timbre_zone(nid)]
+            if not timbre_fires:
+                timbre_fires = [(nid, c) for nid, c in fires.items()
+                                if 1080 <= nid <= 1087]
             timbre_idx = None
             timbre_rate = 0.0
             if timbre_fires:
-                timbre_idx = max(timbre_fires, key=lambda x: x[1])[0] - 1080
+                _tb_nid = max(timbre_fires, key=lambda x: x[1])[0]
+                if _is_expression_timbre_zone(_tb_nid):
+                    timbre_idx = _tb_nid - _EXPR_TIMBRE_BASE
+                else:
+                    timbre_idx = _tb_nid - 1080
                 timbre_rate = max(timbre_fires, key=lambda x: x[1])[1]
 
             # 声调槽：优先**表达侧**（2944-2947，SNN 自己选调），
@@ -2024,6 +2059,67 @@ class SNNRegion:
                 f"snn_region: expression tone {output_nid} exploration → {picks}")
         except Exception as e:
             logger.warning(f"snn_region: expression tone exploration failed: {e}")
+
+    def _ensure_expression_timbre_slot(self, nid: int):
+        """幂等确保表达侧音色槽存在（神经元 + 探索连接）。
+
+        2026-12-15：表达侧音色槽（2948-2955），SNN 放电决定自己用什么
+        音色说话。与感知侧音色槽（1080-1087，音频 MFCC 注入）区分——
+        这是**输出**维度，纯文本推理时也应能放电。
+        """
+        try:
+            was_new = nid >= self.snn.num_neurons
+            if was_new:
+                self.snn.add_neuron(nid, NeuronType.OUTPUT,
+                                   threshold=_EXPR_MODE_THRESHOLD)
+            else:
+                n = self.snn.neurons[nid]
+                if n.neuron_type != NeuronType.OUTPUT:
+                    n.neuron_type = NeuronType.OUTPUT
+                n.threshold = _EXPR_MODE_THRESHOLD
+            self._ensure_expression_timbre_exploration(nid)
+            return was_new
+        except Exception as e:
+            logger.warning(f"snn_region: ensure expression timbre slot failed: {e}")
+            return False
+
+    def _ensure_expression_timbre_exploration(self, output_nid: int):
+        """幂等确保表达侧音色槽有探索连接（判据：隐藏层 16-27 源未连本槽）。"""
+        try:
+            _existing = self.snn.in_edges.get(output_nid, {})
+            _has = any(_s for _s in _existing if 16 <= _s <= 27)
+            if _has:
+                return
+            self._connect_expression_timbre_exploration(output_nid)
+        except Exception as e:
+            logger.warning(f"snn_region: ensure expression timbre exploration failed: {e}")
+
+    def _connect_expression_timbre_exploration(self, output_nid: int):
+        """表达侧音色槽探索连接：让 SNN 早期能均匀触发任一音色，后竞争收敛。
+
+        与声调槽同策略：固定种子（per slot）保证跨重启稳定、学习可累积；
+        w=0.60 + cLTP（豁免修剪）；补连即持久化。
+        """
+        import random
+        try:
+            hidden_pool = [h for h in range(16, 28) if h < self.snn.num_neurons]
+            if not hidden_pool:
+                return
+            rng = random.Random(20241216 + output_nid)
+            picks = rng.sample(hidden_pool, max(1, len(hidden_pool) // 2))
+            for hid in picks:
+                self.snn.connect(hid, output_nid, weight=0.60, step=1)
+                conn = self.snn.out_edges.get(hid, {}).get(output_nid)
+                if conn is not None:
+                    conn.memory_stage = 2
+            try:
+                self._auto_save()
+            except Exception:
+                pass
+            logger.info(
+                f"snn_region: expression timbre {output_nid} exploration → {picks}")
+        except Exception as e:
+            logger.warning(f"snn_region: expression timbre exploration failed: {e}")
 
     # ── 概念认知通道（通用认知学习）────────────────────────
 
@@ -3352,6 +3448,91 @@ class SNNRegion:
                 self._stats["training_count"] += 1
                 self._stats["edges_penalized"] += weakened
                 return {"ok": True, "tone": tone, "slot": slot,
+                        "was_correct": False, "weakened": weakened}
+        finally:
+            self.snn.plasticity_core_freeze = saved_freeze
+
+    def train_expression_timbre(self, signal: NeuralSignal, slot: int,
+                                 was_correct: bool = True,
+                                 eta: float = 0.02) -> dict:
+        """训练 SNN 学会表达音色（0-7 档）。
+
+        表达侧音色槽（2948-2955）是**输出**维度——SNN 放电决定自己
+        用什么音色说话。与感知侧（1080-1087，音频 MFCC 注入）区分。
+
+        复用 train_expression_mode 模式：临时关闭 plasticity_core_freeze
+        （expr 槽在概念冻结区 220+ 内），让槽可学习。
+
+        Args:
+            signal: 原始信号（重放输入模式）
+            slot: 音色档 0-7
+            was_correct: True 强化；False 削弱
+            eta: 学习步长
+
+        Returns: 学习结果摘要
+        """
+        output_nid = _expression_timbre_nid(slot)
+        if output_nid is None:
+            return {"ok": False, "reason": f"unknown timbre slot: {slot}"}
+        try:
+            self._ensure_expression_timbre_slot(output_nid)
+        except Exception:
+            pass
+        try:
+            input_neurons = self._encode_signal(signal)
+        except Exception as e:
+            return {"ok": False, "reason": f"encode failed: {e}"}
+
+        strength = 2.0 + (signal.urgency / 100.0) * 3.0
+        saved_freeze = self.snn.plasticity_core_freeze
+        self.snn.plasticity_core_freeze = False
+        try:
+            if was_correct:
+                strengthened = 0
+                fired = False
+                for _ in range(3):
+                    self.snn.reset_learning_state()
+                    self.snn.inject_pattern(input_neurons, strength)
+                    self.snn.step()
+                    self.snn.step()
+                    self.snn.inject_input(output_nid, 2.0)
+                    outputs = self.snn.step()
+                    if outputs.get(output_nid, False):
+                        fired = True
+                        strengthened += self.snn._reward_modulated_strengthen(
+                            output_nid, eta=eta, auto_create=True,
+                            auto_create_weight=0.30,
+                            restrict_to_hidden=True, cap_weight=1.5,
+                        )
+                        break
+                # 训练累积保护：slot 入边设 cLTP（豁免修剪）
+                for src, conns in self.snn.out_edges.items():
+                    conn = conns.get(output_nid)
+                    if conn is not None and conn.memory_stage < 2:
+                        conn.memory_stage = 2
+                self._stats["training_count"] += 1
+                return {"ok": True, "timbre": slot, "slot": output_nid,
+                        "was_correct": True, "fired": fired,
+                        "strengthened": strengthened}
+            else:
+                self.snn.reset_learning_state()
+                self.snn.inject_pattern(input_neurons, strength)
+                self.snn.step()
+                self.snn.step()
+                weakened = 0
+                for src, conns in self.snn.out_edges.items():
+                    conn = conns.get(output_nid)
+                    if conn is not None and conn.weight > 0:
+                        if src == output_nid:
+                            continue
+                        src_neuron = self.snn.neurons[src] if src < len(self.snn.neurons) else None
+                        if src_neuron is None or src_neuron.last_fire_time < 0:
+                            continue
+                        conn.weight = max(0.10, conn.weight * 0.92)
+                        weakened += 1
+                self._stats["training_count"] += 1
+                self._stats["edges_penalized"] += weakened
+                return {"ok": True, "timbre": slot, "slot": output_nid,
                         "was_correct": False, "weakened": weakened}
         finally:
             self.snn.plasticity_core_freeze = saved_freeze
