@@ -73,6 +73,42 @@ class TestNeuralAudioStream:
         assert pcm_default == pcm_none
 
 
+class TestProsodyContinuity:
+    """语句连贯朗读：整句 F0 轨迹（declination + 重音 + 句调下沉）。"""
+
+    def test_declination_sentence_falls(self):
+        """陈述句：末音节 F0 低于首音节（declination）。"""
+        plan = acoustic._prosody_plan(
+            ["ni3", "hao3", "jin1", "tian1"], base_f0=200.0)
+        assert plan[0][0] > plan[-1][0], f"首音节应高于末音节: {plan}"
+
+    def test_question_rises(self):
+        """疑问句：末音节 F0 高于陈述句对应末音节（句调上升）。"""
+        plan_s = acoustic._prosody_plan(
+            ["ni3", "hao3", "ma5"], base_f0=200.0, is_question=False)
+        plan_q = acoustic._prosody_plan(
+            ["ni3", "hao3", "ma5"], base_f0=200.0, is_question=True)
+        assert plan_q[-1][1] > plan_s[-1][1], "疑问句末应升"
+
+    def test_syllable_f0_continuous(self):
+        """相邻音节 F0 起点连续（无字界硬跳变）。"""
+        plan = acoustic._prosody_plan(
+            ["ni3", "hao3", "jin1", "tian1"], base_f0=200.0)
+        for i in range(len(plan) - 1):
+            # 第 i 音节终点 ≈ 第 i+1 音节起点（连续锚定）
+            assert abs(plan[i][1] - plan[i + 1][0]) < 1.0, f"字界跳变: {plan}"
+
+    def test_sentence_f0_not_jumping(self):
+        """整句合成：F0 轨迹主体连续（仅允许起音瞬态个别跳变）。"""
+        pcm = acoustic.synthesize_text("今天天气怎么样")
+        f0 = acoustic.extract_f0(pcm, 16000)
+        voiced = [f[1] for f in f0 if f[1] > 0]
+        assert len(voiced) > 10
+        diffs = [abs(voiced[i + 1] - voiced[i]) for i in range(len(voiced) - 1)]
+        # 主体平滑：平均帧差应小（起音瞬态允许个别大跳变）
+        assert sum(diffs) / len(diffs) < 30, f"F0 帧差过大: {round(sum(diffs)/len(diffs),1)}"
+
+
 class TestSayContrast:
     """say 对比训练：真实韵律 vs 合成韵律。"""
 

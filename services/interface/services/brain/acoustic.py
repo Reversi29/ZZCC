@@ -779,6 +779,82 @@ def _split_pinyin_syllable(py: str) -> Tuple[str, str, str]:
     return initial, rest, tone
 
 
+def _prosody_plan(
+    pys: List[str],
+    base_f0: float = 200.0,
+    is_question: bool = False,
+    emphasis: Optional[List[int]] = None,
+) -> List[Tuple[float, float]]:
+    """语句级韵律规划：整句 F0 轨迹（三层韵律）。
+
+    生成每音节的目标 F0 轮廓 (start, end)，让合成器不再逐字独立
+    查 _TONE_F0 表（字界 F0 跳变），而是锚定到整句一条连贯轨迹。
+
+    三层韵律（自底向上）：
+      1. 底层：整句基线 F0，各音节声调锚定全局——相邻音节 F0 起点
+         尽量连续（避免字界跳变），句内缓慢下降（declination）。
+      2. 中层：韵律词重音——词首音节 F0 略高、词内下降（重音标记）。
+         汉语韵律词 ≈ 2 音节；重音放在词首。
+      3. 顶层：句调下沉——陈述句末 F0 降 10-20%，疑问句末升 10-15%。
+
+    Args:
+        pys: 拼音列表（TONE3，如 ["ni3","hao3"]）
+        base_f0: 整句基线（Hz）
+        is_question: 疑问句（末升）
+        emphasis: 强调音节索引列表（重读）
+
+    Returns:
+        [(f0_start, f0_end), ...] 每音节一个，与 pys 对齐。
+        无有效音节返回空列表。
+    """
+    if not pys:
+        return []
+    n = len(pys)
+    if n == 1:
+        return [(base_f0, base_f0)]
+
+    # ── 底层：整句 declination（前高后低，字界连续）──
+    # 句首略高于基线，句尾略低于基线；相邻音节起点由平滑插值决定。
+    # 用正弦缓坡（首尾端点平滑），避免线性硬转折。
+    import math as _m
+    decl_span = base_f0 * 0.12  # 全句下降 12%（declination 典型值）
+    starts: List[float] = []
+    for i in range(n):
+        # 平滑位置（0→1），正弦缓坡
+        pos = i / max(1, n - 1)
+        smooth = (1 - _m.cos(_m.pi * pos)) / 2.0
+        starts.append(base_f0 + decl_span * 0.5 - decl_span * smooth)
+
+    # ── 中层：韵律词重音（词首略高 +5%）──
+    # 汉语韵律词 ≈ 2 音节，词首为重音位置。把每词首音节 F0 抬升。
+    if emphasis is None:
+        emphasis = list(range(0, n, 2))  # 默认每 2 音节一个词首
+    for idx in emphasis:
+        if 0 <= idx < n:
+            starts[idx] *= 1.05
+
+    # ── 顶层：句调下沉/上升 ──
+    # 陈述句：末音节 F0 降 12%；疑问句：末音节 F0 升 10%。
+    if is_question:
+        starts[-1] *= 1.10
+    else:
+        starts[-1] *= 0.88
+
+    # ── 生成每音节轮廓：起点=starts[i]，终点=starts[i+1]（连续）──
+    # 声调方向由起止点相对关系自然表达（升/降/平），
+    # 不再需要声调数字查表——韵律锚定后轨迹自然连贯。
+    plan: List[Tuple[float, float]] = []
+    for i in range(n):
+        s = starts[i]
+        # 终点：下一音节起点（连续），末音节则延续 declination 方向
+        if i + 1 < n:
+            e = starts[i + 1]
+        else:
+            e = s * (0.95 if not is_question else 1.05)
+        plan.append((round(s, 1), round(e, 1)))
+    return plan
+
+
 def synthesize_text(
     text: str,
     duration_s: float = 0.25,
@@ -836,14 +912,33 @@ def synthesize_text(
 
     out: List[int] = []
     gap = [0] * int(sample_rate * gap_s)
-    for py in pys:
+    # ── 语句连贯朗读（2026-12-15）──
+    # 不再逐字独立查 _TONE_F0（字界 F0 跳变），而是整句韵律规划：
+    # 每音节 F0 锚定到整句轨迹（declination + 重音 + 句调下沉）。
+    # profile 的 f0_range 提供整句基线（SNN 放电声调槽决定音高基准）。
+    _base = 200.0
+    if f0_override:
+        _base = (f0_override[0] + f0_override[1]) / 2.0
+    # 疑问句检测：末尾有 ？/吗/呢/么
+    _is_q = any(c in text for c in "？?吗呢么")
+    try:
+        _plan = _prosody_plan(pys, base_f0=_base, is_question=_is_q)
+    except Exception:
+        _plan = None
+    for _i, py in enumerate(pys):
         initial, final, tone = _split_pinyin_syllable(py)
         if not final:
             continue
+        # 韵律锚定 F0：每音节轮廓（无 plan 时回退 profile 覆盖）
+        _f0_per = None
+        if _plan and _i < len(_plan):
+            _f0_per = _plan[_i]
+        elif f0_override:
+            _f0_per = f0_override
         syl = synthesize_full_syllable(
             initial, final, tone, eff_duration,
             sample_rate, amplitude,
-            f0_range_override=f0_override,
+            f0_range_override=_f0_per,
             timbre_slot=timbre_hint,
         )
         out.extend(syl)
