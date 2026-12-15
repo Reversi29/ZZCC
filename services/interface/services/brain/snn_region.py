@@ -329,6 +329,25 @@ _EXPR_MODE_ORDER = ("text", "voice", "both", "silent")   # 顺序 = ID 偏移
 _EXPR_MODE_NAMES = tuple("expr_" + m for m in _EXPR_MODE_ORDER)
 _EXPR_MODE_NIDS = tuple(_EXPR_MODE_BASE + i for i in range(4))
 
+# ── 表达侧独立声调槽（2026-12-15）──
+# 关键区分（用户裁定「先感知记忆再表达槽」的第二步）：
+#   感知侧声调槽 1060-1063 = **输入**（phoneme_channel 从音频 F0 注入）
+#   表达侧声调槽 2944-2947 = **输出**（SNN 放电决定「自己用什么调说话」）
+# 此前 _acoustic_profile_from_fires 读 1060-1063，那是感知侧输入槽——
+# 纯文本推理时它们永不放电 → profile 恒默认（神经音频流空转的根因）。
+# 表达侧槽让 SNN 自己选择输出的声调，放电率直接映射 F0 轮廓。
+_EXPR_TONE_BASE = 2944                    # 表达侧声调槽起点（紧邻 expr 2940-2943）
+_EXPR_TONE_ORDER = ("yinping", "yangping", "shang", "qu")  # 阴平/阳平/上声/去声
+_EXPR_TONE_NAMES = tuple("expr_" + t for t in _EXPR_TONE_ORDER)
+_EXPR_TONE_NIDS = tuple(_EXPR_TONE_BASE + i for i in range(4))
+# 表达侧声调槽 → F0 轮廓（Hz）：与 _acoustic_profile_from_fires 的映射一致
+_EXPR_TONE_F0 = {
+    "yinping": (220.0, 220.0),    # 阴平：高平
+    "yangping": (180.0, 240.0),   # 阳平：中升
+    "shang": (180.0, 150.0),      # 上声：降
+    "qu": (240.0, 150.0),         # 去声：全降
+}
+
 # 表达模式槽是 SNN 的"说话方式偏好"（决策维度），不是业务动作。
 _EXPR_MODE_EXPLORATION_WEIGHT = 0.30   # 弱驱动（能触发但不稳定主导）
 
@@ -336,6 +355,19 @@ _EXPR_MODE_EXPLORATION_WEIGHT = 0.30   # 弱驱动（能触发但不稳定主导
 def _is_expression_mode_slot(nid: int) -> bool:
     """是否表达模式专属槽（供发育/概念区逻辑排除）。"""
     return _EXPR_MODE_BASE <= nid < _EXPR_MODE_BASE + 4
+
+
+def _expression_tone_nid(tone: str) -> Optional[int]:
+    """表达侧声调名 → 槽神经元 ID（2944-2947）。"""
+    for i, t in enumerate(_EXPR_TONE_ORDER):
+        if tone in (t, "expr_" + t, t.upper()):
+            return _EXPR_TONE_BASE + i
+    return None
+
+
+def _is_expression_tone_zone(nid: int) -> bool:
+    """表达侧声调槽区（2944-2947）。"""
+    return _EXPR_TONE_BASE <= nid < _EXPR_TONE_BASE + 4
 
 
 def _expression_mode_nid(mode: str) -> Optional[int]:
@@ -596,6 +628,12 @@ class SNNRegion:
                 _nid = _expression_mode_nid(_mode)
                 if _nid is not None:
                     self._ensure_expression_mode_slot(_nid)
+            # 表达侧声调槽（2944-2947）：SNN 自己决定输出声调。
+            # 与 expr 模式槽同批补建（__init__ 末尾，持久化）。
+            for _tone in _EXPR_TONE_ORDER:
+                _nid = _expression_tone_nid(_tone)
+                if _nid is not None:
+                    self._ensure_expression_tone_slot(_nid)
             self._auto_save()
         except Exception as _e:
             logger.warning(f"snn_region: init expr mode slot failed: {_e}")
@@ -1376,21 +1414,36 @@ class SNNRegion:
                 timbre_idx = max(timbre_fires, key=lambda x: x[1])[0] - 1080
                 timbre_rate = max(timbre_fires, key=lambda x: x[1])[1]
 
-            # 声调槽（1060-1063）：放电最强的声调 → F0 轮廓
+            # 声调槽：优先**表达侧**（2944-2947，SNN 自己选调），
+            # 回退感知侧（1060-1063，音频输入注入）。
+            # 关键（2026-12-15）：感知侧槽是输入，纯文本推理永不放电 →
+            # profile 恒默认（神经音频流空转根因）。表达侧槽让 SNN 的
+            # 放电直接决定输出声调。
             tone_fires = [(nid, c) for nid, c in fires.items()
-                          if 1060 <= nid <= 1063]
+                          if _EXPR_TONE_BASE <= nid < _EXPR_TONE_BASE + 4]
+            _tone_src = "expression"
+            if not tone_fires:
+                tone_fires = [(nid, c) for nid, c in fires.items()
+                              if 1060 <= nid <= 1063]
+                _tone_src = "perception"
             f0_base = 200.0
             f0_range = (200.0, 200.0)
             tone_rate = 0.0
             if tone_fires:
                 tone_nid, tone_rate = max(tone_fires, key=lambda x: x[1])
-                _tone_f0_map = {
-                    1060: (220.0, 220.0),   # 阴平
-                    1061: (180.0, 240.0),   # 阳平
-                    1062: (180.0, 150.0),   # 上声
-                    1063: (240.0, 150.0),   # 去声
-                }
-                f0_range = _tone_f0_map.get(tone_nid, (200.0, 200.0))
+                if _tone_src == "expression":
+                    # 表达侧：按槽位映射（2944-2947 对应 _EXPR_TONE_ORDER）
+                    _idx = tone_nid - _EXPR_TONE_BASE
+                    _tone_name = _EXPR_TONE_ORDER[_idx] if 0 <= _idx < 4 else "yinping"
+                    f0_range = _EXPR_TONE_F0.get(_tone_name, (200.0, 200.0))
+                else:
+                    _tone_f0_map = {
+                        1060: (220.0, 220.0),   # 阴平
+                        1061: (180.0, 240.0),   # 阳平
+                        1062: (180.0, 150.0),   # 上声
+                        1063: (240.0, 150.0),   # 去声
+                    }
+                    f0_range = _tone_f0_map.get(tone_nid, (200.0, 200.0))
                 f0_base = (f0_range[0] + f0_range[1]) / 2.0
 
             # 语速：放电率调制
@@ -1910,6 +1963,67 @@ class SNNRegion:
         except Exception as e:
             logger.warning(f"snn_region: expression mode exploration failed: {e}")
 
+
+    def _ensure_expression_tone_slot(self, nid: int):
+        """幂等确保表达侧声调槽存在（神经元 + 探索连接）。
+
+        2026-12-15：表达侧声调槽（2944-2947），SNN 放电决定自己用什么
+        声调说话。与感知侧声调槽（1060-1063，音频输入注入）区分——
+        这是**输出**维度，纯文本推理时也应能放电。
+        """
+        try:
+            was_new = nid >= self.snn.num_neurons
+            if was_new:
+                self.snn.add_neuron(nid, NeuronType.OUTPUT,
+                                   threshold=_EXPR_MODE_THRESHOLD)
+            else:
+                n = self.snn.neurons[nid]
+                if n.neuron_type != NeuronType.OUTPUT:
+                    n.neuron_type = NeuronType.OUTPUT
+                n.threshold = _EXPR_MODE_THRESHOLD
+            self._ensure_expression_tone_exploration(nid)
+            return was_new
+        except Exception as e:
+            logger.warning(f"snn_region: ensure expression tone slot failed: {e}")
+            return False
+
+    def _ensure_expression_tone_exploration(self, output_nid: int):
+        """幂等确保表达侧声调槽有探索连接（判据：隐藏层 16-27 源未连本槽）。"""
+        try:
+            _existing = self.snn.in_edges.get(output_nid, {})
+            _has = any(_s for _s in _existing if 16 <= _s <= 27)
+            if _has:
+                return
+            self._connect_expression_tone_exploration(output_nid)
+        except Exception as e:
+            logger.warning(f"snn_region: ensure expression tone exploration failed: {e}")
+
+    def _connect_expression_tone_exploration(self, output_nid: int):
+        """表达侧声调槽探索连接：让 SNN 早期能均匀触发任一调，后竞争收敛。
+
+        与表达模式槽同策略：固定种子（per slot）保证跨重启稳定、
+        学习可累积；w=0.60 + cLTP（豁免修剪）；补连即持久化。
+        """
+        import random
+        try:
+            hidden_pool = [h for h in range(16, 28) if h < self.snn.num_neurons]
+            if not hidden_pool:
+                return
+            rng = random.Random(20241215 + output_nid)
+            picks = rng.sample(hidden_pool, max(1, len(hidden_pool) // 2))
+            for hid in picks:
+                self.snn.connect(hid, output_nid, weight=0.60, step=1)
+                conn = self.snn.out_edges.get(hid, {}).get(output_nid)
+                if conn is not None:
+                    conn.memory_stage = 2
+            try:
+                self._auto_save()
+            except Exception:
+                pass
+            logger.info(
+                f"snn_region: expression tone {output_nid} exploration → {picks}")
+        except Exception as e:
+            logger.warning(f"snn_region: expression tone exploration failed: {e}")
 
     # ── 概念认知通道（通用认知学习）────────────────────────
 
@@ -3153,6 +3267,91 @@ class SNNRegion:
                 self._stats["training_count"] += 1
                 self._stats["edges_penalized"] += weakened
                 return {"ok": True, "mode": mode, "slot": slot,
+                        "was_correct": False, "weakened": weakened}
+        finally:
+            self.snn.plasticity_core_freeze = saved_freeze
+
+    def train_expression_tone(self, signal: NeuralSignal, tone: str,
+                                was_correct: bool = True,
+                                eta: float = 0.02) -> dict:
+        """训练 SNN 学会表达声调（yinping/yangping/shang/qu）。
+
+        表达侧声调槽（2944-2947）是**输出**维度——SNN 放电决定自己
+        用什么调说话。与感知侧（1060-1063，音频输入注入）区分。
+
+        复用 train_expression_mode 模式：临时关闭 plasticity_core_freeze
+        （expr 槽在概念冻结区 220+ 内），让槽可学习。
+
+        Args:
+            signal: 原始信号（重放输入模式）
+            tone: "yinping" | "yangping" | "shang" | "qu"
+            was_correct: True 强化；False 削弱
+            eta: 学习步长
+
+        Returns: 学习结果摘要
+        """
+        slot = _expression_tone_nid(tone)
+        if slot is None:
+            return {"ok": False, "reason": f"unknown tone: {tone}"}
+        try:
+            self._ensure_expression_tone_slot(slot)
+        except Exception:
+            pass
+        try:
+            input_neurons = self._encode_signal(signal)
+        except Exception as e:
+            return {"ok": False, "reason": f"encode failed: {e}"}
+
+        strength = 2.0 + (signal.urgency / 100.0) * 3.0
+        saved_freeze = self.snn.plasticity_core_freeze
+        self.snn.plasticity_core_freeze = False
+        try:
+            if was_correct:
+                strengthened = 0
+                fired = False
+                for _ in range(3):
+                    self.snn.reset_learning_state()
+                    self.snn.inject_pattern(input_neurons, strength)
+                    self.snn.step()
+                    self.snn.step()
+                    self.snn.inject_input(slot, 2.0)
+                    outputs = self.snn.step()
+                    if outputs.get(slot, False):
+                        fired = True
+                        strengthened += self.snn._reward_modulated_strengthen(
+                            slot, eta=eta, auto_create=True,
+                            auto_create_weight=0.30,
+                            restrict_to_hidden=True, cap_weight=1.5,
+                        )
+                        break
+                # 训练累积保护：slot 入边设 cLTP（豁免修剪）
+                for src, conns in self.snn.out_edges.items():
+                    conn = conns.get(slot)
+                    if conn is not None and conn.memory_stage < 2:
+                        conn.memory_stage = 2
+                self._stats["training_count"] += 1
+                return {"ok": True, "tone": tone, "slot": slot,
+                        "was_correct": True, "fired": fired,
+                        "strengthened": strengthened}
+            else:
+                self.snn.reset_learning_state()
+                self.snn.inject_pattern(input_neurons, strength)
+                self.snn.step()
+                self.snn.step()
+                weakened = 0
+                for src, conns in self.snn.out_edges.items():
+                    conn = conns.get(slot)
+                    if conn is not None and conn.weight > 0:
+                        if src == slot:
+                            continue
+                        src_neuron = self.snn.neurons[src] if src < len(self.snn.neurons) else None
+                        if src_neuron is None or src_neuron.last_fire_time < 0:
+                            continue
+                        conn.weight = max(0.10, conn.weight * 0.92)
+                        weakened += 1
+                self._stats["training_count"] += 1
+                self._stats["edges_penalized"] += weakened
+                return {"ok": True, "tone": tone, "slot": slot,
                         "was_correct": False, "weakened": weakened}
         finally:
             self.snn.plasticity_core_freeze = saved_freeze
