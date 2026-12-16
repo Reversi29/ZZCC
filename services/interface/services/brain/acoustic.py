@@ -886,6 +886,7 @@ def synthesize_text(
     timbre_hint: Optional[str] = None
     f0_override: Optional[Tuple[float, float]] = None
     rate = 1.0
+    gap_ms_override: Optional[float] = None
     if acoustic_profile:
         try:
             # 语速：放电率调制时长（率越高 → 音节越短）
@@ -898,6 +899,11 @@ def synthesize_text(
             _tim = acoustic_profile.get("timbre")
             if _tim is not None and 0 <= int(_tim) <= 7:
                 timbre_hint = str(int(_tim))
+            # 停顿：表达侧停顿槽放电 → 音节间隙毫秒（节奏维度）。
+            # SNN 自己决定「说话时停多久」——词界小停/句界长停。
+            _gap = acoustic_profile.get("gap_ms")
+            if _gap is not None:
+                gap_ms_override = max(10.0, float(_gap))
         except Exception:
             pass
 
@@ -911,6 +917,11 @@ def synthesize_text(
         return synthesize_syllable("a", "", duration_s, sample_rate, amplitude)
 
     out: List[int] = []
+    # 音节间隙：SNN 放电停顿槽决定（覆盖默认 gap_s）。
+    # gap_ms_override 来自表达侧停顿槽（词界 60ms/句界 400ms），
+    # SNN 选长停 → 音节间大间隙 → 听感上"停顿更明显"。
+    if gap_ms_override is not None:
+        gap_s = gap_ms_override / 1000.0
     gap = [0] * int(sample_rate * gap_s)
     # ── 语句连贯朗读（2026-12-15）──
     # 不再逐字独立查 _TONE_F0（字界 F0 跳变），而是整句韵律规划：

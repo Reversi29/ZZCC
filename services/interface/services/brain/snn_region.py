@@ -356,6 +356,19 @@ _EXPR_TIMBRE_BASE = 2948                    # 表达侧音色槽起点（紧邻�
 _EXPR_TIMBRE_SLOTS = 8                      # 8 个音色档（0-7）
 _EXPR_TIMBRE_NIDS = tuple(_EXPR_TIMBRE_BASE + i for i in range(_EXPR_TIMBRE_SLOTS))
 
+# ── 表达侧停顿槽（2026-12-16）──
+# 感知侧停顿槽 1092-1093 = **输入**（phoneme_channel 从 F0 清音段注入）。
+# 表达侧停顿槽 2956-2957 = **输出**（SNN 放电决定自己说话时停多久）。
+# 与声调/音色同架构：SNN 放电最长停槽 → 音节间隙时长（节奏维度）。
+_EXPR_PAUSE_BASE = 2956
+_EXPR_PAUSE_ORDER = ("short", "long")        # 短停（词界）/长停（句界）
+_EXPR_PAUSE_MS = {                           # 停顿槽 → 音节间隙毫秒
+    "short": 60.0,                            # 词界小停
+    "long": 400.0,                            # 句界长停
+}
+_EXPR_PAUSE_NIDS = tuple(_EXPR_PAUSE_BASE + i for i in range(2))
+_EXPR_PAUSE_DEFAULT_MS = 50.0                 # 无放电证据时（≈ 原 gap_s 0.05）
+
 # 表达模式槽是 SNN 的"说话方式偏好"（决策维度），不是业务动作。
 _EXPR_MODE_EXPLORATION_WEIGHT = 0.30   # 弱驱动（能触发但不稳定主导）
 
@@ -378,6 +391,22 @@ def _expression_timbre_nid(slot: int) -> Optional[int]:
     if 0 <= slot < _EXPR_TIMBRE_SLOTS:
         return _EXPR_TIMBRE_BASE + slot
     return None
+
+
+def _expression_pause_nid(name: str) -> Optional[int]:
+    """表达侧停顿名（short/long）→ 神经元 ID（2956-2957）。"""
+    n = str(name or "").lower()
+    if n.startswith("expr_"):
+        n = n[5:]
+    for i, t in enumerate(_EXPR_PAUSE_ORDER):
+        if n == t:
+            return _EXPR_PAUSE_BASE + i
+    return None
+
+
+def _is_expression_pause_zone(nid: int) -> bool:
+    """是否表达侧停顿槽区（2956-2957）。"""
+    return _EXPR_PAUSE_BASE <= nid < _EXPR_PAUSE_BASE + 2
 
 
 def _is_expression_timbre_zone(nid: int) -> bool:
@@ -659,6 +688,11 @@ class SNNRegion:
                 _nid = _expression_timbre_nid(_slot)
                 if _nid is not None:
                     self._ensure_expression_timbre_slot(_nid)
+            # 表达侧停顿槽（2956-2957）：SNN 自己决定音节停顿（节奏）。
+            for _pname in _EXPR_PAUSE_ORDER:
+                _nid = _expression_pause_nid(_pname)
+                if _nid is not None:
+                    self._ensure_expression_pause_slot(_nid)
             self._auto_save()
         except Exception as _e:
             logger.warning(f"snn_region: init expr mode slot failed: {_e}")
@@ -1511,12 +1545,31 @@ class SNNRegion:
             total_rate = sum(fires.values()) / max(1, len(fires))
             rate = max(0.5, min(2.0, 0.8 + total_rate * 0.05))
 
+            # 停顿槽：表达侧（2956-2957）→ 音节间隙毫秒（节奏维度）。
+            # 感知侧（1092-1093）是输入，纯文本推理不放电 → 恒默认。
+            # 表达侧让 SNN 自己决定「说话时停多久」——词界小停/句界长停。
+            pause_fires = [(nid, c) for nid, c in fires.items()
+                           if _is_expression_pause_zone(nid)]
+            pause_ms = _EXPR_PAUSE_DEFAULT_MS
+            pause_rate = 0.0
+            if pause_fires:
+                def _pause_key(item):
+                    _nid, _cnt = item
+                    _w = sum(c.weight for c in self.snn.out_edges.get(_nid, {}).values())
+                    return (_cnt, _w)
+                _pnid, pause_rate = max(pause_fires, key=_pause_key)
+                _pidx = _pnid - _EXPR_PAUSE_BASE
+                _pname = _EXPR_PAUSE_ORDER[_pidx] if 0 <= _pidx < 2 else "short"
+                pause_ms = _EXPR_PAUSE_MS.get(_pname, _EXPR_PAUSE_DEFAULT_MS)
+
             return {
                 "f0_base": round(f0_base, 1),
                 "f0_range": (round(f0_range[0], 1), round(f0_range[1], 1)),
                 "timbre": timbre_idx,
                 "timbre_rate": round(timbre_rate, 2),
                 "rate": round(rate, 2),
+                "gap_ms": round(pause_ms, 1),
+                "pause_rate": round(pause_rate, 2),
             }
         except Exception as e:
             logger.debug(f"snn_region: acoustic profile failed: {e}")
@@ -2146,6 +2199,67 @@ class SNNRegion:
                 f"snn_region: expression timbre {output_nid} exploration → {picks}")
         except Exception as e:
             logger.warning(f"snn_region: expression timbre exploration failed: {e}")
+
+    def _ensure_expression_pause_slot(self, nid: int):
+        """幂等确保表达侧停顿槽存在（神经元 + 探索连接）。
+
+        2026-12-16：表达侧停顿槽（2956-2957），SNN 放电决定自己说话时
+        音节间隙多长（节奏维度）。与感知侧停顿槽（1092-1093，音频清音
+        段注入）区分——这是**输出**维度，纯文本推理时也应能放电。
+        """
+        try:
+            was_new = nid >= self.snn.num_neurons
+            if was_new:
+                self.snn.add_neuron(nid, NeuronType.OUTPUT,
+                                   threshold=_EXPR_MODE_THRESHOLD)
+            else:
+                n = self.snn.neurons[nid]
+                if n.neuron_type != NeuronType.OUTPUT:
+                    n.neuron_type = NeuronType.OUTPUT
+                n.threshold = _EXPR_MODE_THRESHOLD
+            self._ensure_expression_pause_exploration(nid)
+            return was_new
+        except Exception as e:
+            logger.warning(f"snn_region: ensure expression pause slot failed: {e}")
+            return False
+
+    def _ensure_expression_pause_exploration(self, output_nid: int):
+        """幂等确保表达侧停顿槽有探索连接（判据：隐藏层 16-27 源未连本槽）。"""
+        try:
+            _existing = self.snn.in_edges.get(output_nid, {})
+            _has = any(_s for _s in _existing if 16 <= _s <= 27)
+            if _has:
+                return
+            self._connect_expression_pause_exploration(output_nid)
+        except Exception as e:
+            logger.warning(f"snn_region: ensure expression pause exploration failed: {e}")
+
+    def _connect_expression_pause_exploration(self, output_nid: int):
+        """表达侧停顿槽探索连接：让 SNN 早期能均匀触发任一停顿，后竞争收敛。
+
+        与声调/音色槽同策略：固定种子（per slot）保证跨重启稳定、学习可
+        累积；w=0.60 + cLTP（豁免修剪）；补连即持久化。
+        """
+        import random
+        try:
+            hidden_pool = [h for h in range(16, 28) if h < self.snn.num_neurons]
+            if not hidden_pool:
+                return
+            rng = random.Random(20241216 + output_nid)
+            picks = rng.sample(hidden_pool, max(1, len(hidden_pool) // 2))
+            for hid in picks:
+                self.snn.connect(hid, output_nid, weight=0.60, step=1)
+                conn = self.snn.out_edges.get(hid, {}).get(output_nid)
+                if conn is not None:
+                    conn.memory_stage = 2
+            try:
+                self._auto_save()
+            except Exception:
+                pass
+            logger.info(
+                f"snn_region: expression pause {output_nid} exploration → {picks}")
+        except Exception as e:
+            logger.warning(f"snn_region: expression pause exploration failed: {e}")
 
     # ── 概念认知通道（通用认知学习）────────────────────────
 
@@ -3601,6 +3715,91 @@ class SNNRegion:
                 self._stats["training_count"] += 1
                 self._stats["edges_penalized"] += weakened
                 return {"ok": True, "timbre": slot, "slot": output_nid,
+                        "was_correct": False, "weakened": weakened}
+        finally:
+            self.snn.plasticity_core_freeze = saved_freeze
+
+    def train_expression_pause(self, signal: NeuralSignal, name: str,
+                               was_correct: bool = True,
+                               eta: float = 0.02) -> dict:
+        """训练 SNN 学会表达停顿（short/long）。
+
+        表达侧停顿槽（2956-2957）是**输出**维度——SNN 放电决定自己
+        说话时音节间隙多长（节奏）。与感知侧（1092-1093，音频清音段
+        注入）区分。
+
+        复用 train_expression_mode 模式：临时关闭 plasticity_core_freeze
+        （expr 槽在概念冻结区 220+ 内），让槽可学习。
+
+        Args:
+            signal: 原始信号（重放输入模式）
+            name: "short" | "long"
+            was_correct: True 强化；False 削弱
+            eta: 学习步长
+
+        Returns: 学习结果摘要
+        """
+        output_nid = _expression_pause_nid(name)
+        if output_nid is None:
+            return {"ok": False, "reason": f"unknown pause: {name}"}
+        try:
+            self._ensure_expression_pause_slot(output_nid)
+        except Exception:
+            pass
+        try:
+            input_neurons = self._encode_signal(signal)
+        except Exception as e:
+            return {"ok": False, "reason": f"encode failed: {e}"}
+
+        strength = 2.0 + (signal.urgency / 100.0) * 3.0
+        saved_freeze = self.snn.plasticity_core_freeze
+        self.snn.plasticity_core_freeze = False
+        try:
+            if was_correct:
+                strengthened = 0
+                fired = False
+                for _ in range(3):
+                    self.snn.reset_learning_state()
+                    self.snn.inject_pattern(input_neurons, strength)
+                    self.snn.step()
+                    self.snn.step()
+                    self.snn.inject_input(output_nid, 2.0)
+                    outputs = self.snn.step()
+                    if outputs.get(output_nid, False):
+                        fired = True
+                        strengthened += self.snn._reward_modulated_strengthen(
+                            output_nid, eta=eta, auto_create=True,
+                            auto_create_weight=0.30,
+                            restrict_to_hidden=True, cap_weight=1.5,
+                        )
+                        break
+                for src, conns in self.snn.out_edges.items():
+                    conn = conns.get(output_nid)
+                    if conn is not None and conn.memory_stage < 2:
+                        conn.memory_stage = 2
+                self._stats["training_count"] += 1
+                return {"ok": True, "pause": name, "slot": output_nid,
+                        "was_correct": True, "fired": fired,
+                        "strengthened": strengthened}
+            else:
+                self.snn.reset_learning_state()
+                self.snn.inject_pattern(input_neurons, strength)
+                self.snn.step()
+                self.snn.step()
+                weakened = 0
+                for src, conns in self.snn.out_edges.items():
+                    conn = conns.get(output_nid)
+                    if conn is not None and conn.weight > 0:
+                        if src == output_nid:
+                            continue
+                        src_neuron = self.snn.neurons[src] if src < len(self.snn.neurons) else None
+                        if src_neuron is None or src_neuron.last_fire_time < 0:
+                            continue
+                        conn.weight = max(0.10, conn.weight * 0.92)
+                        weakened += 1
+                self._stats["training_count"] += 1
+                self._stats["edges_penalized"] += weakened
+                return {"ok": True, "pause": name, "slot": output_nid,
                         "was_correct": False, "weakened": weakened}
         finally:
             self.snn.plasticity_core_freeze = saved_freeze
