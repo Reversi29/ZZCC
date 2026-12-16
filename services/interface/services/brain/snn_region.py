@@ -3433,6 +3433,33 @@ class SNNRegion:
                 except Exception as te:
                     timbre_result = {"ok": False, "error": str(te)}
 
+                # ── 停顿校准：say 真实停顿结构 → 表达侧停顿槽 ──
+                # say 真实语音的句界长停（pause_long）与手搓合成的差异
+                # 作训练信号：say 有明显长停 → 强化表达侧 long 槽（2957），
+                # 让 SNN 学会「这个信号 → 说话时停久一点（句界）」。
+                pause_result = {"ok": True, "slot": None, "strengthened": 0}
+                try:
+                    say_pause_long = int(say_p.get("pause_long") or 0)
+                    say_pause_max = int(say_p.get("pause_max") or 0)
+                    from services.brain.phoneme_channel import _PAUSE_LONG_THRESHOLD
+                    if say_pause_long > 0 or say_pause_max >= _PAUSE_LONG_THRESHOLD:
+                        pause_nid = _EXPR_PAUSE_BASE + 1  # long 槽
+                        self._ensure_expression_pause_slot(pause_nid)
+                        self.snn.inject_input(pause_nid, target_strength)
+                        outputs3 = self.snn.step()
+                        if outputs3.get(pause_nid, False):
+                            pause_result["slot"] = pause_nid
+                            pause_result["strengthened"] += self.snn._reward_modulated_strengthen(
+                                pause_nid, eta=eta, auto_create=True,
+                                auto_create_weight=0.30,
+                                restrict_to_hidden=True, cap_weight=1.5)
+                        for src, conns in self.snn.out_edges.items():
+                            conn = conns.get(pause_nid)
+                            if conn is not None and conn.memory_stage < 2:
+                                conn.memory_stage = 2
+                except Exception as pe:
+                    pause_result = {"ok": False, "error": str(pe)}
+
                 # cLTP 保护：声调槽入边豁免修剪
                 for src, conns in self.snn.out_edges.items():
                     conn = conns.get(best_tone_nid)
@@ -3447,6 +3474,7 @@ class SNNRegion:
                     "target_strength": round(target_strength, 2),
                     "fired": fired, "strengthened": strengthened,
                     "timbre": timbre_result,
+                    "pause": pause_result,
                 }
             finally:
                 self.snn.plasticity_core_freeze = saved_freeze

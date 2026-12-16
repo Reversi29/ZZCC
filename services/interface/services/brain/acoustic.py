@@ -1028,6 +1028,18 @@ def say_synthesize(text: str, voice: str = "Tingting",
         return None
 
 
+def _get_phoneme_stats_helper():
+    """延迟导入 PhonemeChannel 的停顿统计 helper（避免循环导入）。"""
+    try:
+        from services.brain.phoneme_channel import PhonemeChannel
+        if hasattr(PhonemeChannel, "_instance"):
+            return PhonemeChannel._instance
+        # 兜底：新建一个（无 region 依赖也能算停顿统计）
+        return PhonemeChannel(None)
+    except Exception:
+        return None
+
+
 def compare_say_vs_synth(text: str, voice: str = "Tingting") -> Dict[str, Any]:
     """say 真实语音 vs 手搓合成语音的声学特征对比。
 
@@ -1062,6 +1074,17 @@ def compare_say_vs_synth(text: str, voice: str = "Tingting") -> Dict[str, Any]:
     def _stats(samples, rate, mfcc, f0):
         voiced = [f[1] for f in f0 if f[1] > 0]
         c1 = [m[1] for m in mfcc if len(m) >= 2]
+        # 停顿统计：say 真实语音 vs 手搓合成的节奏结构差异
+        _pstats = {"short": 0, "long": 0, "total": 0, "max_pause": 0}
+        try:
+            from services.brain.phoneme_channel import PhonemeChannel
+            _pc = PhonemeChannel._instance if hasattr(PhonemeChannel, "_instance") else None
+            if _pc is None:
+                _pc = _get_phoneme_stats_helper()
+            if _pc is not None:
+                _pstats = _pc.pause_stats_from_f0_frames(f0)
+        except Exception:
+            pass
         return {
             "f0_min": round(min(voiced), 1) if voiced else 0,
             "f0_max": round(max(voiced), 1) if voiced else 0,
@@ -1070,6 +1093,10 @@ def compare_say_vs_synth(text: str, voice: str = "Tingting") -> Dict[str, Any]:
             "c1_max": round(max(c1), 2) if c1 else 0,
             "mfcc_frames": len(mfcc),
             "f0_frames": len(f0),
+            "pause_short": _pstats["short"],
+            "pause_long": _pstats["long"],
+            "pause_total": _pstats["total"],
+            "pause_max": _pstats["max_pause"],
         }
 
     out["say"] = _stats(say_s, say_rate, say_mfcc, say_f0)

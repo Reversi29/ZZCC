@@ -225,6 +225,9 @@ def _say_contrast_profile(
                 "f0_max": say_p["f0_max"],
                 "c1_min": say_p["c1_min"],
                 "c1_max": say_p["c1_max"],
+                # 停顿统计：say 真实停顿结构（节奏维度训练信号）
+                "pause_long": say_p.get("pause_long", 0),
+                "pause_max": say_p.get("pause_max", 0),
             },
             "synth_profile": {
                 "f0_mean": synth_p["f0_mean"],

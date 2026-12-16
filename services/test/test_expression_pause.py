@@ -99,6 +99,47 @@ class TestExpressionPauseProfile:
         assert 30 <= profile["gap_ms"] <= 100  # short → 60ms
 
 
+class TestPauseStats:
+    def test_pause_stats_detects_long(self):
+        """F0 帧序列含 ≥10 帧清音段 → 长停顿统计。"""
+        from services.brain.phoneme_channel import PhonemeChannel
+        pc = PhonemeChannel(None)
+        # 有声 20 帧 + 清音 12 帧 + 有声 20 帧 → 1 个长停
+        frames = ([(i, 200.0, 0.9) for i in range(20)]
+                  + [(i, 0.0, 0.1) for i in range(20, 32)]
+                  + [(i, 200.0, 0.9) for i in range(32, 52)])
+        st = pc.pause_stats_from_f0_frames(frames)
+        assert st["long"] == 1
+        assert st["max_pause"] >= 10
+        assert st["total"] == 1
+
+    def test_pause_stats_no_pause(self):
+        from services.brain.phoneme_channel import PhonemeChannel
+        pc = PhonemeChannel(None)
+        st = pc.pause_stats_from_f0_frames([])
+        assert st["total"] == 0
+        assert st["max_pause"] == 0
+
+
+class TestCalibrationPause:
+    def test_calibration_returns_pause(self):
+        """train_acoustic_calibration 返回 pause 结果（say 长停驱动）。"""
+        from services.brain.snn_region import snn_region
+        from models.brain import NeuralSignal
+        sig = NeuralSignal(type="chat", modality="text",
+                           payload={"text": "你好，今天天气怎么样。我很好",
+                                    "question": "你好，今天天气怎么样。我很好",
+                                    "_concept_vector": {}},
+                           source="group_chat", urgency=50)
+        sc = {"say_profile": {"f0_mean": 210.0, "c1_min": -4.0,
+                              "c1_max": 17.0, "pause_long": 1, "pause_max": 14},
+              "gap": {}, "snn_profile": {}}
+        res = snn_region.train_acoustic_calibration(sig, sc)
+        assert res.get("ok") is True
+        assert "pause" in res
+        assert res["pause"].get("ok") is True
+
+
 class TestSynthesizePause:
     def test_gap_override(self):
         """synthesize_text 消费 gap_ms → 长停产生更大 PCM 间隙。"""

@@ -71,7 +71,11 @@ _PAUSE_NIDS = (_PAUSE_BASE, _PAUSE_BASE + 1)
 #   ≥15 帧（≥375ms）  = 长停顿（句界/语义停顿）
 # 中间 5-14 帧是合成音节间隙（0.35s），不作停顿——那是字界正常呼吸，
 # 不是 SNN 需要感知的语义结构。句界停顿明显更长（人类句间 0.4-0.8s）。
-_PAUSE_LONG_THRESHOLD = 15    # ≥15 帧（375ms）→ 长停顿（句界）
+_PAUSE_LONG_THRESHOLD = 10    # ≥10 帧（250ms）→ 长停顿（句界）
+# 2026-12-16 校准：原 15 帧（375ms）对中文句界停顿过严——say 真实
+# 句号处停顿实测 14 帧（350ms），刚好差 1 帧被误判为短停。中文句间
+# 停顿 0.3-0.5s，250ms 阈值能正确分档（合成音节间隙 0.35s=14 帧
+# 不作停顿，仅 5-9 帧的词界小停为短停）。
 
 # ── 固定块保护区间：动态 init/fin 不得落入 ──
 # 声调槽 1060-1063、中继 1070-1077、音色槽 1080-1087、
@@ -497,6 +501,53 @@ class PhonemeChannel:
             else:
                 temporal.append({})
         return temporal
+
+    def pause_stats_from_f0_frames(
+        self, f0_frames: List[Tuple[int, float, float]],
+    ) -> Dict[str, int]:
+        """F0 帧序列 → 停顿统计（训练信号用）。
+
+        统计整段音频的停顿分布：say 真实语音 vs 手搓合成的停顿
+        结构（词界小停/句界大停数量）作对比训练目标——SNN 感知
+        侧已有时序注入，这里提供**标量统计**供训练回灌。
+
+        Args:
+            f0_frames: [(frame_idx, f0_hz, voiced_prob), ...]
+
+        Returns:
+            {"short": 短停顿数(1-3帧), "long": 长停顿数(≥15帧),
+             "total": 停顿总数, "max_pause": 最长停顿帧数}
+        """
+        if not f0_frames:
+            return {"short": 0, "long": 0, "total": 0, "max_pause": 0}
+        voiced_flags = []
+        for f in f0_frames:
+            _f0 = float(f[1]) if len(f) > 1 else 0.0
+            _vp = float(f[2]) if len(f) > 2 else (1.0 if _f0 > 0 else 0.0)
+            voiced_flags.append(1 if (_f0 > 0.0 and _vp > 0.3) else 0)
+        n = len(voiced_flags)
+        voiced_segs = []
+        i = 0
+        while i < n:
+            if voiced_flags[i] == 1:
+                j = i
+                while j < n and voiced_flags[j] == 1:
+                    j += 1
+                voiced_segs.append((i, j))
+                i = j
+            else:
+                i += 1
+        pauses = []
+        for k in range(len(voiced_segs) - 1):
+            dur = voiced_segs[k + 1][0] - voiced_segs[k][1]
+            if dur >= 1:
+                pauses.append(dur)
+        short = sum(1 for d in pauses if d < _PAUSE_LONG_THRESHOLD)
+        long_n = sum(1 for d in pauses if d >= _PAUSE_LONG_THRESHOLD)
+        return {
+            "short": short, "long": long_n, "total": len(pauses),
+            "max_pause": max(pauses) if pauses else 0,
+        }
 
     def _f0_traj_nid(self, f0: float) -> Optional[int]:
         """F0 Hz → 频带槽神经元 ID（对数映射）。
