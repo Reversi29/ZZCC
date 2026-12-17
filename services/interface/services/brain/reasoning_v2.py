@@ -27,6 +27,43 @@ from services.brain.reasoning import ReasoningEngine
 logger = logging.getLogger("brain.reasoning_v2")
 
 
+def _inject_active_vision(
+    visual_feat: Optional[Dict[str, float]],
+    perceiver: Any,
+    image_path: Optional[str],
+    n_windows: Optional[int] = None,
+) -> Dict[str, float]:
+    """主动视觉注入：图像路径存在时跑扫视感知，返回融合概念。
+
+    Args:
+        visual_feat: 被动视觉特征（保留，不覆盖）
+        perceiver: SaccadePerceiver 实例
+        image_path: 图像文件路径（None/空 → 不扫视）
+        n_windows: 扫视窗口数（默认用 perceiver.max_windows）
+
+    Returns:
+        fused_concepts dict（主动扫视融合结果，空 dict 表示未触发/失败）
+
+    设计：
+        - 路径不存在 → 返回空（降级被动视觉，不抛异常）
+        - 扫视失败 → 返回空（视觉是增强，不阻塞主推理）
+        - 不修改 visual_feat（被动证据保留），fused 单独返回供调用方合并
+    """
+    if not image_path:
+        return {}
+    try:
+        import os
+        if not os.path.exists(image_path):
+            return {}
+    except Exception:
+        return {}
+    try:
+        result = perceiver.scan_image(image_path, n_windows=n_windows)
+        return result.get("fused_concepts") or {}
+    except Exception:
+        return {}
+
+
 class ReasoningEngineV2:
     """认知主流程：感知 → 感受 → 认知 → 决策。
 
@@ -124,6 +161,20 @@ class ReasoningEngineV2:
             payload=payload,
             timesteps=timesteps,
         )
+        # ── 主动视觉注入（2026-12-17）：payload 带图像路径时扫视 ──
+        # SaccadePerceiver.scan_image 此前定义了但生产无调用点。
+        # 视觉从「全图被动统计」升级为「SNN 自主注意力」（多窗口扫视+融合）。
+        # fused_concepts 作为独立证据叠加进概念向量（取高不覆盖被动）。
+        image_path = payload.get("image_path") or payload.get("image") or payload.get("visual_path")
+        if isinstance(image_path, str) and image_path:
+            active_vis = _inject_active_vision(
+                visual_feat, self.cognitive_coder.perceiver, image_path)
+            if active_vis:
+                for c, v in active_vis.items():
+                    if c not in concept_vector.concepts or concept_vector.concepts[c] < v:
+                        concept_vector.concepts[c] = v
+                    concept_vector.modality_sources.setdefault(c, []).append("active_vision")
+                self._stats["active_vision_calls"] = self._stats.get("active_vision_calls", 0) + 1
         self._stats["concept_calls"] += 1
         concept_input = self.cognitive_coder.to_sentience_input(concept_vector)
 
