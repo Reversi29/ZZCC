@@ -205,6 +205,75 @@ class SemanticMemory:
             self._client = neb.get_client()
         return self._client
 
+    def struct_health(self) -> Dict[str, Any]:
+        """图记忆结构健康（部署监测）。
+
+        返回 BrainStruct 节点数、树边数、跨树边数、最近写入与召回。
+        用于确认「睡眠外化」链路是否真实在跑（writes/retrieves 增长）。
+        失败只降级，不抛异常。
+        """
+        out: Dict[str, Any] = {
+            "enabled": self.enabled,
+            "struct_nodes": 0,
+            "tree_edges": 0,
+            "link_edges": 0,
+            "last_write_at": self.stats.get("last_write_at"),
+            "last_retrieve_at": self.stats.get("last_retrieve_at"),
+            "writes": self.stats.get("writes", 0),
+            "retrieves": self.stats.get("retrieves", 0),
+            "errors": self.stats.get("errors", 0),
+            "last_error": self.stats.get("last_error"),
+            "recent_vids": [],
+            "ok": False,
+        }
+        if not self.enabled:
+            return out
+        try:
+            from services import graph as g
+            client = self._client_obj()
+            with client.session() as sess:
+                self._ensure_schema_sync(sess)
+                # 节点数 + 最近节点（consolidated_at 倒序）
+                nql_nodes = (
+                    f'LOOKUP ON {STRUCT_TAG} YIELD id(vertex) AS vid, '
+                    f'{STRUCT_TAG}.consolidated_at AS consolidated_at, '
+                    f'{STRUCT_TAG}.stability AS stability;'
+                )
+                resp = client.query(sess, self.space, nql_nodes)
+                rows = g._rows_to_dicts(resp)
+                vids = [str(r.get("vid") or "") for r in rows if r.get("vid")]
+                out["struct_nodes"] = len(vids)
+                # 最近 5 个（按巩固时间倒序）
+                try:
+                    rows.sort(key=lambda r: str(r.get("consolidated_at") or ""),
+                              reverse=True)
+                    out["recent_vids"] = [
+                        {"vid": str(r.get("vid") or ""),
+                         "consolidated_at": str(r.get("consolidated_at") or ""),
+                         "stability": r.get("stability")}
+                        for r in rows[:5]
+                    ]
+                except (TypeError, ValueError):
+                    pass
+                # 边数（按 etype 统计出边）
+                for key, etype in (("tree_edges", STRUCT_TREE_EDGE),
+                                  ("link_edges", STRUCT_LINK_EDGE)):
+                    try:
+                        nql_edge = (
+                            f'LOOKUP ON {STRUCT_TAG} YIELD id(vertex) AS v; '
+                            f'GO FROM $-.v OVER {etype} YIELD src(edge) AS s, dst(edge) AS d;'
+                        )
+                        resp2 = client.query(sess, self.space, nql_edge)
+                        out[key] = len(g._rows_to_dicts(resp2))
+                    except Exception:
+                        out[key] = -1  # 查询失败标记
+            out["ok"] = True
+            return out
+        except Exception as exc:
+            out["last_error"] = str(exc)[:512]
+            out["errors"] = int(out.get("errors") or 0)
+            return out
+
     def _run_sync(self, fn, *args, **kwargs):
         return asyncio.to_thread(fn, *args, **kwargs)
 

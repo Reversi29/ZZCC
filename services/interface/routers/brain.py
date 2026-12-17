@@ -956,6 +956,20 @@ async def semantic_status(
     return {"ok": True, **sem.semantic_memory.status()}
 
 
+@router.get("/semantic/struct")
+async def semantic_struct_health(
+):
+    """图记忆结构健康（部署监测）。
+
+    确认「睡眠外化」链路是否真实在跑：
+    - struct_nodes：BrainStruct 节点数（外化结构总数）
+    - tree_edges / link_edges：树边 / 跨树边数
+    - writes / retrieves：累计写入 / 召回次数（应随时间增长）
+    - recent_vids：最近巩固的 5 个结构
+    """
+    return {"ok": True, **sem.semantic_memory.struct_health()}
+
+
 @router.post("/semantic/ensure-schema")
 async def semantic_ensure_schema(
 ):
