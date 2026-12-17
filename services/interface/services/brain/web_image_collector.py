@@ -237,8 +237,14 @@ class WebImageCollector:
             path = os.path.join(self.cache_dir, name)
             if os.path.exists(path):
                 return path  # 已缓存
-            resp = httpx.get(url, timeout=15, follow_redirects=True,
-                             headers={"User-Agent": "Mozilla/5.0"})
+            # UA + Referer 伪装（防盗链：699pic/588ku 等素材站 403）
+            headers = {
+                "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                              "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36",
+                "Referer": "https://www.bing.com/",
+                "Accept": "image/avif,image/webp,image/*,*/*;q=0.8",
+            }
+            resp = httpx.get(url, timeout=20, follow_redirects=True, headers=headers)
             if resp.status_code == 200 and resp.content:
                 with open(path, "wb") as f:
                     f.write(resp.content)
