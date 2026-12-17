@@ -70,6 +70,13 @@ def _is_expression_mode_zone(nid: int) -> bool:
 _EXTENSION_START = 240
 _EXTENSION_CAP = 200                        # 扩展区容量（240-439）
 
+# 抑制平衡（增殖时按比例补抑制神经元）
+# 目标兴奋:抑制比例。生物脑约 20:1；生产实测 558:1 失衡（28-31 无入边
+# 永不放电，实际抑制为 0）。修复：增殖时每 INH_RATIO 个兴奋补 1 个抑制。
+_INH_RATIO = 8                              # 每 8 个兴奋补 1 个抑制（保守，先缓解失衡）
+_INH_WEIGHT = -0.3                          # 抑制性出边权重（与核心区一致）
+_INH_OUT_CONNECT = 3                        # 每个抑制神经元出边数（连向附近兴奋）
+
 # 发育参数（默认保守，不突然改变行为）
 _DEFAULT_PARAMS = {
     "proliferate_size": 20,        # 每轮增殖神经元数
@@ -440,9 +447,21 @@ class DevelopmentDriver:
                 ext += 1
         # 随机取 n 个（不按顺序，避免 ID 聚类偏置）
         random.shuffle(candidates)
-        for nid in candidates[:n]:
-            # 确保神经元存在（add_neuron 会扩展并填充中间槽，
-            # 但填充的中间槽标记为默认，不影响 _proliferated_ids 跟踪）
+        # 抑制平衡：每 _INH_RATIO 个兴奋补 1 个抑制神经元
+        # 计数已增殖兴奋数，决定当前位是否设为抑制
+        exc_since_inh = 0
+        for idx, nid in enumerate(candidates[:n]):
+            # 决定类型：按比例每隔 _INH_RATIO 个设一个抑制
+            is_inhib = (idx > 0 and idx % _INH_RATIO == 0)
+            if is_inhib:
+                self.snn.add_neuron(nid, NeuronType.INHIBITORY, threshold=1.0)
+                self.snn._recycled.discard(nid)
+                self._proliferated_ids.add(nid)
+                created += 1
+                # 抑制性出边：连向附近兴奋神经元（负权重，经 abs 计抑制）
+                self._connect_inhibitory_outputs(nid)
+                continue
+            # 兴奋神经元
             if nid >= self.snn.num_neurons:
                 self.snn.add_neuron(nid, NeuronType.EXCITATORY, threshold=1.2)
             else:
@@ -458,6 +477,27 @@ class DevelopmentDriver:
             self._last_proliferate_time = time
             logger.info(f"development: proliferated {created} neurons (total {self._stats['proliferated']})")
         return created
+
+    def _connect_inhibitory_outputs(self, inh_id: int):
+        """给新增抑制神经元接抑制性出边（连向附近兴奋神经元）。
+
+        抑制判定按 neuron_type==INHIBITORY，出边权重 -0.3（经 abs 计抑制）。
+        目标选动态区/扩展区已有兴奋神经元（优先刚增殖的），形成局部抑制。
+        """
+        # 候选目标：已有兴奋神经元（动态区 40+，或扩展区 240+）
+        targets = [
+            x.id for x in self.snn.neurons
+            if x.id >= _DEV_START and x.id != inh_id
+            and str(getattr(x, "neuron_type", "")) in ("EXCITATORY", "exc")
+        ]
+        if not targets:
+            # 无现成兴奋，连向核心隐藏层（16-27）保底
+            targets = [h for h in range(16, 28) if h < self.snn.num_neurons]
+        if not targets:
+            return
+        random.shuffle(targets)
+        for tgt in targets[:_INH_OUT_CONNECT]:
+            self.snn.connect(inh_id, tgt, weight=_INH_WEIGHT, step=1)
 
     # ── Stage 1b: 丰度轴减侧——零度神经元回收 ──────────────────────
     def recycle_zero_neurons(self, time: int = 0,

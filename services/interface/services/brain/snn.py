@@ -2575,6 +2575,39 @@ class SNN:
         except Exception:
             return False
 
+    def _ensure_inhibitory_connected(self) -> int:
+        """幂等修复：确保抑制神经元有入边（能放电）。
+
+        根因：核心区抑制神经元 28-31 只有抑制性出边（w=-0.3），
+        但入边恒为 0 → 永不放电 → 提供零抑制，兴奋:抑制失衡恶化
+        （生产实测 558:1，抑制 fire_count 全 0）。
+
+        修复：从兴奋隐藏层(16-27)按需接入边到抑制神经元，使其能
+        被激活并抑制输出层，恢复竞争性稳态。幂等——已接入边不重复加。
+
+        Returns:
+            新接的入边数
+        """
+        added = 0
+        # 核心区抑制神经元 28-31
+        core_inhib = [nid for nid in range(28, 32) if nid < self.num_neurons]
+        for inh in core_inhib:
+            if self.in_edges.get(inh):
+                continue  # 已有入边，跳过
+            # 从兴奋隐藏层 16-27 接入（权重 1.2 > 阈值 1.0，能激活）
+            for hid in range(16, 28):
+                if hid >= self.num_neurons:
+                    break
+                if self.neurons[hid].neuron_type == NeuronType.EXCITATORY:
+                    # 稀疏接线：每 2 个兴奋连 1 个抑制，避免过度抑制
+                    if hid % 2 == inh % 2:
+                        self.connect(hid, inh, weight=1.2, step=1)
+                        added += 1
+        if added:
+            print("snn: inhibitory inputs repaired (%d edges to %s)" %
+                  (added, [i for i in core_inhib if self.in_edges.get(i)]))
+        return added
+
     @classmethod
     def load(cls, path: str) -> Optional["SNN"]:
         """从 JSON 文件加载。"""
@@ -2585,7 +2618,10 @@ class SNN:
         try:
             with open(path, "r", encoding="utf-8") as f:
                 data = json.load(f)
-            return cls.from_dict(data)
+            net = cls.from_dict(data)
+            # 迁移：抑制神经元接入边修复（旧网络 28-31 入边为 0，永不放电）
+            net._ensure_inhibitory_connected()
+            return net
         except Exception as e:
             print("snn: load failed (%s), creating default" % e)
             return None
@@ -2723,6 +2759,10 @@ class SNN:
             for out_id in range(32, 38):
                 if random.random() < 0.3:
                     net.connect(inh_id, out_id, weight=-0.3, step=1)
+
+        # 修复：抑制神经元 28-31 需有入边才能放电（否则提供零抑制）。
+        # 与 load 迁移一致——新网络从一开始就接通抑制通路。
+        net._ensure_inhibitory_connected()
 
         return net
 

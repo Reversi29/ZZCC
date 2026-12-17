@@ -19,6 +19,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -28,6 +29,16 @@ from typing import Dict, List, Optional, Set
 from services.brain.snn import SNN, NeuronType
 
 logger = logging.getLogger("brain.neuro_registry")
+
+
+def _stable_hash(text: str, modulo: int) -> int:
+    """稳定哈希：固定种子，重启后同一字符串映射不变。
+
+    不用内置 hash()——它受 PYTHONHASHSEED 随机化影响，重启后
+    同一 action/type/concept 会映射到不同神经元，导致注册表漂移。
+    """
+    digest = hashlib.md5((text or "").encode("utf-8")).hexdigest()
+    return int(digest, 16) % modulo
 
 
 # ── 固定槽边界（与 create_default 保持一致）─────────────────
@@ -132,7 +143,7 @@ class InputRegistry:
         if self._next_slot >= _MAX_INPUT_SLOTS:
             logger.warning(f"neuro_registry: input slots exhausted ({_MAX_INPUT_SLOTS}), "
                            f"reusing hash slot for {sig_type}")
-            return hash(sig_type) % _DEFAULT_TYPE_SLOTS
+            return _stable_hash(sig_type, _DEFAULT_TYPE_SLOTS)
 
         nid = self._next_slot
         self._next_slot += 1
@@ -218,8 +229,8 @@ class OutputRegistry:
 
         if self._next_slot >= _MAX_OUTPUT_SLOTS:
             logger.warning(f"neuro_registry: output slots exhausted ({_MAX_OUTPUT_SLOTS})")
-            # 回退到固定输出槽 hash（罕见，保底）
-            return 32 + (hash(action) % 6)
+            # 回退到固定输出槽（罕见，保底）——用稳定哈希，重启后映射不变
+            return 32 + _stable_hash(action, 6)
 
         nid = self._next_slot
         self._next_slot += 1
@@ -384,7 +395,8 @@ class ConceptRegistry:
 
         if self._next_slot >= _MAX_CONCEPT_SLOTS:
             logger.warning(f"neuro_registry: concept slots exhausted ({_MAX_CONCEPT_SLOTS})")
-            return self._next_slot - 1
+            # 回退：稳定哈希到概念槽区间，重启后映射不变
+            return _CONCEPT_START + _stable_hash(concept, _MAX_CONCEPT_SLOTS - _CONCEPT_START)
 
         nid = self._next_slot
         self._next_slot += 1
