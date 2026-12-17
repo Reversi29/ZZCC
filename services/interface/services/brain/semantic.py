@@ -53,6 +53,16 @@ STRUCT_RELATION_COLS = [
     ("created_at", "string"),
 ]
 
+# ── 多树 + 跨树边（2026-12-17，缺口 4）──
+# 树边：parent_struct → child_struct（同一概念树内，父包含子结构，共享神经元多）
+# 跨树边：struct_a → struct_b（不同概念树间联想，共享神经元少但 >0）
+STRUCT_TREE_EDGE = "STRUCT_TREE"
+STRUCT_LINK_EDGE = "STRUCT_LINK"
+
+# 树父子判定阈值：共享神经元数 ≥ 此值为树边，< 此值但 >0 为跨树联想边
+STRUCT_TREE_SHARE_MIN = 2
+STRUCT_LINK_SHARE_MIN = 1
+
 SIGNAL_COLS = [
     ("signal_type", "string"),
     ("module", "string"),
@@ -171,6 +181,9 @@ class SemanticMemory:
         g.create_tag(client, sess, self.space, STRUCT_TAG, STRUCT_COLS)
         g.create_edge_type(client, sess, self.space, RELATION_EDGE, RELATION_COLS)
         g.create_edge_type(client, sess, self.space, STRUCT_RELATION_EDGE, STRUCT_RELATION_COLS)
+        # 多树 + 跨树边（2026-12-17，缺口 4）：树边（父子）+ 跨树联想边
+        g.create_edge_type(client, sess, self.space, STRUCT_TREE_EDGE, STRUCT_RELATION_COLS)
+        g.create_edge_type(client, sess, self.space, STRUCT_LINK_EDGE, STRUCT_RELATION_COLS)
         # LOOKUP 需要索引；索引写性能较低，但语义记忆查询依赖它。
         index_stmts = [
             f"CREATE TAG INDEX IF NOT EXISTS `{self.space}_idx_brainsignal_module` ON {SIGNAL_TAG}(`module`(128));",
@@ -338,6 +351,38 @@ class SemanticMemory:
             logger.warning("brain_struct_recall_failed: %s", exc)
             return {"enabled": True, "vertices": [], "edges": [], "error": str(exc)}
 
+    async def recall_structs_tree(self, concept_nids: List[int], limit: int = 12,
+                                  tree_depth: int = 2) -> Dict[str, Any]:
+        """多树 + 跨树边召回（缺口 4）。
+
+        从概念命中的根结构出发，沿 STRUCT_TREE 树边下探 + STRUCT_LINK 跨树边
+        联想，返回关联结构候选集合（去重、按稳定性排序）。
+
+        Args:
+            concept_nids: 概念区节点 ID 列表（多概念→多树）
+            limit: 召回上限
+            tree_depth: 树边下探深度
+
+        Returns:
+            {"enabled": True, "vertices": [...], "edges": [...], "root_vids": [...]}
+        """
+        if not self.enabled:
+            return {"enabled": False, "vertices": [], "edges": [], "root_vids": []}
+        if not concept_nids:
+            return {"enabled": True, "vertices": [], "edges": [], "root_vids": []}
+        self.stats["retrieves"] += 1
+        self.stats["last_retrieve_at"] = _iso()
+        try:
+            data = await self._run_sync(
+                self._recall_structs_tree_sync, concept_nids, limit, tree_depth)
+            data["enabled"] = True
+            return data
+        except Exception as exc:
+            self.stats["errors"] += 1
+            self.stats["last_error"] = str(exc)
+            logger.warning("brain_struct_tree_recall_failed: %s", exc)
+            return {"enabled": True, "vertices": [], "edges": [], "root_vids": [], "error": str(exc)}
+
     def _retrieve_sync(self, signal: Dict[str, Any], limit: int) -> Dict[str, Any]:
         from services import graph as g
 
@@ -462,7 +507,84 @@ class SemanticMemory:
                 "region": str(struct.get("region") or "")[:64],
             }
             upsert_vertex(client, sess, self.space, STRUCT_TAG, vid, props)
+            # 多树 + 跨树边（2026-12-17，缺口 4）：
+            # 新结构与已有结构按共享神经元数建树边（≥阈值）或跨树联想边（>0）。
+            self._build_struct_tree_edges(client, sess, vid, struct)
         return {"vid": vid, "structure_hash": str(struct.get("structure_hash") or "")}
+
+    def _build_struct_tree_edges(self, client, sess, vid: str, struct: Dict[str, Any]) -> None:
+        """新结构 → 已有结构建树边/跨树边（缺口 4 多树）。
+
+        按共享神经元数判定：
+        - 共享 ≥ STRUCT_TREE_SHARE_MIN → STRUCT_TREE 树边（父子）
+        - 0 < 共享 < 阈值 → STRUCT_LINK 跨树联想边
+
+        树边方向：父（已有）→ 子（新），检索时可从父下探到子。
+        """
+        try:
+            from services.brain.struct_externalize import signature_source_neurons
+
+            # 新结构神经元集合
+            new_edges = signature_source_neurons(str(struct.get("signature") or ""))
+            if not new_edges:
+                return
+            new_ns = set()
+            for src, tgt, _w in new_edges:
+                new_ns.add(src)
+                new_ns.add(tgt)
+
+            # 召回已有 BrainStruct（Nebula LOOKUP 不支持 ORDER BY/LIMIT pipeline，
+            # 全量召回后 Python 侧按 consolidated_at 取最近 50）
+            now = _iso()
+            from services import graph as g
+            nql = (
+                f'LOOKUP ON {STRUCT_TAG} YIELD id(vertex) AS vid, '
+                f'{STRUCT_TAG}.signature AS signature, '
+                f'{STRUCT_TAG}.consolidated_at AS consolidated_at;'
+            )
+            try:
+                resp = client.query(sess, self.space, nql)
+                rows = g._rows_to_dicts(resp)
+            except Exception:
+                rows = []
+            try:
+                rows.sort(key=lambda r: str(r.get("consolidated_at") or ""), reverse=True)
+                rows = rows[:50]
+            except (TypeError, ValueError):
+                rows = rows[:50]
+
+            for row in rows:
+                old_vid = str(row.get("vid") or "")
+                old_sig = str(row.get("signature") or "")
+                if not old_vid or old_vid == vid or not old_sig:
+                    continue
+                old_edges = signature_source_neurons(old_sig)
+                if not old_edges:
+                    continue
+                old_ns = set()
+                for src, tgt, _w in old_edges:
+                    old_ns.add(src)
+                    old_ns.add(tgt)
+                share = len(new_ns & old_ns)
+                if share <= 0:
+                    continue
+                # 幂等：已有边则跳过（避免重复建）
+                if share >= STRUCT_TREE_SHARE_MIN:
+                    # 树边：父（已有）→ 子（新）
+                    etype = STRUCT_TREE_EDGE
+                else:
+                    etype = STRUCT_LINK_EDGE
+                edge_props = {
+                    "relation_type": etype,
+                    "confidence": round(share / max(len(new_ns | old_ns), 1), 3),
+                    "created_at": now,
+                }
+                try:
+                    upsert_edge(client, sess, self.space, etype, old_vid, vid, edge_props)
+                except Exception:
+                    pass
+        except Exception as exc:
+            logger.debug("struct_tree_edges_failed: %s", exc)
 
     def _retrieve_struct_sync(self, structure_hash: str, limit: int) -> Dict[str, Any]:
         """按签名哈希召回结构图节点（同步）。
@@ -528,6 +650,88 @@ class SemanticMemory:
             if nid in cval:
                 matched.append(row)
         return {"vertices": _dedupe(matched)[:limit], "edges": []}
+
+    def _recall_structs_tree_sync(self, concept_nids: List[int], limit: int,
+                                   tree_depth: int) -> Dict[str, Any]:
+        """多树 + 跨树边召回（同步）。
+
+        BFS：概念命中根结构 → 沿 STRUCT_TREE（下探）+ STRUCT_LINK（联想）
+        扩展，返回去重结构候选（按 stability 降序）。
+        """
+        client = self._client_obj()
+        from services import graph as g
+
+        # 1. 先按概念召回根结构（复用已有逻辑）
+        root_rows: List[dict] = []
+        for cnid in concept_nids:
+            try:
+                r = self._recall_struct_by_concept_sync(int(cnid), limit)
+                for v in r.get("vertices") or []:
+                    root_rows.append(v)
+            except Exception:
+                continue
+        root_vids = [str(v.get("vid") or "") for v in root_rows if v.get("vid")]
+
+        # 2. BFS：沿树边 + 跨树边下探
+        all_vids = {v: root_rows[i] for i, v in enumerate(root_vids) if v}
+        frontier = list(root_vids)
+        seen_vids = set(root_vids)
+        edges_out: List[dict] = []
+        for _depth in range(max(1, tree_depth)):
+            if not frontier:
+                break
+            next_frontier: List[str] = []
+            for start_vid in frontier:
+                for etype in (STRUCT_TREE_EDGE, STRUCT_LINK_EDGE):
+                    for direction in ("out", "reverse"):
+                        try:
+                            reverse_kw = " REVERSELY" if direction == "reverse" else ""
+                            nql = (
+                                f'GO FROM "{start_vid}" OVER {etype}{reverse_kw} '
+                                f"YIELD edgeSrc(edge) AS src, edgeDst(edge) AS dst, "
+                                f"EDGE AS edge;"
+                            )
+                            with client.session() as sess:
+                                resp = client.query(sess, self.space, nql)
+                                rows = g._rows_to_dicts(resp)
+                        except Exception:
+                            continue
+                        for row in rows:
+                            src = str(row.get("src") or "")
+                            dst = str(row.get("dst") or "")
+                            # 出边：起点 start，下一跳 dst；入边：终点 start，下一跳 src
+                            nxt = dst if direction == "out" else src
+                            if not nxt or nxt == start_vid or nxt in seen_vids:
+                                continue
+                            seen_vids.add(nxt)
+                            next_frontier.append(nxt)
+                            edge_val = dict(row.get("edge") or {})
+                            edges_out.append({
+                                "vid": nxt, "kind": "edge",
+                                "edge_type": etype, "src": src, "dst": dst,
+                                "confidence": edge_val.get("confidence"),
+                            })
+            frontier = next_frontier
+
+        # 3. 展开新 vid 的顶点信息
+        for vid in sorted(seen_vids):
+            if vid in all_vids:
+                continue
+            try:
+                with client.session() as sess:
+                    rows = g.fetch_vertex(client, sess, self.space, vid)
+                for row in rows or []:
+                    all_vids[vid] = row
+            except Exception:
+                continue
+
+        vertices = _dedupe([v for v in all_vids.values() if v])
+        # 按 stability 降序（候选生成质量排序）
+        try:
+            vertices.sort(key=lambda v: float(v.get("stability") or 0), reverse=True)
+        except (TypeError, ValueError):
+            pass
+        return {"vertices": vertices[:limit], "edges": edges_out, "root_vids": root_vids}
 
 
 def upsert_vertex(client, sess, space: str, tag: str, vid: str, props: Dict[str, Any]) -> None:
