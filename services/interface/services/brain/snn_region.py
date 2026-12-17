@@ -4393,7 +4393,12 @@ class SNNRegion:
         """
         snn = self.snn
         if not snn.enable_sleep_prune:
-            return {"ok": False, "skipped": "sleep_prune_disabled", "pruned": 0}
+            return {
+                "ok": False,
+                "skipped": "sleep_prune_disabled",
+                "pruned": 0,
+                "pruned_signatures": [],
+            }
 
         # 全探索区统一修剪（40-219），batch 大幅提高
         saved_batch = snn.homeostatic_prune_batch
@@ -4402,6 +4407,8 @@ class SNNRegion:
         try:
             pruned_total = 0
             regions = snn._get_homeostatic_regions()
+            # 结构外化：收集被剪子网签名（图是慢记忆，SNN 是快记忆）
+            pruned_signatures: list = []
             # 若默认只覆盖 40-99/100-195，扩展到 40-219（探索区全覆盖）
             covered = set()
             for start, end, _target in regions:
@@ -4416,10 +4423,16 @@ class SNNRegion:
                         continue
                     # 直接数 cluster 内出边连接数（无 _count_edges_for 辅助）
                     before = sum(len(snn.out_edges.get(src, {})) for src in cluster)
+                    # 结构外化：修剪前快照（被剪子网签名提取）
+                    before_snapshot = {src: dict(snn.out_edges.get(src, {})) for src in cluster}
                     snn._homeostatic_prune(cluster, start, end, snn.homeostatic_target_ratio)
                     after = sum(len(snn.out_edges.get(src, {})) for src in cluster)
                     pruned_total += max(0, before - after)
                     covered.update(cluster)
+                    # 结构外化：修剪后对比提取被剪子网签名（睡眠记忆整理）
+                    sig = self._pruned_subnet_signature(before_snapshot, snn.out_edges)
+                    if sig:
+                        pruned_signatures.append(sig)
             # 零度节点回收（睡眠也做）
             if snn.homeostatic_zero_recycle:
                 for start, end, _t in regions:
@@ -4435,9 +4448,41 @@ class SNNRegion:
                 "pruned": pruned_total,
                 "covered": len(covered),
                 "total": snn.stats()["num_edges"],
+                "pruned_signatures": pruned_signatures,
             }
         finally:
             snn.homeostatic_prune_batch = saved_batch
+
+    def _pruned_subnet_signature(self, before_snapshot: Dict[int, Dict[int, float]], after_out_edges) -> str:
+        """修剪前后对比 → 被剪子网局部签名（结构外化）。
+
+        只外化被剪的结构（不是全网络），图节点大小可控、语义聚焦。
+        被剪边 = before 有但 after 无（权重降为 0 也视作剪掉）。
+
+        Args:
+            before_snapshot: 修剪前 {src: {tgt: weight}}
+            after_out_edges: 修剪后 snn.out_edges（含全部 src）
+
+        Returns:
+            局部签名字符串；无被剪边返回 ""。
+        """
+        try:
+            from services.brain.struct_externalize import edges_to_signature
+
+            pruned: list = []
+            for src, tgts in (before_snapshot or {}).items():
+                after_tgts = (after_out_edges or {}).get(src, {})
+                for tgt, conn in tgts.items():
+                    if tgt not in after_tgts:
+                        w = getattr(conn, "weight", 0.0) or 0.0
+                        pruned.append((int(src), int(tgt), float(w)))
+                    elif getattr(after_tgts.get(tgt), "weight", 0.0) <= 0.001:
+                        w = getattr(conn, "weight", 0.0) or 0.0
+                        pruned.append((int(src), int(tgt), float(w)))
+            return edges_to_signature(pruned)
+        except Exception as exc:
+            logger.debug("pruned_subnet_signature_failed: %s", exc)
+            return ""
 
     def _ruminate_modes(self, n: int = 3) -> Optional[dict]:
         """反刍：回放最近关键模式（优先活动模式，回退决策日志）。

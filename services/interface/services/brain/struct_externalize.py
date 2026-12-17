@@ -88,6 +88,62 @@ def signature_hash(signature: str) -> str:
     return hashlib.sha256(signature.encode("utf-8")).hexdigest()[:16]
 
 
+def pruned_subnet_signature(
+    before_edges: Dict[int, Dict[int, float]],
+    after_edges: Dict[int, Dict[int, float]],
+) -> Tuple[str, List[Tuple[int, int, float]]]:
+    """修剪前后对比 → 被剪子网的局部签名。
+
+    结构外化的关键：只外化被剪的结构（不是全网络），
+    图节点大小可控、语义聚焦（被剪=不再活跃但曾有功能）。
+
+    Args:
+        before_edges: 修剪前 {src: {tgt: weight}}
+        after_edges: 修剪后 {src: {tgt: weight}}
+
+    Returns:
+        (签名, 被剪边列表)；无被剪边返回 ("", [])。
+    """
+    pruned: List[Tuple[int, int, float]] = []
+    for src, tgts in (before_edges or {}).items():
+        after_tgts = (after_edges or {}).get(src, {})
+        for tgt, w in tgts.items():
+            if tgt not in after_tgts:
+                pruned.append((int(src), int(tgt), float(w)))
+            else:
+                # 权重跌破阈值视作剪掉（after 权重 ≤ 0.001）
+                after_w = after_tgts.get(tgt)
+                after_w = getattr(after_w, "weight", after_w)
+                after_w = float(after_w or 0.0)
+                if after_w <= 0.001:
+                    pruned.append((int(src), int(tgt), float(w)))
+    if not pruned:
+        return "", []
+    return edges_to_signature(pruned), pruned
+
+
+def edges_to_signature(edges: List[Tuple[int, int, float]]) -> str:
+    """被剪边列表 → 局部拓扑签名（sleep_prune 后外化用）。
+
+    Args:
+        edges: [(src, tgt, weight), ...] 被剪边。
+
+    Returns:
+        稳定字符串签名；空输入返回 ""。
+    """
+    if not edges:
+        return ""
+    try:
+        items = []
+        for src, tgt, w in edges:
+            wq = round(float(w or 0.0), _WEIGHT_QUANT)
+            items.append(f"{int(src)}-{int(tgt)}:{wq}")
+        items.sort()
+        return ";".join(items)
+    except (ValueError, TypeError):
+        return ""
+
+
 def structure_signature_to_semantics(signature: str) -> Dict[str, Any]:
     """拓扑签名 → 语义标签（供图节点存储）。
 

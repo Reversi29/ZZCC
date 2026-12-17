@@ -105,6 +105,46 @@ class TestRetrieveStruct(unittest.TestCase):
         self.assertIn("error", r)
         self.assertEqual(r["error"], "empty_hash")
 
+    def test_remember_struct_fields_roundtrip(self):
+        """remember_struct 返回的字段应能干净召回（不带 tag 前缀）。
+
+        LOOKUP YIELD id(vertex) AS vid + 别名 → keys 就是干净列名。
+        """
+        sm = _mk_semantic()
+
+        fake_rows = [{
+            "vid": "struct_aca6f47c6c8c1c49",
+            "structure_hash": "aca6f47c6c8c1c49",
+            "signature": "45-47:0.9",
+            "edge_count": 1,
+            "concepts": "[]",
+            "stability": 0.6,
+        }]
+
+        class FakeClient:
+            def session(self):
+                import contextlib
+
+                @contextlib.contextmanager
+                def _ctx():
+                    yield object()
+
+                return _ctx()
+
+            def query(self, sess, space, nql):
+                return None
+
+        with mock.patch.object(sem_mod.SemanticMemory, "_client_obj", return_value=FakeClient()), \
+             mock.patch.object(sm, "_ensure_schema_sync"), \
+             mock.patch("services.graph._rows_to_dicts", side_effect=lambda resp: fake_rows):
+            r = asyncio.run(sm.retrieve_struct("aca6f47c6c8c1c49"))
+        self.assertEqual(len(r["vertices"]), 1)
+        v = r["vertices"][0]
+        # keys 是干净别名（LOOKUP YIELD ... AS edge_count），不带 BrainStruct. 前缀
+        self.assertEqual(v["edge_count"], 1)
+        self.assertEqual(v["signature"], "45-47:0.9")
+        self.assertEqual(v["structure_hash"], "aca6f47c6c8c1c49")
+
     def test_recall_by_concept_filters_json(self):
         """概念召回按 JSON 概念数组过滤（Python 侧）。"""
         sm = _mk_semantic()

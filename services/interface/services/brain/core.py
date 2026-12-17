@@ -331,6 +331,50 @@ class BrainCore:
             }
 
 
+    async def _consolidate_pruned_structures(self, signatures: List[str]) -> None:
+        """结构外化巩固：被剪子网签名 → Nebula 图节点（睡眠记忆整理）。
+
+        图是慢记忆（结构副本），SNN 是快记忆（动态）；
+        被剪不是毁灭，是外化。失败只降级不阻断 BrainCore。
+
+        Args:
+            signatures: sleep_prune 产出的被剪子网局部签名列表。
+        """
+        if not signatures:
+            return
+        try:
+            from services.brain import semantic
+            from services.brain.struct_externalize import (
+                signature_hash,
+                structure_signature_to_semantics,
+            )
+
+            consolidated = 0
+            for sig in signatures[:20]:  # 单次上限，防刷图
+                if not sig or len(sig) < 4:
+                    continue
+                sem = structure_signature_to_semantics(sig)
+                if not sem:
+                    continue
+                struct = {
+                    "signature": sig,
+                    "structure_hash": sem.get("structure_hash"),
+                    "consolidated_at": sem.get("consolidated_at"),
+                    "concepts": sem.get("concepts", [])[:20],
+                    "source_episode": "sleep_prune_consolidation",
+                    "stability": 0.6,
+                    "region": "pruned",
+                    "edge_count": sem.get("edge_count"),
+                    "weight_sum": sem.get("weight_sum"),
+                }
+                r = await semantic.semantic_memory.remember_struct(struct)
+                if r.get("ok"):
+                    consolidated += 1
+            if consolidated:
+                self._stats["struct_consolidated"] = self._stats.get("struct_consolidated", 0) + consolidated
+        except Exception as exc:
+            logger.warning("struct_consolidate_task_error: %s", exc)
+
     async def _endogenous_tick(self) -> Dict[str, Any]:
         """内源时间感知：根据活动历史自发生成内源活动。
 
@@ -384,6 +428,14 @@ class BrainCore:
             except Exception as exc:
                 logger.warning("sleep_prune_error: %s", exc)
                 sleep_prune_result = {"ok": False, "error": str(exc)}
+            # 结构外化巩固（2026-12-16，睡眠记忆整理）：
+            # 被剪结构不是毁灭，是外化到 Nebula 图（慢记忆）。
+            # 异步写图，不阻塞 BrainCore 循环；失败只降级不阻断。
+            if sleep_prune_result and sleep_prune_result.get("pruned_signatures"):
+                try:
+                    await self._consolidate_pruned_structures(sleep_prune_result["pruned_signatures"])
+                except Exception as exc:
+                    logger.warning("struct_consolidate_error: %s", exc)
             # 睡眠期发育：增殖→突触探索→自发分簇（人脑睡眠发育对应）
             # 保守默认：仅当 development_interval>0 启用。
             if self.development_interval > 0:

@@ -515,13 +515,17 @@ class SemanticMemory:
             )
             resp = client.query(sess, self.space, nql)
             rows = g._rows_to_dicts(resp)
-        # Python 侧概念过滤：概念 nid 在 concepts JSON 数组里
+        # Python 侧概念过滤：概念 nid 在 concepts JSON 数组里。
+        # 不用子串匹配（"22" 会误命中 "1220"），改 JSON 解析精确比对。
         rows = rows or []
+        nid = int(concept_nid)
         matched = []
-        pat = str(concept_nid)
         for row in rows:
-            cval = str(row.get("concepts") or "")
-            if pat in cval:
+            try:
+                cval = json.loads(row.get("concepts") or "[]")
+            except (ValueError, TypeError):
+                cval = []
+            if nid in cval:
                 matched.append(row)
         return {"vertices": _dedupe(matched)[:limit], "edges": []}
 
