@@ -104,6 +104,64 @@ class TestRecallStructPriors(unittest.TestCase):
             out = asyncio.run(region._recall_struct_priors(sig))
         self.assertEqual(out, [])
 
+    def test_enabled_registers_open_set_concept(self):
+        """开放集概念（apple）经 _ensure_concept_channel 注册，不因只读 get 失败。"""
+        region = _mk_region()
+        region._struct_recall_enabled = True
+        from models.brain import NeuralSignal
+
+        sig = NeuralSignal(type="text", payload={"text": "苹果"}, urgency=20)
+        fake_concepts = {"apple": 0.9}
+        fake_nid = {"apple": 303}
+        with mock.patch("services.brain.cognitive_coder._text_to_concepts",
+                        side_effect=lambda t: fake_concepts), \
+             mock.patch.object(region.concept_registry, "get",
+                               side_effect=lambda n: fake_nid.get(n)), \
+             mock.patch.object(region, "_ensure_concept_channel",
+                               side_effect=lambda n: fake_nid.get(n)), \
+             mock.patch("services.brain.semantic.semantic_memory") as mock_mem:
+            mock_mem.recall_struct_by_concept = mock.AsyncMock(
+                return_value={"vertices": [], "edges": []}
+            )
+            out = asyncio.run(region._recall_struct_priors(sig))
+        self.assertEqual(out, [])  # 无候选结构，返回空，但概念已尝试注册
+
+    def test_business_scope_granted_when_graph_has_concept(self):
+        """业务拦截放行：图有概念结构知识 → 放行推理。"""
+        region = _mk_region()
+        region._struct_recall_enabled = True
+        from services.brain.cognitive_coder import _text_to_concepts
+
+        # 直接测 _struct_graph_has_concept
+        fake_concepts = {"apple": 0.9}
+        with mock.patch("services.brain.cognitive_coder._text_to_concepts",
+                        side_effect=lambda t: fake_concepts), \
+             mock.patch.object(region, "_ensure_concept_channel",
+                               side_effect=lambda n: 303), \
+             mock.patch("services.brain.semantic.semantic_memory") as mock_mem:
+            mock_mem.recall_struct_by_concept = mock.AsyncMock(
+                return_value={"vertices": [{"structure_hash": "h001"}], "edges": []}
+            )
+            granted = asyncio.run(region._struct_graph_has_concept("苹果"))
+        self.assertTrue(granted)
+
+    def test_business_scope_blocked_when_no_graph_knowledge(self):
+        """业务拦截不放行：图无概念知识 → 仍拦截。"""
+        region = _mk_region()
+        region._struct_recall_enabled = True
+
+        fake_concepts = {"apple": 0.9}
+        with mock.patch("services.brain.cognitive_coder._text_to_concepts",
+                        side_effect=lambda t: fake_concepts), \
+             mock.patch.object(region, "_ensure_concept_channel",
+                               side_effect=lambda n: 303), \
+             mock.patch("services.brain.semantic.semantic_memory") as mock_mem:
+            mock_mem.recall_struct_by_concept = mock.AsyncMock(
+                return_value={"vertices": [], "edges": []}
+            )
+            granted = asyncio.run(region._struct_graph_has_concept("苹果"))
+        self.assertFalse(granted)
+
 
 if __name__ == "__main__":
     unittest.main()

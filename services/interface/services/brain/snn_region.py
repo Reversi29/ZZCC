@@ -2825,6 +2825,31 @@ class SNNRegion:
 
     # ── 推理入口(供协调器调用)────────────────────────────
 
+    async def _struct_graph_has_concept(self, text: str) -> bool:
+        """图中是否存在与文本概念关联的结构知识。
+
+        用于业务拦截放行判定：若图里已存该细粒度概念的 BrainStruct 节点，
+        说明 SNN 已有该概念的结构记忆，可放行推理。
+        失败返回 False（保守拦截）。
+        """
+        try:
+            from services.brain.cognitive_coder import _text_to_concepts
+            concepts = _text_to_concepts(text)
+            if not concepts:
+                return False
+            from services.brain import semantic
+            for name in list(concepts)[:5]:
+                nid = self._ensure_concept_channel(name)
+                if nid is None:
+                    continue
+                r = await semantic.semantic_memory.recall_struct_by_concept(nid, limit=1)
+                if r and r.get("vertices"):
+                    return True
+            return False
+        except Exception as exc:
+            logger.debug("struct_graph_has_concept_failed: %s", exc)
+            return False
+
     async def _recall_struct_priors(self, signal: NeuralSignal) -> List[Tuple[int, float]]:
         """从图召回与信号概念关联的结构候选，作为先验输入注入。
 
@@ -2858,10 +2883,12 @@ class SNNRegion:
             concepts = _text_to_concepts(text)
             if not concepts:
                 return []
-            # 概念名→nid 映射
+            # 概念名→nid 映射：确保概念已注册（开放集概念可能只出现在
+            # _text_to_concepts 但从未经 _concept_vector 激活注册）。
+            # 用 _ensure_concept_channel（注册+建神经元+中继），而非只读 get。
             concept_nids = []
             for name in concepts:
-                nid = self.concept_registry.get(name)
+                nid = self._ensure_concept_channel(name)
                 if nid is not None:
                     concept_nids.append(nid)
             if not concept_nids:
@@ -2934,21 +2961,28 @@ class SNNRegion:
             if sig_type_l == "text":
                 text = str((signal.payload or {}).get("text", ""))
                 if _text_is_snn_business_scope(text):
-                    self._record_out_of_scope(signal.type or "<empty>", True)
-                    return RegionResult(
-                        region="snn", ok=True, result=None,
-                        context={
-                            "input_neurons": [],
-                            "reason": "SNN 无文字概念表征，文本含具体业务语义，声明不负责",
-                            "scope": "declared_dead_zone",
-                            "signal_type_known": True,
-                            "text_business": True,
-                            "stats": self.snn.stats(),
-                            "exploration_rate": self._stats["exploration_rate"],
-                            "health": self.health(),
-                        },
-                        elapsed_ms=(time.time() - start) * 1000,
-                    )
+                    # 图化记忆放行（2026-12-17）：若图里已存该细粒度概念的
+                    # 结构知识，SNN 具备概念表征，不必声明不负责。
+                    # 让图记忆成为细粒度概念的"知识来源"，绕过死区拦截。
+                    if self._struct_recall_enabled and \
+                            await self._struct_graph_has_concept(text):
+                        pass  # 放行，继续推理
+                    else:
+                        self._record_out_of_scope(signal.type or "<empty>", True)
+                        return RegionResult(
+                            region="snn", ok=True, result=None,
+                            context={
+                                "input_neurons": [],
+                                "reason": "SNN 无文字概念表征，文本含具体业务语义，声明不负责",
+                                "scope": "declared_dead_zone",
+                                "signal_type_known": True,
+                                "text_business": True,
+                                "stats": self.snn.stats(),
+                                "exploration_rate": self._stats["exploration_rate"],
+                                "health": self.health(),
+                            },
+                            elapsed_ms=(time.time() - start) * 1000,
+                        )
 
             # 编码输入
             input_neurons = self._encode_signal(signal)
