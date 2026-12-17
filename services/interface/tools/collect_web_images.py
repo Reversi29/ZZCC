@@ -35,6 +35,7 @@ def main():
     ap.add_argument("--n", type=int, default=5, help="每查询采集图数")
     ap.add_argument("--batch", action="store_true", help="采集批量概念图")
     ap.add_argument("--cache", default=None, help="缓存目录（默认 /tmp/web_image_cache）")
+    ap.add_argument("--epochs", type=int, default=8, help="SNN 训练轮数（默认 8，0=不训）")
     args = ap.parse_args()
 
     c = WebImageCollector(cache_dir=args.cache)
@@ -58,12 +59,33 @@ def main():
         ctx = c.build_llm_vision_context()
         print("\n=== LLM 视觉概念先验 ===")
         print(ctx[:800])
-        # SNN 训练
+        # SNN 多轮训练（真实图判别力提升）
         try:
             from services.brain.cognitive_coder import CognitiveCoder
             cc = CognitiveCoder()
-            stats = cc.train_supervised(batch, eta=0.03)
-            print(f"\nSNN 训练 stats: {stats}")
+
+            def top1_acc():
+                hits = tot = 0
+                for s in batch:
+                    lab = max(s["concepts"], key=s["concepts"].get)
+                    act = cc.visual_snn.encode(s["visual"])
+                    if act:
+                        tot += 1
+                        if max(act, key=act.get) == lab:
+                            hits += 1
+                return hits, tot
+
+            h0, t0 = top1_acc()
+            acc0 = f"{h0/t0*100:.0f}%" if t0 else "无"
+            if args.epochs > 0:
+                for e in range(args.epochs):
+                    cc.train_supervised(batch, eta=0.05)
+                h1, t1 = top1_acc()
+                acc1 = f"{h1/t1*100:.0f}%" if t1 else "无"
+                print(f"\nSNN 训练 {args.epochs} 轮："
+                      f"top1 {acc0} → {acc1}（{h0}/{t0} → {h1}/{t1}）")
+            else:
+                print(f"\nSNN 未训练，当前 top1: {acc0}（{h0}/{t0}）")
         except Exception as e:
             print(f"\nSNN 训练失败: {e}")
 
