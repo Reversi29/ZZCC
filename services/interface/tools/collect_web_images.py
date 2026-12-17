@@ -15,14 +15,15 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from services.brain.web_image_collector import WebImageCollector, concept_for_query
 
-# 批量概念采集清单（真实世界图像分布）
+# 批量概念采集清单（真实世界图像分布，扩词后 2026-12-17）
 DEFAULT_BATCH = [
     ("red apple fruit", "apple"),
     ("banana fruit", "banana"),
     ("orange fruit", "orange"),
     ("danger warning sign", "danger"),
-    ("approval checkmark ok", "approval"),
-    ("question help query", "query"),
+    ("green check mark symbol", "approval"),
+    ("question mark", "query"),
+    ("help question", "query"),
     ("emergency alarm", "urgency"),
     ("green leaf nature", "nature"),
 ]
