@@ -258,13 +258,13 @@ class SemanticMemory:
                 # 边数（按 etype 统计出边）
                 for key, etype in (("tree_edges", STRUCT_TREE_EDGE),
                                   ("link_edges", STRUCT_LINK_EDGE)):
+                    # 边数（按 etype 统计）：MATCH 聚合（LOOKUP/SHOW EDGES 均不支持边计数）
                     try:
-                        nql_edge = (
-                            f'LOOKUP ON {STRUCT_TAG} YIELD id(vertex) AS v; '
-                            f'GO FROM $-.v OVER {etype} YIELD src(edge) AS s, dst(edge) AS d;'
-                        )
+                        nql_edge = f'MATCH (v)-[:{etype}]->() RETURN count(v) AS c;'
                         resp2 = client.query(sess, self.space, nql_edge)
-                        out[key] = len(g._rows_to_dicts(resp2))
+                        rows2 = g._rows_to_dicts(resp2)
+                        if rows2:
+                            out[key] = int(rows2[0].get("c") or 0)
                     except Exception:
                         out[key] = -1  # 查询失败标记
             out["ok"] = True
