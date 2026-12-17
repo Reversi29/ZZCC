@@ -232,10 +232,31 @@ class RegionCoordinator:
         budget: Any,
         shadow: bool = False,
     ) -> RegionResult:
-        """执行单个脑区，包装为 RegionResult。"""
+        """执行单个脑区，包装为 RegionResult。
+
+        若 budget 指定了 time_ms 且为主脑区（非 shadow），则用 asyncio.wait_for
+        限时该脑区执行；超时返回 ok=False + timeout=True，不阻断 coordinator 总流程。
+        这是 LLM 慢时降级到 SNN 的关键机制。
+
+        shadow 后置串行执行（观察性质，不占用主响应时间），不加独立限时——
+        否则 shadow 会被自己的小预算永久超时废掉。
+        """
         start = time.time()
+        budget_ms = None
+        if not shadow:
+            try:
+                if budget is not None:
+                    bms = getattr(budget, "time_ms", None)
+                    if bms:
+                        budget_ms = float(bms)
+            except Exception:
+                budget_ms = None
         try:
-            result = await fn(signal, context, budget)
+            if budget_ms and budget_ms > 0:
+                result = await asyncio.wait_for(
+                    fn(signal, context, budget), timeout=budget_ms / 1000.0)
+            else:
+                result = await fn(signal, context, budget)
             elapsed = (time.time() - start) * 1000
             if isinstance(result, CognitionResult):
                 return RegionResult(
@@ -254,6 +275,12 @@ class RegionCoordinator:
                                     elapsed_ms=elapsed)
         except Exception as e:
             elapsed = (time.time() - start) * 1000
+            is_timeout = isinstance(e, (asyncio.TimeoutError, TimeoutError))
+            if is_timeout:
+                logger.warning("region %s timeout after %.0fms (budget %.0fms) — 降级", name, elapsed, budget_ms or 0)
+                return RegionResult(region=name, ok=False,
+                                   error=f"timeout after {budget_ms:.0f}ms",
+                                   elapsed_ms=elapsed, timeout=True)
             logger.error("region %s failed: %s", name, e)
             return RegionResult(region=name, ok=False, error=str(e),
                                 elapsed_ms=elapsed)

@@ -35,8 +35,8 @@ _DEFAULT_BUDGETS: Dict[Intent, Dict[str, Dict[str, float]]] = {
     Intent.BUSINESS: {
         "rule":        {"time_ms": 50,   "tokens": 0},
         "statistical": {"time_ms": 200,  "tokens": 0},
-        "llm":         {"time_ms": 30000, "tokens": 2048},
-        "snn":         {"time_ms": 500,  "tokens": 0},
+        "llm":         {"time_ms": 10000, "tokens": 2048},
+        "snn":         {"time_ms": 8000,  "tokens": 0},
         "shadow:snn_aux": {"time_ms": 300, "tokens": 0},
         "semantic":    {"time_ms": 1500, "tokens": 0},
         "episodic":    {"time_ms": 500,  "tokens": 0},
@@ -45,7 +45,7 @@ _DEFAULT_BUDGETS: Dict[Intent, Dict[str, Dict[str, float]]] = {
     Intent.ALERT: {
         "rule":        {"time_ms": 50,   "tokens": 0},
         "statistical": {"time_ms": 0,    "tokens": 0},  # 告警不套历史审批模式
-        "llm":         {"time_ms": 45000, "tokens": 4096},
+        "llm":         {"time_ms": 15000, "tokens": 4096},
         "snn":         {"time_ms": 0,    "tokens": 0},  # 告警不走 SNN（非业务决策）
         "semantic":    {"time_ms": 2000, "tokens": 0},
         "episodic":    {"time_ms": 800,  "tokens": 0},
@@ -70,7 +70,7 @@ _DEFAULT_BUDGETS: Dict[Intent, Dict[str, Dict[str, float]]] = {
         "llm":         {"time_ms": 0,    "tokens": 0},
         # SNN 是闲聊回复的生成者（意图→语块→字符）。语块输出槽只注册
         # chat_reply 类动作，不会产出 approve/reject，故激活后无业务决策风险。
-        "snn":         {"time_ms": 3000, "tokens": 0},
+        "snn":         {"time_ms": 8000, "tokens": 0},
         "semantic":    {"time_ms": 0,    "tokens": 0},  # 闲聊不查语义记忆
         "episodic":    {"time_ms": 300,  "tokens": 0},
         "web_search":  {"time_ms": 0,    "tokens": 0},  # 闲聊不联网

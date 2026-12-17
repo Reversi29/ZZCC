@@ -23,12 +23,18 @@ import json
 import logging
 import os
 import time
+import asyncio
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import text
+
+# brain/ask 请求级总超时（秒）：脑区预算（LLM 10s / SNN 8s 并行）之上
+# 再留余量，任何内部异常（含 LLM 慢、DB 阻塞）都能在有限时间内返回，
+# 不无限期占用调用方连接。
+_ASK_TIMEOUT_S = 20.0
 
 from models.brain import Action, CognitionResult, NeuralSignal, infer_modality
 # (Brain AI 端点不需要用户鉴权，是全局系统服务)
@@ -409,47 +415,78 @@ async def ask(
     session_id = request.session_id or f"ask_anon_{signal.id}"
     working_memory = mem.working_memory.get_context(session_id)
 
-    # 3. 推理
+    # 3. 推理（含请求级总超时兜底）
     memory_context: Dict[str, Any] = {}
-    async with managed_session() as db:
-        memory_context = await broker.retrieve_for_signal(db, signal.to_dict())
-        # 选择推理引擎：v2（感知+感受前置，默认）或 v1（显式回退）
-        if request.engine == "v1":
-            cognition = await rsn.engine.reason(
-                signal, working_memory, db, memory_context=memory_context)
-        else:
-            v2 = _get_v2_engine()
-            cognition = await v2.reason(signal, working_memory, db, memory_context=memory_context)
+    cognition: Optional[Any] = None
+    action_results: List[Any] = []
 
-        # 4. 写入决策日志
-        log_payload = {
-            "signal_id": cognition.signal_id,
-            "signal_type": signal.type,
-            "decision": cognition.decision,
-            "confidence": cognition.confidence,
-            "reasoning_level": cognition.reasoning_level,
-            "reasoning": cognition.reasoning,
-            "actions": [a.to_dict() for a in cognition.actions],
-        }
-        await mem.log_decision(db, log_payload)
-        await db.commit()
+    async def _run_reasoning():
+        """推理+日志+执行+记忆写入，在 managed_session 内完成。"""
+        nonlocal memory_context, cognition, action_results
+        async with managed_session() as db:
+            memory_context = await broker.retrieve_for_signal(db, signal.to_dict())
+            # 选择推理引擎：v2（感知+感受前置，默认）或 v1（显式回退）
+            if request.engine == "v1":
+                cognition = await rsn.engine.reason(
+                    signal, working_memory, db, memory_context=memory_context)
+            else:
+                v2 = _get_v2_engine()
+                cognition = await v2.reason(signal, working_memory, db, memory_context=memory_context)
 
-        # 5. 执行行动
-        action_results = []
-        if request.execute_actions and cognition.actions:
-            action_results = await ae.executor.execute_all(cognition, db)
-            # 更新决策日志的 action_results
-            await db.execute(
-                text("UPDATE brain_decision_log SET action_results = :results "
-                     "WHERE signal_id = :sid"),
-                {"results": json.dumps(action_results, ensure_ascii=False), "sid": cognition.signal_id},
-            )
+            # 4. 写入决策日志
+            log_payload = {
+                "signal_id": cognition.signal_id,
+                "signal_type": signal.type,
+                "decision": cognition.decision,
+                "confidence": cognition.confidence,
+                "reasoning_level": cognition.reasoning_level,
+                "reasoning": cognition.reasoning,
+                "actions": [a.to_dict() for a in cognition.actions],
+            }
+            await mem.log_decision(db, log_payload)
             await db.commit()
 
-        # 6. 更新工作记忆
-        mem.working_memory.push(session_id, signal.to_dict(), cognition.to_dict())
-        await broker.remember_signal_and_cognition(db, signal.to_dict(), cognition.to_dict(), action_results)
-        await db.commit()
+            # 5. 执行行动
+            action_results = []
+            if request.execute_actions and cognition.actions:
+                action_results = await ae.executor.execute_all(cognition, db)
+                # 更新决策日志的 action_results
+                await db.execute(
+                    text("UPDATE brain_decision_log SET action_results = :results "
+                         "WHERE signal_id = :sid"),
+                    {"results": json.dumps(action_results, ensure_ascii=False), "sid": cognition.signal_id},
+                )
+                await db.commit()
+
+            # 6. 更新工作记忆
+            mem.working_memory.push(session_id, signal.to_dict(), cognition.to_dict())
+            await broker.remember_signal_and_cognition(db, signal.to_dict(), cognition.to_dict(), action_results)
+            await db.commit()
+
+    try:
+        await asyncio.wait_for(_run_reasoning(), timeout=_ASK_TIMEOUT_S)
+    except asyncio.TimeoutError:
+        # 请求级兜底：脑区预算超时后仍未完成，降级返回 no_action，不阻塞调用方。
+        # 正常路径 LLM 10s / SNN 8s 并行，总耗时应远小于此值。
+        logger.warning("brain/ask: 推理总超时 %.1fs，降级 no_action signal_id=%s",
+                       _ASK_TIMEOUT_S, signal.id)
+        return {
+            "ok": True,
+            "signal_id": signal.id,
+            "decision": "no_action",
+            "confidence": 0.0,
+            "reasoning_level": 1,
+            "reasoning": f"推理总超时（>{_ASK_TIMEOUT_S:.0f}s），已降级。请重试或简化输入。",
+            "cognition": {},
+            "action_results": [],
+            "session_id": session_id,
+            "memory_context": memory_context,
+            "llm_teach": {"ok": False, "skipped": True, "reason": "timeout"},
+            "degraded": True,
+        }
+
+    if cognition is None:
+        raise HTTPException(500, "推理未返回结果")
 
     # LLM 老师：知识蒸馏——用 LLM 决策指导 SNN 学习
     llm_teach = _llm_teach_snn(signal, cognition)
