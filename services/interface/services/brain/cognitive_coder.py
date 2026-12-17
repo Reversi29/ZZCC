@@ -1177,6 +1177,19 @@ def _text_to_concepts(text: str) -> Dict[str, float]:
                            "谢谢", "感谢", "多谢", "拜拜", "再见", "嗯嗯", "好的")):
         concepts["chitchat"] = 0.7
 
+    # ── chitchat 细粒度子概念（2026-12-17）──
+    # 单一 chitchat 概念导致先验泛化：任何聊天文本召回同一批结构候选。
+    # 拆 greeting/thanks/farewell 三子概念，保留 chitchat（业务拦截放行依赖），
+    # 让图记忆召回可区分问候/道谢/告别语义，提升细粒度精度。
+    if any(k in t for k in ("hello", "hi", "你好", "早上好", "早安", "上午好",
+                           "下午好", "晚上好", "晚安", "在吗", "在嘛", "哈喽",
+                           "哈啰", "你好呀", "嗨")):
+        concepts["greeting"] = max(concepts.get("greeting", 0.0), 0.8)
+    if any(k in t for k in ("谢谢", "感谢", "多谢", "thank", "thanks")):
+        concepts["thanks"] = max(concepts.get("thanks", 0.0), 0.8)
+    if any(k in t for k in ("拜拜", "再见", "bye", "goodbye", "告辞")):
+        concepts["farewell"] = max(concepts.get("farewell", 0.0), 0.8)
+
     # ── 通用结构化逻辑：数学计算（非业务特化，用户 2026-12-09）──
     # 数学是通用逻辑，与报销/审批等单个业务实例无关。
     # SNN 识别「这是算术题」意图（通用），精确计算由规则层执行。
