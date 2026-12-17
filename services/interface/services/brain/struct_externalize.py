@@ -122,6 +122,32 @@ def pruned_subnet_signature(
     return edges_to_signature(pruned), pruned
 
 
+def signature_source_neurons(signature: str) -> List[Tuple[int, int, float]]:
+    """签名 → 源神经元列表（图结构候选的拓扑还原）。
+
+    两段式检索第一步产出：从图召回的 BrainStruct 节点还原其拓扑，
+    返回 (src, tgt, weight) 供推理侧注入。
+
+    Args:
+        signature: "src-tgt:weight;..." 格式签名。
+
+    Returns:
+        [(src, tgt, weight), ...]；空签名返回 []。
+    """
+    if not signature:
+        return []
+    out: List[Tuple[int, int, float]] = []
+    for item in signature.split(";"):
+        try:
+            link, _, ws = item.rpartition(":")
+            src_s, _, tgt_s = link.partition("-")
+            w = round(float(ws or 0.0), _WEIGHT_QUANT)
+            out.append((int(src_s), int(tgt_s), w))
+        except (ValueError, TypeError):
+            continue
+    return out
+
+
 def edges_to_signature(edges: List[Tuple[int, int, float]]) -> str:
     """被剪边列表 → 局部拓扑签名（sleep_prune 后外化用）。
 

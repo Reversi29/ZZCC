@@ -664,6 +664,9 @@ class SNNRegion:
         self._tonic_levels: Dict[int, float] = {}
         # tonic/phasic 分离开关（生产默认关，观测验证后再开）
         self._tonic_phasic_enabled = False
+        # 图化记忆两段式检索：图做候选生成（慢），SNN 做精排（快）。
+        # 默认关（观测验证后再开）——开启后推理会异步从图召回结构候选。
+        self._struct_recall_enabled = os.environ.get("BRAIN_STRUCT_RECALL", "") == "1"
 
         # 2026-12-15：启动即补连表达模式探索边。
         # 根因（实测）：补连块原在 __init__ 早期（SNN.load 后），补连成功
@@ -2822,6 +2825,80 @@ class SNNRegion:
 
     # ── 推理入口(供协调器调用)────────────────────────────
 
+    async def _recall_struct_priors(self, signal: NeuralSignal) -> List[Tuple[int, float]]:
+        """从图召回与信号概念关联的结构候选，作为先验输入注入。
+
+        两段式检索第一步（图做候选生成，慢记忆）：
+        - 从信号提取概念（名称→nid）
+        - 用概念 nid 从 Nebula 召回 BrainStruct 节点
+        - 从候选结构签名还原源神经元，返回 [(nid, 先验权重)]
+
+        第二步（SNN 精排，快记忆）由调用方注入后由放电完成。
+
+        Args:
+            signal: 当前推理信号。
+
+        Returns:
+            [(输入神经元 nid, 先验强度)]；无召回或无启用返回 []。
+        """
+        try:
+            # 功能开关：默认关（观测验证后再开）
+            if not getattr(self, "_struct_recall_enabled", False):
+                return []
+            from services.brain.cognitive_coder import _text_to_concepts
+
+            text = ""
+            payload = signal.payload or {}
+            for k in ("text", "question", "content", "message"):
+                v = payload.get(k)
+                if isinstance(v, str) and v:
+                    text += v
+            if not text:
+                return []
+            concepts = _text_to_concepts(text)
+            if not concepts:
+                return []
+            # 概念名→nid 映射
+            concept_nids = []
+            for name in concepts:
+                nid = self.concept_registry.get(name)
+                if nid is not None:
+                    concept_nids.append(nid)
+            if not concept_nids:
+                return []
+            # 图召回（批量概念）
+            from services.brain import semantic
+            candidates = []
+            for cnid in concept_nids[:5]:
+                r = await semantic.semantic_memory.recall_struct_by_concept(cnid, limit=3)
+                vertices = r.get("vertices", []) if r else []
+                for v in vertices:
+                    candidates.append(v)
+            if not candidates:
+                return []
+            # 去重（同 structure_hash）
+            seen = set()
+            uniq = []
+            for v in candidates:
+                h = v.get("structure_hash")
+                if h and h not in seen:
+                    seen.add(h)
+                    uniq.append(v)
+            # 还原源神经元（拓扑候选）
+            from services.brain.struct_externalize import signature_source_neurons
+            priors: List[Tuple[int, float]] = []
+            for v in uniq[:5]:
+                sig = v.get("signature") or ""
+                for src, tgt, w in signature_source_neurons(sig):
+                    if 0 <= src < self.snn.num_neurons:
+                        priors.append((int(src), float(w)))
+            # 按强度排序取前若干
+            priors.sort(key=lambda x: x[1], reverse=True)
+            return priors[:20]
+        except Exception as exc:
+            logger.debug("struct_recall_priors_failed: %s", exc)
+            return []
+
     async def reason(
         self,
         signal: NeuralSignal,
@@ -2876,6 +2953,13 @@ class SNNRegion:
             # 编码输入
             input_neurons = self._encode_signal(signal)
             strength = 2.0 + (signal.urgency / 100.0) * 3.0  # 0.0-3.0
+
+            # 图化记忆两段式检索第一步（2026-12-17）：
+            # 从信号概念召回图结构候选，注入为先验输入（弱强度）。
+            # 图做候选生成（慢记忆），SNN 放电做精排（快记忆）。
+            struct_priors = await self._recall_struct_priors(signal)
+            struct_prior_neurons = [n for n, _w in struct_priors]
+            input_neurons = list(dict.fromkeys(input_neurons + struct_prior_neurons))
 
             # 连续调制通道(v4):大小/紧急度不再只分档
             # 档位槽保持二值激活(AND 门条件),连续槽承载"具体多大/多急"
