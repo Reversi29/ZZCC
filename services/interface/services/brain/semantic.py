@@ -63,6 +63,53 @@ STRUCT_LINK_EDGE = "STRUCT_LINK"
 STRUCT_TREE_SHARE_MIN = 2
 STRUCT_LINK_SHARE_MIN = 1
 
+
+def _parse_concepts(val: Any) -> List[int]:
+    """解析 concepts 字段（JSON 数组字符串或 list）为 nid 列表。"""
+    if not val:
+        return []
+    if isinstance(val, (list, tuple)):
+        raw = list(val)
+    else:
+        try:
+            raw = json.loads(str(val))
+        except (ValueError, TypeError):
+            return []
+        if not isinstance(raw, (list, tuple)):
+            return []
+    out: List[int] = []
+    for x in raw:
+        try:
+            out.append(int(x))
+        except (ValueError, TypeError):
+            continue
+    return out
+
+
+def classify_struct_edge(share: int, same_domain: bool,
+                          union_size: int) -> Tuple[Optional[str], float]:
+    """判定结构间边类型与置信度（纯函数，可单测）。
+
+    规则（概念同域优化）：
+    - 同域且共享 ≥ STRUCT_TREE_SHARE_MIN → STRUCT_TREE 树边
+    - 异域 → 永不树边（最多跨树联想），即使共享 ≥ 阈值
+    - 共享 < 阈值 → STRUCT_LINK 跨树边
+    - 共享 ≤ 0 → (None, 0.0)（无边）
+    置信度 = 共享度；异域联想再乘 0.5 衰减（弱于同树边）。
+
+    Returns:
+        (edge_type, confidence)；无边返回 (None, 0.0)
+    """
+    if share <= 0:
+        return (None, 0.0)
+    if same_domain and share >= STRUCT_TREE_SHARE_MIN:
+        return (STRUCT_TREE_EDGE, round(share / max(union_size, 1), 3))
+    # 跨树联想边（异域共享 / 同域共享不足）
+    conf = round(share / max(union_size, 1), 3)
+    if not same_domain:
+        conf = round(conf * 0.5, 4)
+    return (STRUCT_LINK_EDGE, conf)
+
 SIGNAL_COLS = [
     ("signal_type", "string"),
     ("module", "string"),
@@ -513,13 +560,12 @@ class SemanticMemory:
         return {"vid": vid, "structure_hash": str(struct.get("structure_hash") or "")}
 
     def _build_struct_tree_edges(self, client, sess, vid: str, struct: Dict[str, Any]) -> None:
-        """新结构 → 已有结构建树边/跨树边（缺口 4 多树）。
+        """新结构 → 已有结构建树边/跨树边（缺口 4 多树 + 同域优化）。
 
-        按共享神经元数判定：
-        - 共享 ≥ STRUCT_TREE_SHARE_MIN → STRUCT_TREE 树边（父子）
-        - 0 < 共享 < 阈值 → STRUCT_LINK 跨树联想边
-
-        树边方向：父（已有）→ 子（新），检索时可从父下探到子。
+        按共享神经元数 + 概念同域判定：
+        - 同域（概念集合有交集）且共享 ≥ STRUCT_TREE_SHARE_MIN → STRUCT_TREE 树边
+        - 其他（共享 >0）→ STRUCT_LINK 跨树联想边
+        异域共享神经元是“联想”而非“同一棵树”，避免不同语义概念被误建为父子。
         """
         try:
             from services.brain.struct_externalize import signature_source_neurons
@@ -532,6 +578,7 @@ class SemanticMemory:
             for src, tgt, _w in new_edges:
                 new_ns.add(src)
                 new_ns.add(tgt)
+            new_concepts = set(_parse_concepts(struct.get("concepts")))
 
             # 召回已有 BrainStruct（Nebula LOOKUP 不支持 ORDER BY/LIMIT pipeline，
             # 全量召回后 Python 侧按 consolidated_at 取最近 50）
@@ -540,6 +587,7 @@ class SemanticMemory:
             nql = (
                 f'LOOKUP ON {STRUCT_TAG} YIELD id(vertex) AS vid, '
                 f'{STRUCT_TAG}.signature AS signature, '
+                f'{STRUCT_TAG}.concepts AS concepts, '
                 f'{STRUCT_TAG}.consolidated_at AS consolidated_at;'
             )
             try:
@@ -568,15 +616,17 @@ class SemanticMemory:
                 share = len(new_ns & old_ns)
                 if share <= 0:
                     continue
-                # 幂等：已有边则跳过（避免重复建）
-                if share >= STRUCT_TREE_SHARE_MIN:
-                    # 树边：父（已有）→ 子（新）
-                    etype = STRUCT_TREE_EDGE
-                else:
-                    etype = STRUCT_LINK_EDGE
+                # 概念同域判定：概念集合有交集才是同一棵树。
+                # 异域共享神经元 = 跨树联想（不同语义概念的关联）。
+                old_concepts = set(_parse_concepts(row.get("concepts")))
+                same_domain = bool(new_concepts & old_concepts) if (new_concepts and old_concepts) else False
+                etype, conf = classify_struct_edge(share, same_domain,
+                                                     len(new_ns | old_ns))
+                if etype is None:
+                    continue
                 edge_props = {
                     "relation_type": etype,
-                    "confidence": round(share / max(len(new_ns | old_ns), 1), 3),
+                    "confidence": conf,
                     "created_at": now,
                 }
                 try:
