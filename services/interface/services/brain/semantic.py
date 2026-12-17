@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from services.brain.memory import _infer_module, _signal_keywords
+from services.brain.struct_externalize import signature_hash
 
 logger = logging.getLogger("brain.semantic")
 
@@ -24,6 +25,33 @@ DEFAULT_SPACE = "brain_semantic"
 SIGNAL_TAG = "BrainSignal"
 DECISION_TAG = "BrainDecision"
 RELATION_EDGE = "RELATES_TO"
+
+# ── 结构外化（2026-12-16，睡眠记忆整理）──
+# SNN 稳定知识/技能的神经元结构，以图节点形式外化到 Nebula。
+# 被剪的结构不是毁灭，是外化——图是慢记忆（结构副本），SNN 是快记忆（动态）。
+STRUCT_TAG = "BrainStruct"
+
+STRUCT_COLS = [
+    ("structure_hash", "string"),   # 签名哈希（图 vid 用）
+    ("signature", "string"),        # 完整拓扑签名（跨会话可比对）
+    ("signature_version", "int64"), # 签名格式版本
+    ("consolidated_at", "string"),  # 巩固时间锚（外置到图，区分何时学）
+    ("edge_count", "int64"),        # 结构统计
+    ("weight_sum", "double"),
+    ("concepts", "string"),         # 概念区节点（JSON，语义入口）
+    ("source_episode", "string"),   # 来源 episode（来自哪次真实经验）
+    ("stability", "double"),        # 结构稳定性（0-1，越高越固化）
+    ("region", "string"),           # 提取区间（如 "40-219"）
+]
+
+# 结构-语义关联边（结构快照 → 语义概念/决策）
+STRUCT_RELATION_EDGE = "STRUCT_OF"
+
+STRUCT_RELATION_COLS = [
+    ("relation_type", "string"),
+    ("confidence", "double"),
+    ("created_at", "string"),
+]
 
 SIGNAL_COLS = [
     ("signal_type", "string"),
@@ -139,12 +167,18 @@ class SemanticMemory:
             g.wait_space(client, sess, self.space, timeout=30)
         g.create_tag(client, sess, self.space, SIGNAL_TAG, SIGNAL_COLS)
         g.create_tag(client, sess, self.space, DECISION_TAG, DECISION_COLS)
+        # 结构外化：SNN 稳定知识/技能 → BrainStruct 图节点（睡眠记忆整理）
+        g.create_tag(client, sess, self.space, STRUCT_TAG, STRUCT_COLS)
         g.create_edge_type(client, sess, self.space, RELATION_EDGE, RELATION_COLS)
+        g.create_edge_type(client, sess, self.space, STRUCT_RELATION_EDGE, STRUCT_RELATION_COLS)
         # LOOKUP 需要索引；索引写性能较低，但语义记忆查询依赖它。
         index_stmts = [
             f"CREATE TAG INDEX IF NOT EXISTS `{self.space}_idx_brainsignal_module` ON {SIGNAL_TAG}(`module`(128));",
             f"CREATE TAG INDEX IF NOT EXISTS `{self.space}_idx_brainsignal_type` ON {SIGNAL_TAG}(`signal_type`(128));",
             f"CREATE TAG INDEX IF NOT EXISTS `{self.space}_idx_braindecision_decision` ON {DECISION_TAG}(`decision`(128));",
+            # 结构检索索引：按签名哈希精确召回 + 按巩固时间排序
+            f"CREATE TAG INDEX IF NOT EXISTS `{self.space}_idx_brainstruct_hash` ON {STRUCT_TAG}(`structure_hash`(64));",
+            f"CREATE TAG INDEX IF NOT EXISTS `{self.space}_idx_brainstruct_consolidated` ON {STRUCT_TAG}(`consolidated_at`(64));",
         ]
         for stmt in index_stmts:
             try:
@@ -211,6 +245,98 @@ class SemanticMemory:
             self.stats["last_error"] = str(exc)
             logger.warning("brain_semantic_remember_failed: %s", exc)
             return {"ok": False, "enabled": True, "error": str(exc)}
+
+    # ── 结构外化（2026-12-16，睡眠记忆整理）──
+    # SNN 稳定知识/技能的神经元结构，以图节点形式外化到 Nebula。
+    # 图是慢记忆（结构副本），SNN 是快记忆（动态）；被剪不是毁灭，是外化。
+
+    async def remember_struct(self, struct: Dict[str, Any]) -> Dict[str, Any]:
+        """把 SNN 结构快照写成 Nebula 图节点（BrainStruct tag）。
+
+        Args:
+            struct: {
+                "signature": 拓扑签名,
+                "structure_hash": 签名哈希（图 vid 用）,
+                "consolidated_at": 巩固时间,
+                "concepts": [概念 nid],
+                "source_episode": 来源 episode,
+                "stability": 稳定性 0-1,
+                "region": 提取区间,
+                "edge_count": 边数,
+                "weight_sum": 权重和,
+            }
+
+        Returns:
+            {"ok": True, "vid": ...} 或 {"ok": False, "error": ...}
+        """
+        if not self.enabled:
+            return {"ok": True, "enabled": False, "skipped": True}
+        if not struct.get("signature"):
+            return {"ok": False, "error": "empty_signature", "skipped": True}
+        self.stats["writes"] += 1
+        self.stats["last_write_at"] = _iso()
+        try:
+            result = await self._run_sync(self._remember_struct_sync, struct)
+            result["enabled"] = True
+            return {"ok": True, **result}
+        except Exception as exc:
+            self.stats["errors"] += 1
+            self.stats["last_error"] = str(exc)
+            logger.warning("brain_struct_remember_failed: %s", exc)
+            return {"ok": False, "enabled": True, "error": str(exc)}
+
+    async def retrieve_struct(self, structure_hash: str, limit: int = 10) -> Dict[str, Any]:
+        """按结构签名哈希召回图节点（跨会话可比对）。
+
+        Args:
+            structure_hash: 签名哈希（signature_hash 输出）
+            limit: 召回上限
+
+        Returns:
+            {"enabled": True, "vertices": [...], "edges": [...]}
+        """
+        if not self.enabled:
+            return {"enabled": False, "vertices": [], "edges": []}
+        if not structure_hash:
+            return {"enabled": True, "vertices": [], "edges": [], "error": "empty_hash"}
+        self.stats["retrieves"] += 1
+        self.stats["last_retrieve_at"] = _iso()
+        try:
+            data = await self._run_sync(self._retrieve_struct_sync, structure_hash, limit)
+            data["enabled"] = True
+            return data
+        except Exception as exc:
+            self.stats["errors"] += 1
+            self.stats["last_error"] = str(exc)
+            logger.warning("brain_struct_retrieve_failed: %s", exc)
+            return {"enabled": True, "vertices": [], "edges": [], "error": str(exc)}
+
+    async def recall_struct_by_concept(self, concept_nid: int, limit: int = 10) -> Dict[str, Any]:
+        """按概念节点召回相关结构（联想入口——多个树可能指向同一图）。
+
+        两段式检索的第一步：图做结构候选召回（树检索），
+        SNN 放电态做精排（决定哪个候选真正驱动决策）。
+
+        Args:
+            concept_nid: 概念区节点 ID（220+）
+            limit: 召回上限
+
+        Returns:
+            {"enabled": True, "vertices": [...], "edges": [...]}
+        """
+        if not self.enabled:
+            return {"enabled": False, "vertices": [], "edges": []}
+        self.stats["retrieves"] += 1
+        self.stats["last_retrieve_at"] = _iso()
+        try:
+            data = await self._run_sync(self._recall_struct_by_concept_sync, concept_nid, limit)
+            data["enabled"] = True
+            return data
+        except Exception as exc:
+            self.stats["errors"] += 1
+            self.stats["last_error"] = str(exc)
+            logger.warning("brain_struct_recall_failed: %s", exc)
+            return {"enabled": True, "vertices": [], "edges": [], "error": str(exc)}
 
     def _retrieve_sync(self, signal: Dict[str, Any], limit: int) -> Dict[str, Any]:
         from services import graph as g
@@ -313,6 +439,91 @@ class SemanticMemory:
             upsert_vertex(client, sess, self.space, DECISION_TAG, decision_vid, decision_props)
             upsert_edge(client, sess, self.space, RELATION_EDGE, signal_vid, decision_vid, edge_props)
         return {"signal_vid": signal_vid, "decision_vid": decision_vid, "outcome": outcome}
+
+    # ── 结构外化同步实现（2026-12-16，睡眠记忆整理）──
+
+    def _remember_struct_sync(self, struct: Dict[str, Any]) -> Dict[str, Any]:
+        """把结构快照写成 BrainStruct 图节点（同步）。"""
+        client = self._client_obj()
+        now = _iso()
+        vid = f"struct_{struct.get('structure_hash') or signature_hash(struct.get('signature', ''))}"[:63]
+        with client.session() as sess:
+            self._ensure_schema_sync(sess)
+            props = {
+                "structure_hash": str(struct.get("structure_hash") or ""),
+                "signature": str(struct.get("signature") or "")[:2048],
+                "signature_version": int(struct.get("signature_version") or 1),
+                "consolidated_at": str(struct.get("consolidated_at") or now),
+                "edge_count": int(struct.get("edge_count") or 0),
+                "weight_sum": float(struct.get("weight_sum") or 0.0),
+                "concepts": json.dumps(struct.get("concepts") or [], ensure_ascii=False),
+                "source_episode": str(struct.get("source_episode") or "")[:256],
+                "stability": float(struct.get("stability") or 0.0),
+                "region": str(struct.get("region") or "")[:64],
+            }
+            upsert_vertex(client, sess, self.space, STRUCT_TAG, vid, props)
+        return {"vid": vid, "structure_hash": str(struct.get("structure_hash") or "")}
+
+    def _retrieve_struct_sync(self, structure_hash: str, limit: int) -> Dict[str, Any]:
+        """按签名哈希召回结构图节点（同步）。
+
+        Nebula LOOKUP 不支持 pipeline LIMIT，召回后 Python 侧截断。
+        """
+        client = self._client_obj()
+        from services import graph as g
+
+        with client.session() as sess:
+            self._ensure_schema_sync(sess)
+            nql = (
+                f'LOOKUP ON {STRUCT_TAG} WHERE {STRUCT_TAG}.structure_hash == "{structure_hash}" '
+                f"YIELD id(vertex) AS vid, "
+                f"{STRUCT_TAG}.structure_hash AS structure_hash, "
+                f"{STRUCT_TAG}.signature AS signature, "
+                f"{STRUCT_TAG}.consolidated_at AS consolidated_at, "
+                f"{STRUCT_TAG}.edge_count AS edge_count, "
+                f"{STRUCT_TAG}.weight_sum AS weight_sum, "
+                f"{STRUCT_TAG}.concepts AS concepts, "
+                f"{STRUCT_TAG}.source_episode AS source_episode, "
+                f"{STRUCT_TAG}.stability AS stability, "
+                f"{STRUCT_TAG}.region AS region;"
+            )
+            resp = client.query(sess, self.space, nql)
+            rows = g._rows_to_dicts(resp)
+        return {"vertices": _dedupe(rows or [])[:limit], "edges": []}
+
+    def _recall_struct_by_concept_sync(self, concept_nid: int, limit: int) -> Dict[str, Any]:
+        """按概念节点召回相关结构（联想入口，同步）。
+
+        两段式检索的第一步：图做结构候选召回（树检索）。
+        概念以 JSON 数组存于 concepts 列；Nebula LOOKUP 的 WHERE
+        对 JSON 字符串不支持 LIKE，改用 GO/FIND PATH 或全量扫描。
+        这里用 LOOKUP 全量召回 + Python 侧概念过滤。
+        """
+        client = self._client_obj()
+        from services import graph as g
+
+        with client.session() as sess:
+            self._ensure_schema_sync(sess)
+            nql = (
+                f"LOOKUP ON {STRUCT_TAG} "
+                f"YIELD id(vertex) AS vid, "
+                f"{STRUCT_TAG}.structure_hash AS structure_hash, "
+                f"{STRUCT_TAG}.signature AS signature, "
+                f"{STRUCT_TAG}.consolidated_at AS consolidated_at, "
+                f"{STRUCT_TAG}.stability AS stability, "
+                f"{STRUCT_TAG}.concepts AS concepts;"
+            )
+            resp = client.query(sess, self.space, nql)
+            rows = g._rows_to_dicts(resp)
+        # Python 侧概念过滤：概念 nid 在 concepts JSON 数组里
+        rows = rows or []
+        matched = []
+        pat = str(concept_nid)
+        for row in rows:
+            cval = str(row.get("concepts") or "")
+            if pat in cval:
+                matched.append(row)
+        return {"vertices": _dedupe(matched)[:limit], "edges": []}
 
 
 def upsert_vertex(client, sess, space: str, tag: str, vid: str, props: Dict[str, Any]) -> None:
