@@ -35,6 +35,10 @@ engines:
     disabled: true
     base_url: https://www.bing.com
     shortcut: bin
+  - name: bing images
+    engine: bing_images
+    base_url: https://www.bing.com
+    shortcut: bingi
   # Baidu: CAPTCHA 拦截，禁用
   - name: baidu
     engine: baidu

@@ -331,7 +331,8 @@ def _parse_snn_phrase(llm_text: str) -> Optional[str]:
 
 
 def _build_llm_prompt(session: Dict[str, Any], user_text: str,
-                      snn_text: str, snn_state: Dict[str, Any]) -> str:
+                      snn_text: str, snn_state: Dict[str, Any],
+                      vision_context: str = "") -> str:
     """构造 LLM 老师 prompt：用户发言 + SNN 表达 + 历史 + SNN 状态。"""
     history = _session_to_prompt(session, max_turns=8)
     state_brief = json.dumps(snn_state, ensure_ascii=False, default=str)[:500]
@@ -343,7 +344,8 @@ def _build_llm_prompt(session: Dict[str, Any], user_text: str,
         f"【用户最新发言】\n{user_text}\n\n"
         f"【SNN 刚才的表达】\n{snn_text}\n\n"
         f"【SNN 内部状态摘要】\n{state_brief}\n\n"
-        "## 你的角色：教 SNN 理解意图，不是规范它的回答\n\n"
+        + (f"{vision_context}\n\n" if vision_context else "")
+        + "## 你的角色：教 SNN 理解意图，不是规范它的回答\n\n"
         "【重要】你不是在纠正 SNN 怎么说，而是在教它理解用户在说什么。\n"
         "SNN 会牙牙学语、会漏掉要点、会答非所问——这些都是成长过程，不要批评它。\n\n"
         "请回应：\n"
@@ -548,7 +550,15 @@ async def run_round(engine, user_text: str, session_id: Optional[str] = None) ->
     verdict = None
     intent_elements: List[str] = []
     try:
-        prompt = _build_llm_prompt(session, user_text, snn_text, snn_state)
+        # 真实网图视觉先验注入（2026-12-17）：LLM 老师用真实世界视觉知识引导 SNN
+        try:
+            from services.brain.web_image_collector import WebImageCollector
+            _vc = WebImageCollector()
+            vision_ctx = _vc.build_llm_vision_context(max_images=10)
+        except Exception:
+            vision_ctx = ""
+        prompt = _build_llm_prompt(session, user_text, snn_text, snn_state,
+                                   vision_context=vision_ctx)
         llm_text = await engine._call_llm(prompt, timeout=45.0)
         # 解析 verdict（保留兼容：LLM 仍可输出 correct/wrong，但已非主判据）
         if "[SNN_VERDICT:correct]" in llm_text:
