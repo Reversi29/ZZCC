@@ -373,3 +373,67 @@ class TestProliferateInhibitory:
         # 达标后增量应远小于未达标期（本例已达标，增量应 <=2）
         assert after - before <= 2, \
             f"已达标仍大量补抑制: {before}→{after}"
+
+
+class TestBidirectionalSteadyState:
+    """双向稳态（设计项第 2 点）：补抑制 + 回收低活性抑制。
+
+    原则：抑制过量时回收"有边但从不放电"的抑制（功能性冗余），
+    保留"真正放电"的抑制（功能必需）。比例是功能性的，不是结构性的。
+    """
+
+    def _dev(self):
+        n = SNN.create_default()
+        dev = DevelopmentDriver(n)
+        dev.stage = "differentiated"
+        return dev
+
+    def test_recycle_dormant_inhibitory(self):
+        """考察期已过且 fire_count=0 的抑制应被回收。"""
+        dev = self._dev()
+        n = dev.snn
+        # 补一个抑制（有边无放电，模拟补了但没用）
+        n.add_neuron(2000, NeuronType.INHIBITORY, threshold=1.0)
+        n.connect(16, 2000, weight=1.2, step=1)
+        n.connect(2000, 17, weight=-0.3, step=1)
+        n._registered_at[2000] = 0  # 已过考察期
+        # 低活性回收
+        recycled = dev.recycle_zero_neurons(time=1000)
+        assert recycled >= 1, f"低活性抑制未被回收: {recycled}"
+        # 神经元被回收（threshold 高不可激活 = 已移除）
+        assert n.neurons[2000].threshold >= 99999, \
+            f"低活性抑制未回收: threshold={n.neurons[2000].threshold}"
+
+    def test_active_inhibitory_preserved(self):
+        """活跃抑制（fire_count>0）应保留，不被回收。"""
+        dev = self._dev()
+        n = dev.snn
+        # 活跃抑制
+        n.add_neuron(2001, NeuronType.INHIBITORY, threshold=1.0)
+        n.connect(16, 2001, weight=1.2, step=1)
+        n.connect(2001, 17, weight=-0.3, step=1)
+        n._registered_at[2001] = 0
+        n.neurons[2001].fire_count = 10  # 活跃
+        # 低活性回收不应收活跃的
+        dev.recycle_zero_neurons(time=1000)
+        assert n.neurons[2001].threshold < 99999, \
+            "活跃抑制被误回收"
+
+    def test_grace_protects_new_inhibitory(self):
+        """考察期内新补的抑制不回收（防误伤刚增殖）。"""
+        dev = self._dev()
+        n = dev.snn
+        n.add_neuron(2002, NeuronType.INHIBITORY, threshold=1.0)
+        n.connect(16, 2002, weight=1.2, step=1)
+        n._registered_at[2002] = 990  # 刚注册（time=1000, grace=100, 990+100>1000）
+        dev.recycle_zero_neurons(time=1000)
+        assert n.neurons[2002].threshold < 99999, \
+            "考察期内抑制被误回收"
+
+    def test_add_neuron_writes_registered_at(self):
+        """add_neuron 应写 _registered_at（前置缺陷修复）。"""
+        n = SNN.create_default()
+        n.time = 500
+        n.add_neuron(3000, NeuronType.INHIBITORY, threshold=1.0)
+        assert n._registered_at.get(3000) == 500, \
+            f"add_neuron 未写注册时间: {n._registered_at.get(3000)}"

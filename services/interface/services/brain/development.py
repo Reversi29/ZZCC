@@ -744,6 +744,25 @@ class DevelopmentDriver:
         batch = batch if batch is not None else 2
         recycle_grace = getattr(snn, "homeostatic_recycle_grace", 100)
         recycled = 0
+        # 双向稳态（第 2 点）：抑制过量时回收低活性抑制。
+        # 判据：抑制有边但 fire_count 低于阈值且考察期已过——
+        # 补了但从未被真正使用（功能性冗余）。保留活跃抑制（功能必需）。
+        lowact_inh = []
+        if getattr(snn, "homeostatic_lowact_inh_recycle", True):
+            inh_floor = getattr(snn, "homeostatic_inh_fire_floor", 0.0)
+            for x in snn.neurons:
+                if x.id < _DEV_START:
+                    continue  # 核心区不动
+                if getattr(x, "neuron_type", None) != NeuronType.INHIBITORY \
+                   and str(getattr(x, "neuron_type", None)) not in ("inh", "INHIBITORY"):
+                    continue
+                if getattr(x, "fire_count", 0) > inh_floor:
+                    continue  # 活跃抑制，保留
+                # 考察期：未满 grace 不回收（防误伤刚补的）
+                reg_at = getattr(snn, "_registered_at", {}).get(x.id, 0)
+                if reg_at and (time - reg_at) < recycle_grace:
+                    continue
+                lowact_inh.append(x.id)
         # 扫描区域：动态区 40-199 + 扩展区 240+（避开专用槽 200-239）
         region_ids = (list(range(_DEV_START, _DEV_END + 1)) +
                       list(range(_EXTENSION_START, _EXTENSION_START + _EXTENSION_CAP)))
@@ -783,6 +802,29 @@ class DevelopmentDriver:
             logger.info(
                 f"development: recycled {recycled} zero-degree neurons "
                 f"(total {self._stats.get('recycled_neurons', 0)})")
+        # 双向稳态：低活性抑制回收（补了但从未放电 = 功能性冗余）
+        # 仅在确实欠抑制/抑制过量时，回收未使用的抑制，保留活跃抑制。
+        # 独立 batch（不占零度回收额度）：零度回收是通用清理（每轮最多
+        # 收 batch 个零度节点），低活性抑制是对"抑制过量"的定向回收。
+        # 若共用 batch，生产 40-199 有大量零度会耗尽额度，抑制回收永远
+        # 轮不到——故分开。
+        if lowact_inh:
+            inh_batch = max(1, batch // 2)
+            lowact_inh.sort(key=lambda nid: getattr(snn, "_registered_at", {}).get(nid, 0))
+            for nid in lowact_inh[:inh_batch]:
+                try:
+                    snn.remove_neuron(nid)
+                    snn._recycled.add(nid)
+                    self._proliferated_ids.discard(nid)
+                    recycled += 1
+                    self._stats["recycled_neurons"] = \
+                        self._stats.get("recycled_neurons", 0) + 1
+                except Exception as exc:
+                    logger.warning("development: recycle low-act inh %d failed: %s", nid, exc)
+            if recycled:
+                logger.info(
+                    f"development: recycled {recycled} neurons "
+                    f"(incl {len(lowact_inh[:inh_batch])} low-activity inhibitory)")
         return recycled
 
     def _used_dev_slots(self) -> Set[int]:

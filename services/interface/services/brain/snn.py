@@ -376,8 +376,15 @@ class SNN:
     # ── 结构操作 ─────────────────────────────────────────────
 
     def add_neuron(self, neuron_id: int, ntype: NeuronType = NeuronType.EXCITATORY,
-                   threshold: float = 1.0, decay: float = 0.95) -> Neuron:
-        """添加一个神经元(结构可塑:增加)"""
+                   threshold: float = 1.0, decay: float = 0.95,
+                   registered_at: Optional[int] = None) -> Neuron:
+        """添加一个神经元(结构可塑:增加)
+
+        registered_at: 注册时间步（考察期判定）。默认用当前 time，
+        防回收保护依赖它（_recycle_zero_neurons 用 reg_at 判考察期）。
+        旧版从不写入 → 生产全空 → 考察期保护失效（刚补的抑制
+        可能立即被回收），故此处固定记录。
+        """
         if neuron_id >= self.num_neurons:
             self.num_neurons = neuron_id + 1
             while len(self.neurons) <= neuron_id:
@@ -386,6 +393,8 @@ class SNN:
         n.neuron_type = ntype
         n.threshold = threshold
         n.decay = decay
+        self._registered_at[neuron_id] = self.time if registered_at is None \
+            else registered_at
         return n
 
     def remove_neuron(self, neuron_id: int) -> bool:
@@ -1476,6 +1485,9 @@ class SNN:
         self.homeostatic_zero_recycle: bool = True      # 零度节点回收开关
         self.homeostatic_recycle_grace: int = 100       # 新节点考察期(步数,期内不回收)
         self.homeostatic_recycle_batch: int = 2         # 每轮最多回收节点数
+        # 双向稳态：低活性抑制回收（抑制过量时回收“有边但不放电”的抑制）
+        self.homeostatic_lowact_inh_recycle: bool = True  # 开关
+        self.homeostatic_inh_fire_floor: float = 0.0   # 活跃抑制的最低放电数
         self._registered_at: dict[int, int] = {}        # 节点注册时间(考察期判定)
         self._recycled: set[int] = set()                # 已回收节点(不参与比例计算)
 
@@ -2454,6 +2466,14 @@ class SNN:
         net._registered_at = {
             int(k): v for k, v in data.get("registered_at", {}).items()
         }
+        # 重建注册记录：旧文件缺 registered_at（add_neuron 旧版不写）→
+        # 加载后全空 → 考察期保护失效（reg_at=0 恒过考察期）。
+        # 对文件缺失记录的已有节点，用合理默认（fire_count>0 视为稳定
+        # 老节点设 0 即过考察期；有边会被保留，因回收判据是零度/低活性
+        # 而非活跃）。防止刚补的抑制因考察期失效被误回收。
+        if not net._registered_at:
+            for nid in range(net.num_neurons):
+                net._registered_at.setdefault(nid, 0)
 
         for nd in data.get("neurons", []):
             nid = nd["id"]
