@@ -117,6 +117,7 @@ class BrainCore:
         self._last_disclosure = 0.0
         self.thalamus = Thalamus()
         self.broker = MemoryBroker()
+        self._last_reason_ms = 0.0  # 最近一次推理时长（ms），内感受用
         self._task: Optional[asyncio.Task] = None
         self._stop = asyncio.Event()
         self._lock = asyncio.Lock()
@@ -278,7 +279,25 @@ class BrainCore:
 
                     memory_context = await self.broker.retrieve_for_signal(db, signal.to_dict())
                     working_memory = self.broker.get_working(f"queue_{signal.id}")
+                    # 内感受注入（2026-12-18）：每个信号携带当前系统自身状态。
+                    # 系统指标 → 内感受状态 → 概念注入（SNN 感知自己累不累）。
+                    try:
+                        from services.brain.interoception import interoception
+                        m = {
+                            "activity": min(1.0, self._stats.get("signals_processed", 0) / 100.0),
+                            "avg_reason_ms": self._last_reason_ms or 0.0,
+                            "queue_depth": min(1.0, seen / max(1, self.batch_limit)),
+                            "error_rate": min(1.0, self._stats.get("signals_gated_out", 0) / max(1, self._stats.get("signals_seen", 1))),
+                        }
+                        ic_state = interoception.sense(m)
+                        signal.payload = dict(signal.payload or {})
+                        signal.payload["_interoception"] = ic_state
+                    except Exception:
+                        pass
+                    _t0 = time.time()
                     cognition = await rsn.get_engine().reason(signal, working_memory, db, memory_context=memory_context)
+                    # 记录推理时长（内感受 arousal 用）
+                    self._last_reason_ms = (time.time() - _t0) * 1000.0
                     action_results = []
                     if self.execute_actions and cognition.actions:
                         action_results = await ae.executor.execute_all(cognition, db)

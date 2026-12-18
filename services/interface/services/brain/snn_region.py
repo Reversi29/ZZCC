@@ -1051,6 +1051,22 @@ class SNNRegion:
         except Exception:
             pass
 
+        # ── 内感受感知（2026-12-18，自身生理状态）──
+        # payload._interoception 由 core/reasoning 注入（系统运行指标→
+        # 自身状态维度）。内感受概念经 concept 通道激活，SNN 感知
+        # 「我现在唤醒高/疲劳高/负荷高/情绪正」，影响决策（累了减速）。
+        try:
+            payload = signal.payload or {}
+            ic = payload.get("_interoception")
+            if ic and isinstance(ic, dict):
+                from services.brain.interoception import state_to_concepts
+                for cname in state_to_concepts(ic):
+                    cnid = self._ensure_concept_channel(cname)
+                    if cnid is not None and cnid not in neurons:
+                        neurons.append(cnid)
+        except Exception:
+            pass
+
         return neurons or [10]  # 默认 noise
 
     def _has_etymology(self) -> bool:
