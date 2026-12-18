@@ -57,9 +57,39 @@ class TestInhibitoryInputRepair:
 
 
 class TestProliferateInhibitory:
-    def _dev(self):
+    def _dev(self, stage="differentiated"):
+        """构造发育驱动（默认成熟阶段，验证 8:1 补抑制机制）。
+
+        动态比例（2026-12-18）：embryo 用 20:1（少抑制），differentiated
+        用 8:1（成熟）。测试验证的是成熟期补抑制机制，故默认 differentiated。
+        """
         n = SNN.create_default()
-        return DevelopmentDriver(n)
+        dev = DevelopmentDriver(n)
+        dev.stage = stage
+        return dev
+
+    def test_dynamic_ratio_embryo_sparse(self):
+        """动态比例：embryo 阶段配额应宽于 differentiated（抑制少）。
+
+        胚胎期广泛增殖、竞争未形成，抑制少（~20:1）；成熟期
+        竞争收敛，抑制多（8:1）。避免胚胎期过度补抑制。
+        注：proliferate 会推进 stage 到 proliferating（发育不可逆），
+        故在推进前验证 embryo 的 ratio。
+        """
+        dev = self._dev(stage="embryo")
+        assert dev._inh_ratio() == 20, "embryo 应为 20:1"
+        assert dev.stage == "embryo"
+        dev._proliferated_ids.clear()
+        dev.proliferate(n=_INH_RATIO * 3)  # 24 个位点
+        # 推进后应为 proliferating（发育不可逆，只前进）
+        assert dev.stage == "proliferating", f"embryo 增殖后应推进: {dev.stage}"
+        assert dev._inh_ratio() == 12, "proliferating 应为 12:1"
+        # 胚胎期配额宽 → 24 位点抑制应少于 differentiated（8:1 下应≥3）
+        n1 = dev.snn
+        inh = sum(1 for x in n1.neurons
+                  if x.id >= _DEV_START
+                  and str(getattr(x, "neuron_type", "")) == "NeuronType.INHIBITORY")
+        assert inh <= 3, f"embryo 配额应稀疏（≤3），实际 {inh}"
 
     def test_proliferate_adds_inhibitory(self):
         """增殖后应有抑制神经元（非仅兴奋）。"""
@@ -209,6 +239,31 @@ class TestProliferateInhibitory:
         dev2 = DevelopmentDriver(n)
         after = len(n.in_edges.get(100, {}))
         assert after == before, f"死抑制修复非幂等: {before} → {after}"
+
+    def test_stage_inferred_from_network(self):
+        """stage 应从网络结构推断（重启后不重置回 embryo）。
+
+        生产网络 4290 扩展区神经元却 stage=embryo（不持久化+走
+        _refill_inhibitory 不推进），导致 _inh_ratio() 误用 20:1。
+        修复：_infer_stage_from_network 按物理结构推断。
+        """
+        n = SNN(num_neurons=300)
+        # 有扩展区神经元（240+）→ differentiated
+        n.add_neuron(240, NeuronType.EXCITATORY, threshold=1.0)
+        dev = DevelopmentDriver(n)
+        assert dev.stage == "differentiated", f"扩展区应推断为 differentiated: {dev.stage}"
+        assert dev._inh_ratio() == 8, "differentiated 应 8:1"
+        # 只有动态区（40-199）→ proliferating
+        # num_neurons=60 只有 0-59（无扩展区），add 50 是动态区
+        n2 = SNN(num_neurons=60)
+        n2.add_neuron(50, NeuronType.EXCITATORY, threshold=1.0)
+        dev2 = DevelopmentDriver(n2)
+        assert dev2.stage == "proliferating", f"动态区应推断为 proliferating: {dev2.stage}"
+        assert dev2._inh_ratio() == 12, "proliferating 应 12:1"
+        # 空网络 → embryo
+        n3 = SNN.create_default()
+        dev3 = DevelopmentDriver(n3)
+        assert dev3.stage == "embryo", f"空网络应为 embryo: {dev3.stage}"
 
     def _dyn_inh(self, n):
         """动态区（>=40）的抑制神经元 ID 列表。"""

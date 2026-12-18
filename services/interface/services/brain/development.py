@@ -73,7 +73,17 @@ _EXTENSION_CAP = 200                        # 扩展区容量（240-439）
 # 抑制平衡（增殖时按比例补抑制神经元）
 # 目标兴奋:抑制比例。生物脑约 20:1；生产实测 558:1 失衡（28-31 无入边
 # 永不放电，实际抑制为 0）。修复：增殖时每 INH_RATIO 个兴奋补 1 个抑制。
-_INH_RATIO = 8                              # 每 8 个兴奋补 1 个抑制（保守，先缓解失衡）
+_INH_RATIO = 8                              # 每 8 个兴奋补 1 个抑制（成熟皮质目标）
+# 发育阶段 → 目标兴奋:抑制比例（动态化，2026-12-18 设计层面）
+# 胚胎期广泛增殖、竞争未形成 → 抑制少；成熟期竞争收敛 → 抑制多。
+_INH_RATIO_BY_STAGE = {
+    "embryo": 20,            # 胚胎期：少抑制，广泛探索
+    "proliferating": 12,     # 增殖期：竞争开始，抑制渐增
+    "exploring": 10,         # 探索期：突触试探，抑制适中
+    "differentiated": 8,     # 分化期：成熟皮质 ~8:1
+}
+# 发育阶段顺序（不可逆：只前进不回退）
+_STAGE_ORDER = ["embryo", "proliferating", "exploring", "differentiated"]
 _INH_WEIGHT = -0.3                          # 抑制性出边权重（与核心区一致）
 _INH_OUT_CONNECT = 3                        # 每个抑制神经元出边数（连向附近兴奋）
 # ── 局部侧抑制回路（2026-12-18 设计层面修复）──
@@ -372,10 +382,48 @@ class DevelopmentDriver:
         # （_stats 不持久化，重启后归零；必须诚实反映物理节点数，
         #   否则 proliferated=0 < effective_max → 每次重启都重新增殖到上限）
         self._backfill_capacity()
+        # 从网络实际发育进度推断 stage（重启后 stage 不重置回 embryo）。
+        # 生产网络 4290 扩展区神经元却 stage=embryo → 抑制配额误用 20:1
+        # （胚胎宽比），与实际成熟网络不符。用物理结构推断。
+        self._infer_stage_from_network()
+        # stage 推断后重算抑制配额（_inh_debt 依赖 _inh_ratio()，
+        # 而 ratio 依赖 stage；上面那次 _rebuild_inh_debt 用的是
+        # 默认 embryo 的 20:1，推断后须重算）。
+        self._rebuild_inh_debt()
         # 死抑制修复：已有无入边的抑制神经元接入边（幂等）。
         # 生产 331 个动态区抑制中 327 个无入边 → 永不放电 → 零抑制。
         # 修复后这些抑制能被激活并抑制下游（真实生效而非数字好看）。
         self._repair_dormant_inhibitory()
+
+    def _infer_stage_from_network(self) -> None:
+        """从网络实际发育进度推断 stage（重启后不重置回 embryo）。
+
+        生产网络 stage 停在 embryo 的原因：`stage` 不持久化，`__init__`
+        每次重置为 embryo；而生产增殖已耗尽额度（走 _refill_inhibitory
+        不推进 stage），故永远停在 embryo。这导致 _inh_ratio() 误用
+        胚胎宽比（20:1），与实际成熟网络（4290 神经元）不符。
+
+        推断规则：
+            有扩展区神经元（>=240）→ differentiated（已大量发育）
+            有动态区增殖（40-199）→ proliferating（发育中）
+            否则 → embryo（未发育）
+        """
+        n = self.snn.num_neurons
+        has_extension = any(
+            nid < n for nid in range(_EXTENSION_START,
+                                     _EXTENSION_START + _EXTENSION_CAP))
+        has_dynamic = any(
+            nid < n for nid in range(_DEV_START, _DEV_END + 1))
+        if has_extension:
+            self.stage = "differentiated"
+            self.stage_history = ["embryo", "proliferating", "exploring",
+                                  "differentiated"]
+        elif has_dynamic:
+            self.stage = "proliferating"
+            self.stage_history = ["embryo", "proliferating"]
+        else:
+            self.stage = "embryo"
+            self.stage_history = ["embryo"]
 
     def _repair_dormant_inhibitory(self) -> int:
         """给已有无入边的抑制神经元接侧抑制入边（幂等）。
@@ -448,6 +496,21 @@ class DevelopmentDriver:
                 f"(independent of proliferation quota)")
         return created
 
+    def _inh_ratio(self) -> int:
+        """当前发育阶段的目标兴奋:抑制比例（动态化）。
+
+        设计（生物脑发育对标）：胚胎期广泛增殖、竞争未形成，
+        抑制应少（~20:1）；随发育推进、竞争收敛，抑制逐步增加
+        （成熟皮质 ~8:1）。避免胚胎期就过度补抑制。
+
+        生产实证：stage=embryo 但已 8:1（331 抑制）——是之前
+        _INH_RATIO 写死导致的胚胎期过度抑制。
+
+        Returns:
+            当前阶段的目标兴奋:抑制比例
+        """
+        return _INH_RATIO_BY_STAGE.get(self.stage, _INH_RATIO)
+
     def _rebuild_inh_debt(self) -> None:
         """从网络实际 exc/inh 重建抑制配额（重启安全）。
 
@@ -468,7 +531,7 @@ class DevelopmentDriver:
                     exc += 1
                 elif tv == _NT.INHIBITORY.value or tv == "inh" or tv == _NT.INHIBITORY:
                     inh += 1
-            target = exc / max(1, _INH_RATIO)
+            target = exc / max(1, self._inh_ratio())
             # 欠额 = max(0, target - inh)，上限 1（一个位点即可触发）
             self._inh_debt = max(0.0, min(1.0, target - inh))
         except Exception:
@@ -575,7 +638,9 @@ class DevelopmentDriver:
                 created += 1
                 # 抑制性出边：连向附近兴奋神经元（负权重，经 abs 计抑制）
                 self._connect_inhibitory_outputs(nid)
-                self._inh_debt = 0.0
+                # 保留余量而非归零：配额超过 1.0 时保留超出部分，
+                # 避免 18 兴奋只触发 1 次（滞后 1 位点）的比例失真。
+                self._inh_debt -= 1.0
                 continue
             # 兴奋神经元
             if nid >= self.snn.num_neurons:
@@ -587,8 +652,8 @@ class DevelopmentDriver:
             self.snn._recycled.discard(nid)
             self._proliferated_ids.add(nid)
             created += 1
-            # 兴奋位点：累加抑制配额（每 _INH_RATIO 个兴奋补 1 抑制）
-            self._inh_debt += 1.0 / _INH_RATIO
+            # 兴奋位点：累加抑制配额（每目标比例个兴奋补 1 抑制）
+            self._inh_debt += 1.0 / self._inh_ratio()
         if created:
             self._stats["proliferated"] += created
             self._set_stage("proliferating")
@@ -1397,9 +1462,20 @@ class DevelopmentDriver:
 
     # ── 状态 ────────────────────────────────────────────
     def _set_stage(self, stage: str):
-        if stage != self.stage:
-            self.stage = stage
-            self.stage_history.append(stage)
+        """设置发育阶段（只前进不回退）。
+
+        设计：发育不可逆（embryo→proliferating→exploring→differentiated）。
+        成熟期（differentiated）的一次增殖不应把 stage 退回 proliferating——
+        那会让 _inh_ratio() 从 8:1 变宽到 12:1，抑制目标比例失准。
+        """
+        if stage not in _STAGE_ORDER:
+            return
+        idx_new = _STAGE_ORDER.index(stage)
+        idx_cur = _STAGE_ORDER.index(self.stage) if self.stage in _STAGE_ORDER else -1
+        if idx_new <= idx_cur:
+            return  # 只前进不回退
+        self.stage = stage
+        self.stage_history.append(stage)
 
     def status(self) -> Dict:
         """发育状态（可观测 /brain/dev/status）。"""
