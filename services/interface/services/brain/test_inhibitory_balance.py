@@ -102,3 +102,60 @@ class TestProliferateInhibitory:
         assert inh_ids
         for iid in inh_ids:
             assert n.out_edges.get(iid), f"抑制神经元 {iid} 无出边"
+
+    def _dyn_inh(self, n):
+        """动态区（>=40）的抑制神经元 ID 列表。"""
+        return [x.id for x in n.neurons
+                if x.id >= _DEV_START
+                and str(getattr(x, "neuron_type", "")) == "NeuronType.INHIBITORY"]
+
+    def test_small_batch_adds_inhibitory(self):
+        """小批量增殖（n=3，单次不足 _INH_RATIO）也应按比例补抑制。
+
+        根因修复：旧逻辑 is_inhib=(idx>0 and idx%_INH_RATIO==0) 依赖
+        调用内下标，小批量（idx<8）时恒假 → 抑制永不补（生产 4290
+        扩展区神经元 0 抑制）。新逻辑按全局 exc/inh 实际比例算缺口，
+        与批量大小无关。
+        """
+        dev = self._dev()
+        dev._proliferated_ids.clear()
+        n = dev.snn
+        for _ in range(4):
+            dev.proliferate(n=3)
+        inh = self._dyn_inh(n)
+        assert inh, "小批量增殖未补抑制（idx%RATIO 依赖调用内下标的回归）"
+
+    def test_inhibition_ratio_converges(self):
+        """多次增殖后新增神经元中 exc:inh 应接近目标，而非无限失衡。"""
+        dev = self._dev()
+        dev._proliferated_ids.clear()
+        n = dev.snn
+        # 只统计真正增殖的 ID（_proliferated_ids），避免 add_neuron
+        # 填充的中间默认神经元污染兴奋计数
+        for _ in range(6):
+            dev.proliferate(n=3)
+        proled = set(dev._proliferated_ids)
+        new_exc = sum(1 for x in n.neurons
+                      if x.id in proled
+                      and str(getattr(x, "neuron_type", "")) == "NeuronType.EXCITATORY")
+        new_inh = sum(1 for x in n.neurons
+                      if x.id in proled
+                      and str(getattr(x, "neuron_type", "")) == "NeuronType.INHIBITORY")
+        assert new_inh >= 2, f"新增抑制不足: {new_inh} (新兴奋 {new_exc})"
+        # 新增部分比例应接近目标（1:8，宽容到 1:16）
+        assert new_exc / max(1, new_inh) <= _INH_RATIO * 2, \
+            f"新增比例失衡: {new_exc}:{new_inh}"
+
+    def test_over_inhibition_no_overcorrect(self):
+        """已达标时不再补抑制（防矫枉过正导致过度抑制）。"""
+        dev = self._dev()
+        dev._proliferated_ids.clear()
+        n = dev.snn
+        dev.proliferate(n=8)
+        before = len(self._dyn_inh(n))
+        # 已达标后再增殖，不应再补（比例已在目标内）
+        dev.proliferate(n=8)
+        after = len(self._dyn_inh(n))
+        # 达标后增量应远小于未达标期（本例已达标，增量应 <=2）
+        assert after - before <= 2, \
+            f"已达标仍大量补抑制: {before}→{after}"

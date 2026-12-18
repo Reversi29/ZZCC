@@ -353,6 +353,11 @@ class DevelopmentDriver:
         }
         self._last_proliferate_time = 0
         self._step_change_time: Dict[Tuple[int, int], int] = {}
+        # 抑制摊销配额：跨调用计数已处理的兴奋位点，每满 _INH_RATIO 补 1 抑制。
+        # 不依赖单次调用内下标（小批量增殖 idx<8 时旧逻辑恒不补抑制，
+        # 导致生产 4290 扩展区神经元 0 抑制的失衡）。重启时从实际 exc/inh 重建。
+        self._inh_debt = 0.0
+        self._rebuild_inh_debt()
         # v2 修复：显式跟踪已增殖神经元 ID（不依赖 neuron_type 判断，
         # 因为 add_neuron 填充的中间神经元默认 EXCITATORY，会污染计数）
         self._proliferated_ids: Set[int] = set()
@@ -360,6 +365,23 @@ class DevelopmentDriver:
         # （_stats 不持久化，重启后归零；必须诚实反映物理节点数，
         #   否则 proliferated=0 < effective_max → 每次重启都重新增殖到上限）
         self._backfill_capacity()
+
+    def _rebuild_inh_debt(self) -> None:
+        """从网络实际 exc/inh 重建抑制配额（重启安全）。
+
+        若当前欠抑制（inh < exc/_INH_RATIO），_inh_debt 置为欠额
+        （下次增殖立即补抑制）；否则置 0（已达标不补）。
+        """
+        try:
+            exc = sum(1 for x in self.snn.neurons
+                      if str(getattr(x, "neuron_type", "")) in ("EXCITATORY", "exc"))
+            inh = sum(1 for x in self.snn.neurons
+                      if str(getattr(x, "neuron_type", "")) in ("INHIBITORY", "inh"))
+            target = exc / max(1, _INH_RATIO)
+            # 欠额 = max(0, target - inh)，上限 1（一个位点即可触发）
+            self._inh_debt = max(0.0, min(1.0, target - inh))
+        except Exception:
+            self._inh_debt = 0.0
 
     def _backfill_capacity(self) -> None:
         """从网络物理节点回填容量预算（重启后状态恢复）。
@@ -447,12 +469,13 @@ class DevelopmentDriver:
                 ext += 1
         # 随机取 n 个（不按顺序，避免 ID 聚类偏置）
         random.shuffle(candidates)
-        # 抑制平衡：每 _INH_RATIO 个兴奋补 1 个抑制神经元
-        # 计数已增殖兴奋数，决定当前位是否设为抑制
-        exc_since_inh = 0
+        # 抑制平衡：用摊销配额 _inh_debt 决定是否补抑制。
+        # 旧逻辑 is_inhib=(idx>0 and idx%_INH_RATIO==0) 依赖调用内下标，
+        # 生产是小批量增殖（n<8）时 idx 恒 <8 → 抑制永不补（实测 4290
+        # 扩展区神经元 0 抑制）。改为累计配额：每处理一个兴奋位点累加
+        # 1/_INH_RATIO，配额满 1 时下一个位点设为抑制（跨调用/跨重启收敛）。
         for idx, nid in enumerate(candidates[:n]):
-            # 决定类型：按比例每隔 _INH_RATIO 个设一个抑制
-            is_inhib = (idx > 0 and idx % _INH_RATIO == 0)
+            is_inhib = self._inh_debt >= 1.0
             if is_inhib:
                 self.snn.add_neuron(nid, NeuronType.INHIBITORY, threshold=1.0)
                 self.snn._recycled.discard(nid)
@@ -460,6 +483,7 @@ class DevelopmentDriver:
                 created += 1
                 # 抑制性出边：连向附近兴奋神经元（负权重，经 abs 计抑制）
                 self._connect_inhibitory_outputs(nid)
+                self._inh_debt = 0.0
                 continue
             # 兴奋神经元
             if nid >= self.snn.num_neurons:
@@ -471,6 +495,8 @@ class DevelopmentDriver:
             self.snn._recycled.discard(nid)
             self._proliferated_ids.add(nid)
             created += 1
+            # 兴奋位点：累加抑制配额（每 _INH_RATIO 个兴奋补 1 抑制）
+            self._inh_debt += 1.0 / _INH_RATIO
         if created:
             self._stats["proliferated"] += created
             self._set_stage("proliferating")
