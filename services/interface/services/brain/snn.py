@@ -60,6 +60,10 @@ class Neuron:
     # 高EWC/高活跃度/桥接角色 → 高优先级（类似 IEG/c-Fos 标记印迹细胞）。
     # 外部据此优先消费该神经元的放电活动（活动流），而非均匀看全图。
     share_priority: float = 0.0
+    # ── 抑制亚型（设计项第 4 点：抑制分化）──
+    # 生物脑皮质 GABA 能中间神经元亚型：PV 快 / SST 慢 / VIP 去抑制。
+    # 决定出边参数（step/weight/target）：PV 快强、SST 慢调制、VIP 去抑制。
+    inh_subtype: str = "pv"
 
     def reset_state(self):
         self.membrane = 0.0
@@ -377,7 +381,8 @@ class SNN:
 
     def add_neuron(self, neuron_id: int, ntype: NeuronType = NeuronType.EXCITATORY,
                    threshold: float = 1.0, decay: float = 0.95,
-                   registered_at: Optional[int] = None) -> Neuron:
+                   registered_at: Optional[int] = None,
+                   inh_subtype: str = "pv") -> Neuron:
         """添加一个神经元(结构可塑:增加)
 
         registered_at: 注册时间步（考察期判定）。默认用当前 time，
@@ -393,6 +398,7 @@ class SNN:
         n.neuron_type = ntype
         n.threshold = threshold
         n.decay = decay
+        n.inh_subtype = inh_subtype
         self._registered_at[neuron_id] = self.time if registered_at is None \
             else registered_at
         return n
@@ -2280,6 +2286,7 @@ class SNN:
                 "disclosure_label": n.disclosure_label,
                 "disclosure_evidence": n.disclosure_evidence,
                 "share_priority": n.share_priority,
+                "inh_subtype": n.inh_subtype,
             })
         edges = []
         for src in self.out_edges:
@@ -2490,6 +2497,7 @@ class SNN:
                 n.disclosure_label = nd.get("disclosure_label", "")
                 n.disclosure_evidence = float(nd.get("disclosure_evidence", 0.0))
                 n.share_priority = float(nd.get("share_priority", 0.0))
+                n.inh_subtype = nd.get("inh_subtype", "pv")
             else:
                 n = Neuron(id=nid)
                 n.neuron_type = NeuronType(nd.get("type", "exc"))

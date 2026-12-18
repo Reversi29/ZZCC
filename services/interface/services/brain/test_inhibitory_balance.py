@@ -510,3 +510,87 @@ class TestPerceptionDrivenRefill:
         self._activate(n, rate=0.0)  # 活动低
         created = dev._refill_inhibitory(budget=2, time=n.time)
         assert created >= 1, "结构欠抑制必须补（不受活动门控）"
+
+class TestInhibitoryDifferentiation:
+    """抑制分化（设计项第 4 点）：PV 快 / SST 慢 / VIP 去抑制。
+
+    生物脑皮质 GABA 能中间神经元三种主要亚型：
+    - PV（小清蛋白）：快速放电（FS），局部强抑制，靶向兴奋胞体
+    - SST（生长抑素）：慢速、调制性，靶向树突
+    - VIP（血管活性肠肽）：靶向其他抑制神经元 = 去抑制（抑制抑制，释放兴奋）
+
+    实现：抑制神经元加 inh_subtype 属性，按比例分配，影响出边参数：
+    - PV: step=1, w=-0.3（快、强）
+    - SST: step=3, w=-0.2（慢、调制）
+    - VIP: step=1, w=-0.15, 目标选其他抑制（去抑制）
+    """
+
+    def _dev(self):
+        n = SNN.create_default()
+        dev = DevelopmentDriver(n)
+        dev.stage = "differentiated"
+        dev.proliferate(n=30, time=0, pressure=0.0)
+        return dev
+
+    def _make_inhib(self, dev, nid, subtype="pv"):
+        """造一个指定亚型的抑制神经元（走 add_neuron + 接线）。"""
+        from services.brain.snn import NeuronType
+        n = dev.snn
+        n.add_neuron(nid, NeuronType.INHIBITORY, threshold=1.0)
+        n.neurons[nid].inh_subtype = subtype
+        dev._connect_inhibitory_outputs(nid)
+        return n.neurons[nid]
+
+    def test_subtype_default_pv(self):
+        """默认亚型为 PV（快速）。"""
+        dev = self._dev()
+        n = self._make_inhib(dev, 3100, "pv")
+        assert n.inh_subtype == "pv"
+
+    def test_subtype_assignable(self):
+        """亚型可赋值（sst/vip）。"""
+        dev = self._dev()
+        for sub in ("pv", "sst", "vip"):
+            n = self._make_inhib(dev, 3100 + hash(sub) % 10, sub)
+            assert n.inh_subtype == sub
+
+    def test_pv_fast_strong(self):
+        """PV 出边 step=1、权重 -0.3（快强）。"""
+        dev = self._dev()
+        nid = 3200
+        self._make_inhib(dev, nid, "pv")
+        out = dev.snn.out_edges.get(nid, {})
+        assert out, "PV 应有出边"
+        for _, c in out.items():
+            assert c.step == 1, f"PV step 应=1: {c.step}"
+            assert abs(c.weight) >= 0.25, f"PV 权重应强: {c.weight}"
+
+    def test_sst_slow_modulatory(self):
+        """SST 出边 step>1、权重较缓（慢调制）。"""
+        dev = self._dev()
+        nid = 3201
+        self._make_inhib(dev, nid, "sst")
+        out = dev.snn.out_edges.get(nid, {})
+        assert out, "SST 应有出边"
+        slow = [c for _, c in out.items() if c.step > 1]
+        assert slow, f"SST 应有慢边（step>1）: {[c.step for _,c in out.items()]}"
+        for _, c in out.items():
+            assert abs(c.weight) < 0.25, f"SST 权重应缓: {c.weight}"
+
+    def test_vip_disinhibits_other_inhib(self):
+        """VIP 目标选其他抑制神经元（去抑制）。"""
+        dev = self._dev()
+        # 先造一个 PV 抑制
+        self._make_inhib(dev, 3300, "pv")
+        # 再造 VIP
+        nid = 3301
+        self._make_inhib(dev, nid, "vip")
+        out = dev.snn.out_edges.get(nid, {})
+        assert out, "VIP 应有出边"
+        # VIP 出边应至少有一条指向其他抑制神经元
+        inh_targets = [
+            t for t, c in out.items()
+            if getattr(dev.snn.neurons[t], "neuron_type", None) is not None
+            and getattr(dev.snn.neurons[t], "neuron_type", None).value == "inh"
+        ]
+        assert inh_targets, f"VIP 应连向其他抑制: {list(out.keys())}"

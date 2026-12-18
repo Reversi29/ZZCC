@@ -94,6 +94,22 @@ _INH_IN_CONNECT = 3                         # 每个抑制神经元的入边数�
 _INH_IN_WEIGHT = 1.2                        # 入边权重（与核心区 28-31 一致，>阈值 1.0 可激活）
 _INH_LOCAL_WINDOW = 1200                    # 局部窗口：ID 距离在此范围内的兴奋才算「同簇」
 
+# ── 抑制分化（设计项第 4 点）──
+# 生物脑皮质 GABA 能中间神经元亚型比例（近似）：PV 60% / SST 30% / VIP 10%
+# PV（小清蛋白）：快速放电 FS，局部强抑制（step=1, w=-0.3）
+# SST（生长抑素）：慢速调制性（step=3, w=-0.2）
+# VIP（血管活性肠肽）：去抑制（抑制其他抑制神经元，w=-0.15）
+_INH_SUBTYPE_PROPORTION = [
+    ("pv", 0.60),    # 快速、强局部抑制
+    ("sst", 0.30),   # 慢速、调制性
+    ("vip", 0.10),   # 去抑制
+]
+_INH_SUBTYPE_PARAMS = {
+    "pv":  {"step": 1, "weight": -0.30},
+    "sst": {"step": 3, "weight": -0.20},
+    "vip": {"step": 1, "weight": -0.15},
+}
+
 # 发育参数（默认保守，不突然改变行为）
 _DEFAULT_PARAMS = {
     "proliferate_size": 20,        # 每轮增殖神经元数
@@ -521,7 +537,8 @@ class DevelopmentDriver:
         max_id = max((x.id for x in self.snn.neurons), default=0)
         for _ in range(budget):
             nid = max_id + 1 + created
-            self.snn.add_neuron(nid, NeuronType.INHIBITORY, threshold=1.0)
+            self.snn.add_neuron(nid, NeuronType.INHIBITORY, threshold=1.0,
+                                inh_subtype=self._pick_inh_subtype())
             self.snn._recycled.discard(nid)
             self._proliferated_ids.add(nid)
             self._connect_inhibitory_outputs(nid)
@@ -675,7 +692,8 @@ class DevelopmentDriver:
         for idx, nid in enumerate(candidates[:n]):
             is_inhib = self._inh_debt >= 1.0
             if is_inhib:
-                self.snn.add_neuron(nid, NeuronType.INHIBITORY, threshold=1.0)
+                self.snn.add_neuron(nid, NeuronType.INHIBITORY, threshold=1.0,
+                                   inh_subtype=self._pick_inh_subtype())
                 self.snn._recycled.discard(nid)
                 self._proliferated_ids.add(nid)
                 created += 1
@@ -703,6 +721,20 @@ class DevelopmentDriver:
             self._last_proliferate_time = time
             logger.info(f"development: proliferated {created} neurons (total {self._stats['proliferated']})")
         return created
+
+    def _pick_inh_subtype(self) -> str:
+        """按生物脑亚型比例分配抑制亚型（PV 60% / SST 30% / VIP 10%）。
+
+        亚型决定出边参数（step/weight/target）：PV 快强、SST 慢调制、
+        VIP 去抑制（抑制其他抑制）。比例近似皮质中间神经元分布。
+        """
+        r = random.random()
+        acc = 0.0
+        for sub, prop in _INH_SUBTYPE_PROPORTION:
+            acc += prop
+            if r < acc:
+                return sub
+        return _INH_SUBTYPE_PROPORTION[-1][0]
 
     def _connect_inhibitory_outputs(self, inh_id: int) -> int:
         """给新增抑制神经元接完整侧抑制回路（入边 + 出边，均局部化）。
@@ -748,13 +780,33 @@ class DevelopmentDriver:
         # 按 ID 距离升序：最近的优先（真正的局部）
         local_exc.sort(key=lambda nid: abs(nid - inh_id))
         connected = 0
-        # 入边：同簇兴奋 → 抑制（使抑制能被激活）
+        # 入边：同簇兴奋 → 抑制（使抑制能被激活）——所有亚型共用
         for src in local_exc[:_INH_IN_CONNECT]:
             if self.snn.connect(src, inh_id, weight=_INH_IN_WEIGHT, step=1):
                 connected += 1
-        # 出边：抑制 → 同簇兴奋（抑制回环）
+        # 出边：按亚型分配参数（抑制分化）
+        sub = getattr(self.snn.neurons[inh_id], "inh_subtype", "pv")
+        params = _INH_SUBTYPE_PARAMS.get(sub, _INH_SUBTYPE_PARAMS["pv"])
+        # VIP 去抑制：目标选其他抑制神经元（抑制抑制 = 释放兴奋）
+        if sub == "vip":
+            local_inh = [
+                x.id for x in self.snn.neurons
+                if x.id != inh_id
+                and _type_val(x) in ("inh", "INHIBITORY")
+                and abs(x.id - inh_id) <= _INH_LOCAL_WINDOW
+            ]
+            if local_inh:
+                local_inh.sort(key=lambda nid: abs(nid - inh_id))
+                for tgt in local_inh[:_INH_OUT_CONNECT]:
+                    if self.snn.connect(inh_id, tgt, weight=params["weight"],
+                                        step=params["step"]):
+                        connected += 1
+                return connected
+            # 无其他抑制可去抑制：回退到抑制同簇兴奋（保底）
+        # PV / SST / VIP 回退：抑制同簇兴奋
         for tgt in local_exc[:_INH_OUT_CONNECT]:
-            if self.snn.connect(inh_id, tgt, weight=_INH_WEIGHT, step=1):
+            if self.snn.connect(inh_id, tgt, weight=params["weight"],
+                                step=params["step"]):
                 connected += 1
         return connected
 
