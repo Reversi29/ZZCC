@@ -437,3 +437,76 @@ class TestBidirectionalSteadyState:
         n.add_neuron(3000, NeuronType.INHIBITORY, threshold=1.0)
         assert n._registered_at.get(3000) == 500, \
             f"add_neuron 未写注册时间: {n._registered_at.get(3000)}"
+
+class TestPerceptionDrivenRefill:
+    """感知驱动（设计项第 3 点）：从"计数"升级为"网络活动稳态"。
+
+    双通道设计：
+    - 结构通道（保底）：比例失衡必补，不受活动门控（结构安全）
+    - 活动通道（感知）：比例达标但网络过兴奋 → 额外补（稳态调节）
+      比例达标且活动低 → 不补（无谓膨胀）
+
+    生物脑依据：抑制是"活动稳态"机制，不是固定比例——
+    皮层兴奋/抑制平衡随活动水平动态调节。
+    """
+
+    def _dev(self):
+        n = SNN.create_default()
+        dev = DevelopmentDriver(n)
+        dev.stage = "differentiated"
+        # create_default 只有 0-39（核心区，_network_activity 不计入），
+        # 先增殖到动态区（40+），活动度量才有对象。
+        dev.proliferate(n=30, time=0, pressure=0.0)
+        return dev
+
+    def _activate(self, n, rate=0.6, window=20):
+        """模拟网络近期活动：rate 比例的神经元在窗口内放电。"""
+        t = n.time
+        neurons = [x.id for x in n.neurons if 40 <= x.id]
+        n._fire_history.clear()
+        for i, nid in enumerate(neurons):
+            for k in range(int(window * rate)):
+                n._fire_history[nid].append(t - k)
+
+    def test_network_activity_reflects_state(self):
+        """活动度量：空闲→低，大量放电→高。"""
+        dev = self._dev()
+        self._activate(dev.snn, rate=0.0)
+        idle = dev._network_activity()
+        self._activate(dev.snn, rate=0.8)
+        active = dev._network_activity()
+        assert active > idle, f"活跃应高于空闲: {active} vs {idle}"
+        assert 0.0 <= active <= 1.0
+
+    def test_high_activity_refills_even_when_balanced(self):
+        """活动通道：比例达标但过兴奋 → 仍补抑制（稳态调节）。"""
+        dev = self._dev()
+        n = dev.snn
+        # 造结构达标（欠额 0），但活动高
+        n.add_neuron(3001, NeuronType.INHIBITORY, threshold=1.0)
+        n.add_neuron(3002, NeuronType.INHIBITORY, threshold=1.0)
+        dev._rehab_count = 0
+        # 强制结构达标：debt=0
+        dev._inh_debt = 0.0
+        self._activate(n, rate=0.8)
+        created = dev._refill_inhibitory(budget=2, time=n.time)
+        assert created >= 1, f"过兴奋应补抑制: created={created}"
+
+    def test_low_activity_no_refill_when_balanced(self):
+        """活动低 + 结构达标 → 不补（无谓膨胀）。"""
+        dev = self._dev()
+        n = dev.snn
+        dev._inh_debt = 0.0
+        self._activate(n, rate=0.05)
+        created = dev._refill_inhibitory(budget=2, time=n.time)
+        assert created == 0, f"活动低且达标不应补: created={created}"
+
+    def test_structural_channel_not_gated_by_activity(self):
+        """结构通道保底：欠抑制严重时即使活动低也必补（结构安全优先）。"""
+        dev = self._dev()
+        n = dev.snn
+        # 欠抑制（debt 满）
+        dev._inh_debt = 1.0
+        self._activate(n, rate=0.0)  # 活动低
+        created = dev._refill_inhibitory(budget=2, time=n.time)
+        assert created >= 1, "结构欠抑制必须补（不受活动门控）"

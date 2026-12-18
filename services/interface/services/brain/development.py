@@ -109,6 +109,7 @@ _DEFAULT_PARAMS = {
     "cluster_hop": 3,              # 分簇 BFS 跳数
     "weak_guide": 0.3,             # 弱引导强度（0=纯随机, 1=强先验引导）
     "lateral_inhibition": 0.15,    # 侧向抑制强度
+    "_activity_refill_threshold": 0.5,  # 感知驱动：活动度超过此值视为过兴奋，补抑制
     "synapse_prune_every": 50,     # 突触修剪间隔（时间步）
     "min_cluster_size": 4,         # 最小功能簇大小
     "max_dev_edges": 120,          # 发育区最大内部边（防过度生长，667 边前科）
@@ -459,6 +460,37 @@ class DevelopmentDriver:
                 f"(added inhibitory inputs for activation)")
         return repaired
 
+    def _network_activity(self) -> float:
+        """网络近期活动度（感知驱动，0~1）。
+
+        聚合所有神经元 `_fire_history` 在活动窗口内的放电，
+        归一化到 0~1（每节点窗口内平均放电次数 / 窗口大小）。
+        复用 `_region_activity` 范式，但覆盖全网络（非单簇）。
+
+        Returns:
+            0.0（完全静默）~ 1.0（窗口内每节点都高频率放电）
+        """
+        snn = self.snn
+        window = getattr(snn, "homeostatic_activity_window", None) or 20
+        t = getattr(snn, "time", 0)
+        hist = getattr(snn, "_fire_history", None)
+        if not hist or not snn.neurons:
+            return 0.0
+        total_fires = 0
+        active_neurons = 0
+        for x in snn.neurons:
+            if x.id < _DEV_START:
+                continue  # 核心区不计入（结构固定，活动稳态看发育区）
+            h = hist.get(x.id, [])
+            cnt = sum(1 for ft in h if ft >= t - window)
+            total_fires += cnt
+            if cnt > 0:
+                active_neurons += 1
+        if active_neurons == 0:
+            return 0.0
+        avg = total_fires / max(1, active_neurons)
+        return min(1.0, avg / max(1, window))
+
     def _refill_inhibitory(self, budget: int, time: int = 0) -> int:
         """欠抑制时独立补抑制神经元（不占增殖额度）。
 
@@ -467,11 +499,22 @@ class DevelopmentDriver:
         （生产实测 exc=2682/inh=4，目标 8:1 需 335 抑制，缺 331）。
         抑制补种是修复失衡而非扩容，不应被额度卡死。
 
+        感知驱动（设计项第 3 点，双通道）：
+        - 结构通道（保底）：_inh_debt >= 1.0（比例失衡）→ 必补，
+          不受活动门控（结构安全优先）。
+        - 活动通道（感知）：比例达标但网络过兴奋 → 额外补。
+          过兴奋判据：_network_activity() > _activity_refill_threshold。
+          活动低 + 达标 → 不补（无谓膨胀）。
+
         新抑制神经元分配到扩展区之后的空闲 ID（不复用已用 ID，
         避免污染专用槽），并接抑制性出边连向附近兴奋神经元。
         返回实际补充的抑制神经元数。
         """
-        if self._inh_debt < 1.0:
+        activity = self._network_activity()
+        # 双通道：结构欠抑制（保底）或 过兴奋（感知）才补
+        structural_gap = self._inh_debt >= 1.0
+        overexcited = activity > self.p.get("_activity_refill_threshold", 0.5)
+        if not structural_gap and not overexcited:
             return 0
         created = 0
         # 从已有最大 ID 之后分配新 ID（避开专用槽与已用区）
