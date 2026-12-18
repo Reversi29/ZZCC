@@ -407,7 +407,37 @@ def _expression_pause_nid(name: str) -> Optional[int]:
     return None
 
 
+# ── 感觉-效应共享表征：概念 → 表达槽先验映射（语用学有依据）──
+# 生物脑感知-运动连续体：感知和动作共用表征空间。
+# 看到危险自然倾向紧迫表达（高音/短停/语音），感知即倾向行动。
+# 这是**可学习的先验**——初始用语言语用学依据，长期经训练修正。
+# 键：概念名 → (tone, pause, mode, strength)
+# tone: yinping(阴平)/yangping(阳平)/shang(上声)/qu(去声)
+# pause: short(词界短停)/long(句界长停)
+# mode: text/voice/both/silent
+_CONCEPT_TO_EXPRESSION: Dict[str, Dict[str, Any]] = {
+    # 威胁类：紧迫——高音（阳平/去声上升）+ 短停 + 语音
+    "danger": {"tone": "yangping", "pause": "short", "mode": "voice", "w": 0.85},
+    "threat": {"tone": "qu", "pause": "short", "mode": "voice", "w": 0.85},
+    "urgency": {"tone": "yangping", "pause": "short", "mode": "both", "w": 0.75},
+    "motion_high": {"tone": "qu", "pause": "short", "mode": "both", "w": 0.6},
+    # 舒缓类：低音（阴平平）+ 长停（句界）
+    "approval": {"tone": "yinping", "pause": "long", "mode": "both", "w": 0.8},
+    "comfort": {"tone": "yinping", "pause": "long", "mode": "both", "w": 0.75},
+    "familiarity": {"tone": "yinping", "pause": "long", "mode": "both", "w": 0.6},
+    # 中性愉悦：平调
+    "apple": {"tone": "yinping", "pause": "long", "mode": "both", "w": 0.5},
+}
+
+# 概念优先级（冲突时高优先胜）：威胁 > 舒缓 > 中性
+_CONCEPT_EXPR_PRIORITY = ("danger", "threat", "urgency", "motion_high",
+                          "approval", "comfort", "familiarity", "apple")
+
+
+
 def _is_expression_pause_zone(nid: int) -> bool:
+    """判断 nid 是否在表达侧停顿槽区（2956-2957）。"""
+    return _EXPR_PAUSE_BASE <= nid < _EXPR_PAUSE_BASE + len(_EXPR_PAUSE_ORDER)
     """是否表达侧停顿槽区（2956-2957）。"""
     return _EXPR_PAUSE_BASE <= nid < _EXPR_PAUSE_BASE + 2
 
@@ -750,6 +780,8 @@ class SNNRegion:
         同类型信号可通过 payload 特征区分(如 approval_pending 小额→flag / 大额→escalate)。
         """
         neurons: List[int] = []
+        # 感觉-效应共享表征：收集本信号激活的概念（用于概念→表达映射）
+        self._active_concepts: Dict[str, float] = {}
         # 帧级时序注入重置：每信号开始清空，仅当本信号含 MFCC 帧序列时
         # 由 audio_mfcc 分支重新填充（避免上次推理的时序权重泄漏到本次）。
         self._last_timbre_temporal = None
@@ -761,6 +793,8 @@ class SNNRegion:
         self._last_acoustic_temporal = None
         # 视觉扫视时序（2026-12-18，时空认知第一层）
         self._last_visual_temporal = None
+        # 感觉-效应共享表征：概念→表达槽偏置（每信号重置）
+        self._last_expression_binding = None
         sig_type = (signal.type or "").lower()
         nid = _SIGNAL_TO_NEURON.get(sig_type)
         if nid is not None:
@@ -1064,6 +1098,23 @@ class SNNRegion:
                     cnid = self._ensure_concept_channel(cname)
                     if cnid is not None and cnid not in neurons:
                         neurons.append(cnid)
+        except Exception:
+            pass
+
+        # ── 感觉-效应共享表征（2026-12-18，感知-运动连续体）──
+        # 生物脑：感知和动作共用表征空间。看到 danger 自然倾向紧迫
+        # 表达（高音/短停/语音），感知即倾向行动。
+        # 从 _concept_vector（v2 注入）推导概念，映射到表达槽偏置。
+        try:
+            cv = (payload or {}).get("_concept_vector")
+            if isinstance(cv, dict) and cv:
+                # 概念强度（过滤噪声，>0.05）
+                active = {k: float(v or 0.0) for k, v in cv.items()
+                          if isinstance(k, str) and float(v or 0.0) > 0.05}
+                expr = self._concept_to_expression(active)
+                if expr:
+                    # 表达槽偏置存下（供推理读表达槽放电）
+                    self._last_expression_binding = expr
         except Exception:
             pass
 
@@ -1554,7 +1605,12 @@ class SNNRegion:
                 if window_fires and slot in window_fires and window_fires[slot] > 0:
                     fired_modes.append(mode)
             if not fired_modes:
-                # 未学会表达方式 → 默认 both（发育式：先探索，不急于收敛）
+                # 未学会表达方式 → 感觉-效应共享表征兜底：
+                # 感知 danger 等概念时倾向用共享先验 mode（如 voice）。
+                # 无 binding 才默认 both（发育式：先探索，不急于收敛）。
+                binding = getattr(self, "_last_expression_binding", None)
+                if binding and binding.get("mode") in _EXPR_MODE_ORDER:
+                    return binding["mode"]
                 return "both"
             # 多个模式放电 → 竞争强度排序（按放电次数多的优先，稳定）
             if len(fired_modes) > 1:
@@ -1572,6 +1628,40 @@ class SNNRegion:
         except Exception as e:
             logger.warning(f"snn_region: decide_expression_mode failed: {e}")
             return "both"
+
+    def _concept_to_expression(self, concepts: Dict[str, float]) -> Dict[str, Any]:
+        """感觉-效应共享表征：概念 → 表达槽先验映射。
+
+        生物脑感知-运动连续体：感知和动作共用表征空间。
+        看到 danger 自然倾向紧迫表达（高音/短停/语音），感知即倾向行动。
+
+        这是**可学习的先验**——初始用语言语用学依据，长期经训练修正。
+        多概念冲突时按优先级（威胁 > 舒缓 > 中性）选择，非简单取强度。
+
+        Args:
+            concepts: 激活概念 {name: 强度 0~1}
+
+        Returns:
+            表达绑定 {tone, pause, mode, w}，空表示无映射
+        """
+        if not concepts:
+            return {}
+        best: Dict[str, Any] = {}
+        best_pri = len(_CONCEPT_EXPR_PRIORITY) + 1
+        best_w = 0.0
+        for cname, strength in concepts.items():
+            m = _CONCEPT_TO_EXPRESSION.get(cname)
+            if not m:
+                continue
+            # 优先级小者胜（列表索引小=高优先）；同优先比强度
+            pri = _CONCEPT_EXPR_PRIORITY.index(cname) if cname in _CONCEPT_EXPR_PRIORITY else len(_CONCEPT_EXPR_PRIORITY)
+            eff_w = m["w"] * max(0.0, min(1.0, strength))
+            if pri < best_pri or (pri == best_pri and eff_w > best_w):
+                best_pri = pri
+                best_w = eff_w
+                best = {"tone": m["tone"], "pause": m["pause"],
+                        "mode": m["mode"], "w": eff_w}
+        return best
 
     def _acoustic_profile_from_fires(
         self, window_fires: Optional[Dict[int, int]] = None,
@@ -1594,7 +1684,9 @@ class SNNRegion:
             无放电证据时返回 None（回退规则表）。
         """
         try:
-            if not window_fires and not outputs:
+            # 感觉-效应共享表征兜底：无放电但概念→表达有绑定（感知即倾向表达）
+            _binding = getattr(self, "_last_expression_binding", None)
+            if not window_fires and not outputs and not _binding:
                 return None
             # 合并窗口+瞬时放电（窗口优先，瞬时兜底）
             fires: Dict[int, int] = {}
@@ -1605,6 +1697,23 @@ class SNNRegion:
                     if v:
                         fires[nid] = fires.get(nid, 0) + 1
             if not fires:
+                # 感觉-效应共享表征兜底：SNN 未学会放电表达槽时，
+                # 用概念→表达先验映射（感知即倾向表达）。
+                binding = getattr(self, "_last_expression_binding", None)
+                if binding:
+                    _tone = binding.get("tone", "yinping")
+                    f0r = _EXPR_TONE_F0.get(_tone, (200.0, 200.0))
+                    _pause = binding.get("pause", "short")
+                    return {
+                        "f0_base": round((f0r[0] + f0r[1]) / 2.0, 1),
+                        "f0_range": (round(f0r[0], 1), round(f0r[1], 1)),
+                        "timbre": None,
+                        "timbre_rate": 0.0,
+                        "rate": round(binding.get("w", 0.7) * 0.5 + 0.8, 2),
+                        "gap_ms": float(_EXPR_PAUSE_MS.get(_pause, _EXPR_PAUSE_DEFAULT_MS)),
+                        "pause_rate": round(binding.get("w", 0.7), 2),
+                        "shared_rep": True,
+                    }
                 return None
 
             # 音色槽：优先**表达侧**（2948-2955，SNN 自己选音色），
@@ -1697,6 +1806,7 @@ class SNNRegion:
                 "rate": round(rate, 2),
                 "gap_ms": round(pause_ms, 1),
                 "pause_rate": round(pause_rate, 2),
+                "shared_rep": False,
             }
         except Exception as e:
             logger.debug(f"snn_region: acoustic profile failed: {e}")
