@@ -1771,6 +1771,22 @@ class CognitiveCoder:
         early_binding = self._early_bind(visual=visual, audio=audio)
         if early_binding:
             modal_concepts["binding"] = early_binding
+        # ── 跨模态预测编码闭环（预测→比较→修正）──
+        # 生物脑预测处理：视觉预测音频、音频预测视觉。
+        # 每次 encode 都 observe（在线学习修正预测器），
+        # 预测不中→ mismatch（需注意）、预测中→ expect（习惯化）。
+        # 与早期绑定（_early_bind，视觉暗红+警报→danger）区别：
+        # 绑定是特征组合，预测是时序规律（红视觉预测警报）。
+        if visual and audio:
+            try:
+                from services.brain.prediction_engine import prediction_engine
+                prediction_engine.observe(visual=visual, audio=audio)
+                for pc in prediction_engine.check(visual=visual, audio=audio):
+                    early_binding[pc] = early_binding.get(pc, 0.7)
+                if early_binding:
+                    modal_concepts["binding"] = early_binding
+            except Exception:
+                pass
         # Phase 3 跨感官串行绑定：时序权重。
         # 先激活模态（timestep 小）作为"引导"：同概念跨模态时先激活者贡献更高
         # （通感绑定——视觉先看到红色，再听到警报，绑定为 danger 时视觉主导）。
