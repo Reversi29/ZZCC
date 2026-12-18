@@ -1028,6 +1028,29 @@ class SNNRegion:
         except Exception:
             pass
 
+        # ── 视觉运动感知（2026-12-18，对标 MT/V5）──
+        # payload._visual_motion 由 reasoning_v2 注入（扫视路径差分）。
+        # 运动强度 → 概念通道激活：motion_high（强运动）/ motion_low（弱）。
+        try:
+            payload = signal.payload or {}
+            mv = payload.get("_visual_motion")
+            if mv and isinstance(mv, dict):
+                # 内容变化强度：亮度/边缘/色差（不含 flow——
+                # flow 是扫视几何属性，静止图也恒定，不是时间运动）。
+                # 诚实边界：真正的视觉运动需视频同位置多帧差分，
+                # 扫视差分是空间内容差异的近似（对标 MT/V5 的部分能力）。
+                strength = (
+                    float(mv.get("lum_change") or 0.0)
+                    + float(mv.get("edge_change") or 0.0)
+                    + float(mv.get("color_shift") or 0.0)
+                )
+                concept = "motion_high" if strength >= 0.15 else "motion_low"
+                cnid = self._ensure_concept_channel(concept)
+                if cnid is not None and cnid not in neurons:
+                    neurons.append(cnid)
+        except Exception:
+            pass
+
         return neurons or [10]  # 默认 noise
 
     def _has_etymology(self) -> bool:

@@ -130,10 +130,16 @@ def _inject_active_vision_temporal(
     try:
         result = perceiver.scan_image(image_path, n_windows=n_windows)
         temporal = _scan_temporal_from_path(result.get("path") or [])
+        # 视觉运动检测（2026-12-18，对标 MT/V5）：
+        # 扫视路径逐窗口差分 → 运动特征（flow/lum/edge/color）。
+        # 注入 payload._visual_motion，SNN 感知「图像在动」。
+        from services.brain.motion_features import motion_from_scan_path
+        motion = motion_from_scan_path(result.get("path") or [])
         return {
             "fused_concepts": result.get("fused_concepts") or {},
             "dominant_concept": result.get("dominant_concept"),
             "temporal": temporal,
+            "motion": motion,
         }
     except Exception:
         return {}
@@ -258,6 +264,12 @@ class ReasoningEngineV2:
                     signal.payload = dict(signal.payload or {})
                     signal.payload["_visual_scan_temporal"] = temporal
                     self._stats["visual_temporal_calls"] = self._stats.get("visual_temporal_calls", 0) + 1
+                # 视觉运动（2026-12-18，对标 MT/V5）：运动特征 → payload
+                # 供主 SNN _encode_signal 感知「图像在动」→ 运动概念激活
+                motion = active_vis.get("motion") or {}
+                if motion:
+                    signal.payload = dict(signal.payload or {})
+                    signal.payload["_visual_motion"] = motion
         self._stats["concept_calls"] += 1
         concept_input = self.cognitive_coder.to_sentience_input(concept_vector)
 
