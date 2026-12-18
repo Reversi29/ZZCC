@@ -64,6 +64,81 @@ def _inject_active_vision(
         return {}
 
 
+def _scan_temporal_from_path(path: Optional[List[Dict[str, Any]]]) -> List[Dict[str, float]]:
+    """扫视路径 → 帧级时序（SNN 时空认知第一层：视觉时序化）。
+
+    缺口：scan_image 返回 path（逐窗口 {window, features, concepts, saliency}），
+    但旧逻辑只取 fused_concepts——SNN 感知到「看到苹果」但感知不到
+    「先看苹果再看香蕉」的扫视顺序。
+
+    展开：每个扫视窗口 → 一个时间步，概念强度按 saliency 加权。
+    输出帧 key 用概念名（由 snn_region 注入时映射为概念通道 nid），
+    与音频的 nid 时序（_last_acoustic_temporal）同形，可统一进 temporal_weights。
+
+    Args:
+        path: 扫视窗口序列（有序）
+
+    Returns:
+        帧序列 [{概念名: 强度}, ...]，每步对应一个扫视窗口
+    """
+    if not path:
+        return []
+    frames: List[Dict[str, float]] = []
+    for wp in path:
+        if not isinstance(wp, dict):
+            continue
+        concepts = wp.get("concepts") or {}
+        if not isinstance(concepts, dict):
+            concepts = {}
+        saliency = float(wp.get("saliency") or 0.0)
+        # saliency 加权：高显著性窗口权重大（0.5 下限保底，防低显著性被清零）
+        weight = max(0.5, saliency)
+        frame: Dict[str, float] = {}
+        for name, strength in concepts.items():
+            if not name:
+                continue
+            v = float(strength or 0.0)
+            if v <= 0.05:
+                continue
+            frame[str(name)] = v * weight
+        frames.append(frame)
+    return frames
+
+
+def _inject_active_vision_temporal(
+    visual_feat: Optional[Dict[str, float]],
+    perceiver: Any,
+    image_path: Optional[str],
+    n_windows: Optional[int] = None,
+) -> Dict[str, Any]:
+    """主动视觉时序注入：返回融合概念 + 扫视路径时序。
+
+    与 _inject_active_vision 的区别：保留扫视路径（path）展开的帧级时序，
+    让 SNN 感知扫视顺序（先看什么、再看到什么），而非只看到融合结果。
+
+    Returns:
+        {fused_concepts, dominant_concept, temporal}；未触发/失败 → {}
+    """
+    if not image_path:
+        return {}
+    try:
+        import os
+        if not os.path.exists(image_path):
+            return {}
+    except Exception:
+        return {}
+    try:
+        result = perceiver.scan_image(image_path, n_windows=n_windows)
+        temporal = _scan_temporal_from_path(result.get("path") or [])
+        return {
+            "fused_concepts": result.get("fused_concepts") or {},
+            "dominant_concept": result.get("dominant_concept"),
+            "temporal": temporal,
+        }
+    except Exception:
+        return {}
+
+
 class ReasoningEngineV2:
     """认知主流程：感知 → 感受 → 认知 → 决策。
 
@@ -165,16 +240,24 @@ class ReasoningEngineV2:
         # SaccadePerceiver.scan_image 此前定义了但生产无调用点。
         # 视觉从「全图被动统计」升级为「SNN 自主注意力」（多窗口扫视+融合）。
         # fused_concepts 作为独立证据叠加进概念向量（取高不覆盖被动）。
+        # 时序化（2026-12-18）：保留扫视路径逐窗口时序，注入 payload
+        # 供主 SNN 感知扫视顺序（时空认知第一层：视觉时序化）。
         image_path = payload.get("image_path") or payload.get("image") or payload.get("visual_path")
         if isinstance(image_path, str) and image_path:
-            active_vis = _inject_active_vision(
+            active_vis = _inject_active_vision_temporal(
                 visual_feat, self.cognitive_coder.perceiver, image_path)
             if active_vis:
-                for c, v in active_vis.items():
+                for c, v in active_vis.get("fused_concepts", {}).items():
                     if c not in concept_vector.concepts or concept_vector.concepts[c] < v:
                         concept_vector.concepts[c] = v
                     concept_vector.modality_sources.setdefault(c, []).append("active_vision")
                 self._stats["active_vision_calls"] = self._stats.get("active_vision_calls", 0) + 1
+                # 扫视路径时序 → payload 供主 SNN _encode_signal 读取
+                temporal = active_vis.get("temporal") or []
+                if temporal:
+                    signal.payload = dict(signal.payload or {})
+                    signal.payload["_visual_scan_temporal"] = temporal
+                    self._stats["visual_temporal_calls"] = self._stats.get("visual_temporal_calls", 0) + 1
         self._stats["concept_calls"] += 1
         concept_input = self.cognitive_coder.to_sentience_input(concept_vector)
 

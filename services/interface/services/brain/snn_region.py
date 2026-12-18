@@ -713,6 +713,31 @@ class SNNRegion:
 
     # ── 编码/解码 ────────────────────────────────────────────
 
+    def _merged_temporal(self) -> Optional[List[Dict[int, float]]]:
+        """合并声学时序（音色/F0/停顿）与视觉扫视时序为统一帧序列。
+
+        2026-12-18 时空认知：step_with_learning 只吃一个 temporal_weights，
+        两类时序在同一时间步合并（概念 nid 不重叠：声学用声调/音色/停顿槽，
+        视觉用概念通道槽 220+，无冲突）。帧长取两者最大值，短者补空帧。
+        """
+        audio = getattr(self, "_last_acoustic_temporal", None) \
+            or getattr(self, "_last_timbre_temporal", None) or []
+        visual = getattr(self, "_last_visual_temporal", None) or []
+        if not audio and not visual:
+            return None
+        n = max(len(audio), len(visual))
+        merged: List[Dict[int, float]] = []
+        for i in range(n):
+            step: Dict[int, float] = {}
+            if i < len(audio):
+                step.update(audio[i] or {})
+            if i < len(visual):
+                for nid, v in (visual[i] or {}).items():
+                    # 视觉概念强度取高（不覆盖声学同 nid，防冲突）
+                    step[nid] = max(step.get(nid, 0.0), v)
+            merged.append(step)
+        return merged
+
     def _encode_signal(self, signal: NeuralSignal) -> List[int]:
         """将 NeuralSignal 编码为 SNN 输入神经元列表(v2:含 payload 特征)。
 
@@ -734,6 +759,8 @@ class SNNRegion:
         self._last_pause_temporal = None
         # 音色+F0+停顿 合并后的统一声学时序（step_with_learning 只吃一个 temporal）
         self._last_acoustic_temporal = None
+        # 视觉扫视时序（2026-12-18，时空认知第一层）
+        self._last_visual_temporal = None
         sig_type = (signal.type or "").lower()
         nid = _SIGNAL_TO_NEURON.get(sig_type)
         if nid is not None:
@@ -904,6 +931,34 @@ class SNNRegion:
                     self._last_f0_temporal = None
                     self._last_pause_temporal = None
                     self._last_acoustic_temporal = None
+                    pass
+                # ── 视觉扫视时序（2026-12-18，时空认知第一层）──
+                # 扫视路径逐窗口概念序列 → 帧级时序注入，让 SNN 感知
+                # 「先看到什么、再看到什么」的扫视顺序（非单帧融合结果）。
+                # 概念名→概念通道 nid 映射；帧 key 统一为 nid（与音频同形）。
+                try:
+                    payload = signal.payload or {}
+                    vst = payload.get("_visual_scan_temporal")
+                    if vst and isinstance(vst, list):
+                        vis_frames: List[Dict[int, float]] = []
+                        for frame in vst:
+                            if not isinstance(frame, dict):
+                                continue
+                            step_nids: Dict[int, float] = {}
+                            for cname, strength in frame.items():
+                                if not isinstance(cname, str):
+                                    continue
+                                cnid = self._ensure_concept_channel(cname)
+                                if cnid is not None:
+                                    step_nids[cnid] = max(
+                                        step_nids.get(cnid, 0.0),
+                                        1.0 + float(strength or 0.0) * 2.0)
+                            vis_frames.append(step_nids)
+                        self._last_visual_temporal = vis_frames or None
+                    else:
+                        self._last_visual_temporal = None
+                except Exception:
+                    self._last_visual_temporal = None
                     pass
                 # ── 音素语义域统计学习(多模态共现) ──
                 # 音素共现 → 语音语义域（「听」维度）。与字形域平行：
@@ -3054,9 +3109,7 @@ class SNNRegion:
                 sustain_weights = {**sustain_weights, **tonic_weights}
             outputs, boundary_detected, window_fires, activity_trace = self.snn.step_with_learning(
                 input_neurons, strength, weights=cont_weights, sustain_weights=sustain_weights or None
-                , temporal_weights=getattr(
-                    self, "_last_acoustic_temporal",
-                    getattr(self, "_last_timbre_temporal", None))
+                , temporal_weights=self._merged_temporal()
             )
 
             # 活动流：最近一次推理的逐帧放电序列（供流式消费/反刍）
