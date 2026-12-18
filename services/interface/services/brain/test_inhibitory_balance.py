@@ -104,12 +104,7 @@ class TestProliferateInhibitory:
             assert n.out_edges.get(iid), f"抑制神经元 {iid} 无出边"
 
     def test_connect_inhibitory_targets_extension(self):
-        """新抑制应连向动态区/扩展区兴奋（局部抑制），非只核心 16-27。
-
-        bug：str(NeuronType.EXCITATORY)='NeuronType.EXCITATORY' 不匹配
-        ('EXCITATORY','exc') → targets 恒空 → 回退连核心隐藏层 16-27。
-        修复用 .value 比较后，应能连到 240+ 扩展区兴奋。
-        """
+        """新抑制出边应连动态区兴奋（>=40），非只核心 16-27。"""
         dev = self._dev()
         dev._proliferated_ids.clear()
         n = dev.snn
@@ -124,15 +119,96 @@ class TestProliferateInhibitory:
         # 应连动态区/扩展区兴奋（>=40），非只核心 16-27
         assert any(t >= _DEV_START for t in targets), \
             f"新抑制未连动态区/扩展区兴奋，仅连核心 {targets}"
-        # 扩展区兴奋 500 应有机会被选中（461 候选随机取 3，不强制）
-        # 用多次尝试统计：50 次里至少一次连到 500
-        hit = 0
-        for _ in range(50):
-            n.out_edges.get(inh_id, {}).clear()
-            dev._connect_inhibitory_outputs(inh_id)
-            if 500 in n.out_edges.get(inh_id, {}):
-                hit += 1
-        assert hit > 0, f"50 次尝试从未连到扩展区兴奋 500"
+
+    def test_refill_inhibitory_gets_inputs(self):
+        """补的抑制应有入边（能放电）——否则是死抑制，零抑制效果。
+
+        根因五：生产 331 个动态区抑制中 327 个无入边 → 永不放电 →
+        补了抑制但比例未真正改善（零抑制）。
+        抑制必须有入边才能被激活放电，放电才抑制下游。
+        """
+        dev = self._dev()
+        dev._proliferated_ids.clear()
+        n = dev.snn
+        # 让抑制补种有局部兴奋候选（扩展区 240+ 兴奋）
+        for eid in range(240, 260):
+            n.add_neuron(eid, NeuronType.EXCITATORY, threshold=1.0)
+        dev._inh_debt = 1.0
+        dev._stats["proliferated"] = dev._effective_max_proliferate() + 10
+        created = dev.proliferate(n=3)
+        assert created >= 1, "未补抑制"
+        inh_ids = self._dyn_inh(n)
+        assert inh_ids, "无新抑制"
+        for iid in inh_ids:
+            ins = list(n.in_edges.get(iid, {}).keys())
+            assert ins, f"抑制神经元 {iid} 无入边 → 永不放电（零抑制）"
+            assert iid in [x for x in inh_ids], "应连抑制的入边"
+            # 入边源应是兴奋神经元（侧抑制回路：兴奋→抑制）
+            exc_ins = [s for s in ins
+                       if self._type_val(n, s) in ("exc", "EXCITATORY")]
+            assert exc_ins, f"抑制 {iid} 入边无兴奋源（回路不闭合）"
+
+    def _type_val(self, n, nid):
+        """取神经元类型值（兼容枚举与字符串）。"""
+        t = getattr(n.neurons[nid], "neuron_type", None)
+        return t.value if hasattr(t, "value") else t
+
+    def test_lateral_inhibition_circuit(self):
+        """侧抑制回路闭合：兴奋→抑制→兴奋（同簇）。"""
+        dev = self._dev()
+        dev._proliferated_ids.clear()
+        n = dev.snn
+        inh_id = 510
+        n.add_neuron(inh_id, NeuronType.INHIBITORY, threshold=1.0)
+        # 造几个局部兴奋（ID 接近 510）
+        exc_ids = [505, 506, 507]
+        for eid in exc_ids:
+            n.add_neuron(eid, NeuronType.EXCITATORY, threshold=1.0)
+        dev._connect_inhibitory_outputs(inh_id)
+        ins = list(n.in_edges.get(inh_id, {}).keys())
+        outs = list(n.out_edges.get(inh_id, {}).keys())
+        assert ins and outs, f"侧抑制回路不完整: 入边 {ins} 出边 {outs}"
+        # 同簇：入边源与出边目标应在同一局部窗口（ID 接近）
+        all_targets = set(ins) | set(outs)
+        assert all(abs(t - inh_id) <= 1200 for t in all_targets), \
+            f"侧抑制不局部: {sorted(all_targets)}"
+        # 回路闭合：至少一个兴奋既是入边源又是出边目标（兴奋→抑制→同兴奋）
+        overlap = set(ins) & set(outs)
+        assert overlap, \
+            f"侧抑制回路未闭合（无共享兴奋）: 入边 {ins} 出边 {outs}"
+
+    def test_repair_dormant_inhibitory(self):
+        """死抑制修复：无入边的抑制应被接入边（能放电）。
+
+        根因五：生产 331 个动态区抑制中 327 个无入边 → 永不放电。
+        DevelopmentDriver 构造时 _repair_dormant_inhibitory 应修复。
+        """
+        n = SNN(num_neurons=300)
+        # 造动态区抑制（无入边，模拟死抑制）
+        n.add_neuron(100, NeuronType.INHIBITORY, threshold=1.0)
+        # 造局部兴奋
+        n.add_neuron(101, NeuronType.EXCITATORY, threshold=1.0)
+        n.add_neuron(102, NeuronType.EXCITATORY, threshold=1.0)
+        dev = DevelopmentDriver(n)
+        assert n.in_edges.get(100), "死抑制未修复（无入边，永不放电）"
+        # 入边源应是兴奋（侧抑制回路闭合）
+        ins = list(n.in_edges[100].keys())
+        assert any(
+            getattr(n.neurons[s], "neuron_type", None).value == "exc"
+            for s in ins if hasattr(getattr(n.neurons[s], "neuron_type", None), "value")
+        ), f"入边源非兴奋: {ins}"
+
+    def test_repair_dormant_idempotent(self):
+        """死抑制修复幂等：已有入边的抑制不重复接。"""
+        n = SNN(num_neurons=300)
+        n.add_neuron(100, NeuronType.INHIBITORY, threshold=1.0)
+        n.add_neuron(101, NeuronType.EXCITATORY, threshold=1.0)
+        dev = DevelopmentDriver(n)
+        before = len(n.in_edges.get(100, {}))
+        # 再次构造应幂等（不重复接入边）
+        dev2 = DevelopmentDriver(n)
+        after = len(n.in_edges.get(100, {}))
+        assert after == before, f"死抑制修复非幂等: {before} → {after}"
 
     def _dyn_inh(self, n):
         """动态区（>=40）的抑制神经元 ID 列表。"""

@@ -76,6 +76,13 @@ _EXTENSION_CAP = 200                        # 扩展区容量（240-439）
 _INH_RATIO = 8                              # 每 8 个兴奋补 1 个抑制（保守，先缓解失衡）
 _INH_WEIGHT = -0.3                          # 抑制性出边权重（与核心区一致）
 _INH_OUT_CONNECT = 3                        # 每个抑制神经元出边数（连向附近兴奋）
+# ── 局部侧抑制回路（2026-12-18 设计层面修复）──
+# 背景：新抑制只有出边无入边（生产 331 个抑制 327 个无入边）→ 永不放电 → 零抑制。
+# 抑制神经元必须有入边才能被激活放电，放电才抑制下游。侧抑制回路：
+#   兴奋簇 → 抑制（入边，w>阈值可激活）→ 同簇兴奋（出边，w<0 抑制）
+_INH_IN_CONNECT = 3                         # 每个抑制神经元的入边数（兴奋→抑制）
+_INH_IN_WEIGHT = 1.2                        # 入边权重（与核心区 28-31 一致，>阈值 1.0 可激活）
+_INH_LOCAL_WINDOW = 1200                    # 局部窗口：ID 距离在此范围内的兴奋才算「同簇」
 
 # 发育参数（默认保守，不突然改变行为）
 _DEFAULT_PARAMS = {
@@ -365,6 +372,44 @@ class DevelopmentDriver:
         # （_stats 不持久化，重启后归零；必须诚实反映物理节点数，
         #   否则 proliferated=0 < effective_max → 每次重启都重新增殖到上限）
         self._backfill_capacity()
+        # 死抑制修复：已有无入边的抑制神经元接入边（幂等）。
+        # 生产 331 个动态区抑制中 327 个无入边 → 永不放电 → 零抑制。
+        # 修复后这些抑制能被激活并抑制下游（真实生效而非数字好看）。
+        self._repair_dormant_inhibitory()
+
+    def _repair_dormant_inhibitory(self) -> int:
+        """给已有无入边的抑制神经元接侧抑制入边（幂等）。
+
+        根因五：新抑制只接出边无入边 → 永不放电 → 零抑制。
+        生产实测 331 个动态区/扩展区抑制中 327 个无入边。
+        此方法在加载/初始化时修复历史遗留的死抑制。
+
+        策略：每个无入边抑制，从其局部窗口内最近兴奋接入边
+        （w=_INH_IN_WEIGHT，能激活），并补出边（若出边也缺）。
+        幂等：已有入边的不动。
+
+        Returns:
+            修复的抑制神经元数
+        """
+        repaired = 0
+        for x in list(self.snn.neurons):
+            nt = getattr(x, "neuron_type", None)
+            tv = nt.value if hasattr(nt, "value") else nt
+            if tv not in ("inh", "INHIBITORY"):
+                continue
+            if x.id < 40:
+                continue  # 核心区抑制已由 _ensure_inhibitory_connected 处理
+            if self.snn.in_edges.get(x.id):
+                continue  # 已有入边，非死抑制
+            # 修复：接侧抑制回路（含入边+出边）
+            self._connect_inhibitory_outputs(x.id)
+            if self.snn.in_edges.get(x.id):
+                repaired += 1
+        if repaired:
+            logger.info(
+                f"development: repaired {repaired} dormant inhibitory neurons "
+                f"(added inhibitory inputs for activation)")
+        return repaired
 
     def _refill_inhibitory(self, budget: int, time: int = 0) -> int:
         """欠抑制时独立补抑制神经元（不占增殖额度）。
@@ -551,28 +596,59 @@ class DevelopmentDriver:
             logger.info(f"development: proliferated {created} neurons (total {self._stats['proliferated']})")
         return created
 
-    def _connect_inhibitory_outputs(self, inh_id: int):
-        """给新增抑制神经元接抑制性出边（连向附近兴奋神经元）。
+    def _connect_inhibitory_outputs(self, inh_id: int) -> int:
+        """给新增抑制神经元接完整侧抑制回路（入边 + 出边，均局部化）。
 
-        抑制判定按 neuron_type==INHIBITORY，出边权重 -0.3（经 abs 计抑制）。
-        目标选动态区/扩展区已有兴奋神经元（优先刚增殖的），形成局部抑制。
+        设计（生物脑侧抑制 / lateral inhibition）：
+            兴奋簇 → 抑制（入边，w=_INH_IN_WEIGHT 可激活）
+                    → 同簇兴奋（出边，w=_INH_WEIGHT 抑制）
+
+        为什么必须有入边：抑制神经元无入边则永不放电，出边再负也无意义
+        （生产实测 331 个动态区抑制中 327 个无入边 → 零抑制）。
+
+        为什么局部化：新抑制 ID 是网络最大值+1，「同簇」就是 ID 最接近的
+        兴奋（最近增殖的）。旧实现随机撒网→跨 4500 距离连核心 16-27，
+        不是局部抑制而是全局抑制（无竞争收敛结构）。
+
+        Args:
+            inh_id: 新抑制神经元 ID
+
+        Returns:
+            接的边数（入边 + 出边）
         """
-        # 候选目标：已有兴奋神经元（动态区 40+，或扩展区 240+）
-        targets = [
+        # 局部兴奋簇：ID 距离在 _INH_LOCAL_WINDOW 内的兴奋神经元
+        # （新抑制 ID 最大，窗口内即最近增殖的兴奋）
+        def _type_val(x):
+            t = getattr(x, "neuron_type", None)
+            return t.value if hasattr(t, "value") else t
+
+        local_exc = [
             x.id for x in self.snn.neurons
-            if x.id >= _DEV_START and x.id != inh_id
-            and (getattr(x, "neuron_type", None).value
-                 if hasattr(getattr(x, "neuron_type", None), "value")
-                 else getattr(x, "neuron_type", None)) in ("exc", "EXCITATORY", "inh_exc")
+            if x.id != inh_id
+            and _type_val(x) in ("exc", "EXCITATORY", "inh_exc")
+            and abs(x.id - inh_id) <= _INH_LOCAL_WINDOW
         ]
-        if not targets:
-            # 无现成兴奋，连向核心隐藏层（16-27）保底
-            targets = [h for h in range(16, 28) if h < self.snn.num_neurons]
-        if not targets:
-            return
-        random.shuffle(targets)
-        for tgt in targets[:_INH_OUT_CONNECT]:
-            self.snn.connect(inh_id, tgt, weight=_INH_WEIGHT, step=1)
+        if not local_exc:
+            # 窗口内无兴奋：回退到全动态区/扩展区兴奋（保底，仍优于连核心）
+            local_exc = [
+                x.id for x in self.snn.neurons
+                if x.id >= _DEV_START and x.id != inh_id
+                and _type_val(x) in ("exc", "EXCITATORY", "inh_exc")
+            ]
+        if not local_exc:
+            return 0
+        # 按 ID 距离升序：最近的优先（真正的局部）
+        local_exc.sort(key=lambda nid: abs(nid - inh_id))
+        connected = 0
+        # 入边：同簇兴奋 → 抑制（使抑制能被激活）
+        for src in local_exc[:_INH_IN_CONNECT]:
+            if self.snn.connect(src, inh_id, weight=_INH_IN_WEIGHT, step=1):
+                connected += 1
+        # 出边：抑制 → 同簇兴奋（抑制回环）
+        for tgt in local_exc[:_INH_OUT_CONNECT]:
+            if self.snn.connect(inh_id, tgt, weight=_INH_WEIGHT, step=1):
+                connected += 1
+        return connected
 
     # ── Stage 1b: 丰度轴减侧——零度神经元回收 ──────────────────────
     def recycle_zero_neurons(self, time: int = 0,
