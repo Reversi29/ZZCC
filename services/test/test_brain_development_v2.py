@@ -31,11 +31,28 @@ def _mk_net() -> SNN:
 
 
 def _dev_edges(net: SNN):
+    """发育区探索边（排除抑制源神经元的抑制边）。
+
+    抑制边权重为负（-0.3，来自 _connect_inhibitory_outputs 的局部抑制），
+    属合法负权重，非探索边。不排除会干扰 test_weight_stable 的
+    "探索边 >= keep_weight" 断言。
+    """
+
+    def _is_inh(nid):
+        if nid >= len(net.neurons):
+            return False
+        nt = getattr(net.neurons[nid], "neuron_type", None)
+        if nt is None:
+            return False
+        v = nt.value if hasattr(nt, "value") else nt
+        return v in ("inh", "INHIBITORY")
+
     return [
         (s, t, net.out_edges[s][t])
         for s in net.out_edges
         for t in net.out_edges[s]
         if _DEV_START <= s <= _DEV_END and _DEV_START <= t <= _DEV_END
+        and not _is_inh(s)
     ]
 
 

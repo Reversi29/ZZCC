@@ -561,7 +561,9 @@ class DevelopmentDriver:
         targets = [
             x.id for x in self.snn.neurons
             if x.id >= _DEV_START and x.id != inh_id
-            and str(getattr(x, "neuron_type", "")) in ("EXCITATORY", "exc")
+            and (getattr(x, "neuron_type", None).value
+                 if hasattr(getattr(x, "neuron_type", None), "value")
+                 else getattr(x, "neuron_type", None)) in ("exc", "EXCITATORY", "inh_exc")
         ]
         if not targets:
             # 无现成兴奋，连向核心隐藏层（16-27）保底

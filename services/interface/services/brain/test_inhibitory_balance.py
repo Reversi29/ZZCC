@@ -103,6 +103,37 @@ class TestProliferateInhibitory:
         for iid in inh_ids:
             assert n.out_edges.get(iid), f"抑制神经元 {iid} 无出边"
 
+    def test_connect_inhibitory_targets_extension(self):
+        """新抑制应连向动态区/扩展区兴奋（局部抑制），非只核心 16-27。
+
+        bug：str(NeuronType.EXCITATORY)='NeuronType.EXCITATORY' 不匹配
+        ('EXCITATORY','exc') → targets 恒空 → 回退连核心隐藏层 16-27。
+        修复用 .value 比较后，应能连到 240+ 扩展区兴奋。
+        """
+        dev = self._dev()
+        dev._proliferated_ids.clear()
+        n = dev.snn
+        # 造一个扩展区兴奋 + 新抑制（add_neuron 后才能 connect）
+        n.add_neuron(500, NeuronType.EXCITATORY, threshold=1.0)
+        inh_id = 510
+        n.add_neuron(inh_id, NeuronType.INHIBITORY, threshold=1.0)
+        dev._connect_inhibitory_outputs(inh_id)
+        out = n.out_edges.get(inh_id, {})
+        targets = list(out.keys())
+        assert targets, "新抑制无出边"
+        # 应连动态区/扩展区兴奋（>=40），非只核心 16-27
+        assert any(t >= _DEV_START for t in targets), \
+            f"新抑制未连动态区/扩展区兴奋，仅连核心 {targets}"
+        # 扩展区兴奋 500 应有机会被选中（461 候选随机取 3，不强制）
+        # 用多次尝试统计：50 次里至少一次连到 500
+        hit = 0
+        for _ in range(50):
+            n.out_edges.get(inh_id, {}).clear()
+            dev._connect_inhibitory_outputs(inh_id)
+            if 500 in n.out_edges.get(inh_id, {}):
+                hit += 1
+        assert hit > 0, f"50 次尝试从未连到扩展区兴奋 500"
+
     def _dyn_inh(self, n):
         """动态区（>=40）的抑制神经元 ID 列表。"""
         return [x.id for x in n.neurons
