@@ -1565,6 +1565,60 @@ class CognitiveCoder:
             return self.audio_snn.register_feature(name)
         raise ValueError(f"unknown modality: {modality}")
 
+    def _early_bind(self, visual=None, audio=None) -> Dict[str, float]:
+        """跨模态早期融合（多感觉联合区）。
+
+        在感知特征层检测视听一致/冲突，产生融合概念（binding concepts）。
+        与 encode 的决策层融合区别：此处是**感知特征层**早期绑定——
+        视觉特征 + 听觉特征直接交互，而非等各模态独立编码成概念后合并。
+
+        生物脑对照（多感觉联合区）：
+        - 视听一致（红+警报）→ 威胁绑定 danger
+        - 视听冲突（苹果视觉 + 危险听觉）→ conflict 标记
+        - 无冲突跨模态（苹果+音乐）→ 不误报
+
+        Args:
+            visual: 视觉特征 {red, green, blue, round, ...}
+            audio: 音频特征 {loudness, pitch, alarm, ...}
+
+        Returns:
+            融合概念 {danger: w, conflict: w, ...}，空表示无绑定
+        """
+        if not visual and not audio:
+            return {}
+        binding: Dict[str, float] = {}
+
+        # ── 视听一致→威胁绑定 ──
+        # 视觉暗红（danger 视觉特征）+ 听觉警报（loudness/pitch 高）
+        vis_red = float(visual.get("red", 0.0)) if visual else 0.0
+        vis_dark = float(visual.get("dark", 0.0)) if visual else 0.0
+        vis_green = float(visual.get("green", 0.0)) if visual else 0.0
+        vis_round = float(visual.get("round", 0.0)) if visual else 0.0
+
+        aud_alarm = float(audio.get("alarm", 0.0)) if audio else 0.0
+        aud_loud = float(audio.get("loudness", 0.0)) if audio else 0.0
+        aud_pitch = float(audio.get("pitch", 0.0)) if audio else 0.0
+
+        # 威胁视觉：暗红主导（red 高、green 低、dark 高）
+        # 红减绿项：red 高 green 低本身即威胁色（无 dark 时也成立）
+        vis_threat = (vis_red * 0.45 + vis_dark * 0.3
+                      + max(0.0, vis_red - vis_green) * 0.4)
+        # 威胁听觉：警报/响/高音
+        aud_threat = aud_alarm * 0.6 + aud_loud * 0.2 + aud_pitch * 0.2
+
+        # 视觉苹果：红圆彩（apple 视觉特征，非暗红）
+        vis_apple = vis_red * 0.4 + vis_round * 0.4 - vis_dark * 0.5
+
+        # 圆度高 → 苹果（非暗红），优先于威胁判定
+        if vis_apple > 0.5 and aud_threat > 0.5:
+            # 视觉苹果 + 听觉威胁 → 冲突（感官信息矛盾）
+            binding["conflict"] = min(1.0, 0.5 + vis_apple * 0.25 + aud_threat * 0.25)
+        elif vis_threat > 0.5 and aud_threat > 0.5:
+            # 视听一致威胁 → danger 绑定
+            binding["danger"] = min(1.0, 0.6 + vis_threat * 0.2 + aud_threat * 0.2)
+
+        return binding
+
     def encode(
         self,
         text: str = "",
@@ -1710,6 +1764,13 @@ class CognitiveCoder:
         # ── 2. 对齐层融合（协同推理：多模态交叉验证） ──
         unified: Dict[str, float] = {}
         sources: Dict[str, List[str]] = {}
+        # ── 跨模态早期融合（多感觉联合区）──
+        # 在决策层融合之前，从感知特征层直接绑定视听一致/冲突。
+        # 生物脑多感觉联合区：视觉特征 + 听觉特征直接交互，
+        # 而非等各模态独立编码成概念后合并。
+        early_binding = self._early_bind(visual=visual, audio=audio)
+        if early_binding:
+            modal_concepts["binding"] = early_binding
         # Phase 3 跨感官串行绑定：时序权重。
         # 先激活模态（timestep 小）作为"引导"：同概念跨模态时先激活者贡献更高
         # （通感绑定——视觉先看到红色，再听到警报，绑定为 danger 时视觉主导）。
