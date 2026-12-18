@@ -109,6 +109,37 @@ class TestProliferateInhibitory:
                 if x.id >= _DEV_START
                 and str(getattr(x, "neuron_type", "")) == "NeuronType.INHIBITORY"]
 
+    def test_refill_inhibitory_when_quota_exhausted(self):
+        """增殖额度耗尽（remaining<=0）时仍应独立补抑制。
+
+        根因二：_stats[proliferated]=360 > effective_max=200 → remaining=0，
+        普通增殖直接 return 0，但网络仍严重欠抑制（生产 exc=2682/inh=4）。
+        抑制补种是修复失衡而非扩容，不应被额度卡死。
+        """
+        dev = self._dev()
+        dev._proliferated_ids.clear()
+        n = dev.snn
+        # 模拟欠抑制：强制配额满（_inh_debt=1.0 表示需补 1 个抑制）
+        dev._inh_debt = 1.0
+        # 人为耗尽增殖额度（模拟生产 360 > 200）
+        dev._stats["proliferated"] = dev._effective_max_proliferate() + 10
+        inh_before = len(self._dyn_inh(n))
+        created = dev.proliferate(n=4)
+        inh_after = len(self._dyn_inh(n))
+        assert created >= 1, "增殖额度耗尽时未补抑制（抑制通路被额度卡死）"
+        assert inh_after > inh_before, "抑制补种未增加实际抑制神经元"
+
+    def test_refill_inhibitory_respects_rebuilt_debt(self):
+        """重建 _inh_debt=1.0（欠抑制）时应立即触发补抑制。"""
+        dev = self._dev()
+        dev._proliferated_ids.clear()
+        n = dev.snn
+        # 强制欠抑制配额满（生产场景 exc=2682/inh=4 → debt=1.0）
+        dev._inh_debt = 1.0
+        dev._stats["proliferated"] = dev._effective_max_proliferate() + 10
+        created = dev.proliferate(n=2)
+        assert created >= 1, "欠抑制（debt=1.0）未触发补抑制"
+
     def test_small_batch_adds_inhibitory(self):
         """小批量增殖（n=3，单次不足 _INH_RATIO）也应按比例补抑制。
 

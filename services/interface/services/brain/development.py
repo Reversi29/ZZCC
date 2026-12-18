@@ -366,17 +366,63 @@ class DevelopmentDriver:
         #   否则 proliferated=0 < effective_max → 每次重启都重新增殖到上限）
         self._backfill_capacity()
 
+    def _refill_inhibitory(self, budget: int, time: int = 0) -> int:
+        """欠抑制时独立补抑制神经元（不占增殖额度）。
+
+        背景：增殖额度（proliferated >= effective_max）耗尽后，
+        普通增殖 remaining<=0 直接 return，但网络仍可能严重欠抑制
+        （生产实测 exc=2682/inh=4，目标 8:1 需 335 抑制，缺 331）。
+        抑制补种是修复失衡而非扩容，不应被额度卡死。
+
+        新抑制神经元分配到扩展区之后的空闲 ID（不复用已用 ID，
+        避免污染专用槽），并接抑制性出边连向附近兴奋神经元。
+        返回实际补充的抑制神经元数。
+        """
+        if self._inh_debt < 1.0:
+            return 0
+        created = 0
+        # 从已有最大 ID 之后分配新 ID（避开专用槽与已用区）
+        max_id = max((x.id for x in self.snn.neurons), default=0)
+        for _ in range(budget):
+            nid = max_id + 1 + created
+            self.snn.add_neuron(nid, NeuronType.INHIBITORY, threshold=1.0)
+            self.snn._recycled.discard(nid)
+            self._proliferated_ids.add(nid)
+            self._connect_inhibitory_outputs(nid)
+            created += 1
+            self._inh_debt = 0.0
+            # 补了 1 个抑制后，若仍欠抑制（debt 重建需重算），
+            # 用实际 exc/inh 重算，决定是否继续补
+            self._rebuild_inh_debt()
+            if self._inh_debt < 1.0:
+                break
+        if created:
+            self._set_stage("differentiated")
+            logger.info(
+                f"development: refilled {created} inhibitory neurons "
+                f"(independent of proliferation quota)")
+        return created
+
     def _rebuild_inh_debt(self) -> None:
         """从网络实际 exc/inh 重建抑制配额（重启安全）。
 
         若当前欠抑制（inh < exc/_INH_RATIO），_inh_debt 置为欠额
         （下次增殖立即补抑制）；否则置 0（已达标不补）。
+        注意：neuron_type 是 NeuronType 枚举，str() 会得到
+        'NeuronType.EXCITATORY'，需用 .value 或直接比较枚举。
         """
         try:
-            exc = sum(1 for x in self.snn.neurons
-                      if str(getattr(x, "neuron_type", "")) in ("EXCITATORY", "exc"))
-            inh = sum(1 for x in self.snn.neurons
-                      if str(getattr(x, "neuron_type", "")) in ("INHIBITORY", "inh"))
+            from services.brain.snn import NeuronType as _NT
+            exc = 0
+            inh = 0
+            for x in self.snn.neurons:
+                t = getattr(x, "neuron_type", None)
+                # 兼容枚举与字符串存储
+                tv = t.value if hasattr(t, "value") else t
+                if tv == _NT.EXCITATORY.value or tv == "exc" or tv == _NT.EXCITATORY:
+                    exc += 1
+                elif tv == _NT.INHIBITORY.value or tv == "inh" or tv == _NT.INHIBITORY:
+                    inh += 1
             target = exc / max(1, _INH_RATIO)
             # 欠额 = max(0, target - inh)，上限 1（一个位点即可触发）
             self._inh_debt = max(0.0, min(1.0, target - inh))
@@ -450,7 +496,8 @@ class DevelopmentDriver:
                           self._stats.get("proliferated", 0))
         remaining = max(0, effective_max - used_count)
         if remaining <= 0:
-            return 0
+            # 增殖额度耗尽：若仍欠抑制，走独立补抑制通路（不占额度）
+            return self._refill_inhibitory(budget=max(1, n or 1), time=time)
         n = min(n, remaining)
         # 找动态区空闲槽（40-199 未增殖）
         candidates = [i for i in range(_DEV_START, _DEV_END + 1)
