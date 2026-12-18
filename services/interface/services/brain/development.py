@@ -1437,6 +1437,11 @@ class DevelopmentDriver:
         # 再考虑增殖（避免“长而不剪”：只增不减导致结构膨胀）
         if self._stats["proliferated"] >= effective_max:
             self.recycle_zero_neurons(time=time)
+            # 饱和时仍补抑制：修复失衡而非扩容，不占增殖额度。
+            # 生产 _stats[proliferated]=360 >= effective_max=200 恒走此分支，
+            # 若不在这里补抑制，_refill_inhibitory 永不触发（670:1 根因）。
+            self._refill_inhibitory(
+                budget=self.p.get("proliferate_size", 20), time=time)
         if self._stats["proliferated"] < effective_max:
             self.proliferate(time=time, pressure=pressure)
         # 突触探索（边数上限内）

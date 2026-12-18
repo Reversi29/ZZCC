@@ -140,6 +140,27 @@ class TestProliferateInhibitory:
         created = dev.proliferate(n=2)
         assert created >= 1, "欠抑制（debt=1.0）未触发补抑制"
 
+    def test_development_cycle_saturated_refills_inhibitory(self):
+        """run_development_cycle 在增殖额度饱和时应补抑制（修复失衡）。
+
+        根因三：run_development_cycle 中
+        if proliferated>=effective_max: recycle_zero_neurons（只回收）
+        if proliferated<effective_max: proliferate（永不执行）
+        生产 _stats[proliferated]=360 >= effective_max=200 恒走饱和分支，
+        永不进 proliferate → 我在 proliferate 内加的独立补抑制通路
+        永远不触发（670:1 失衡持续）。
+        """
+        dev = self._dev()
+        dev._proliferated_ids.clear()
+        n = dev.snn
+        dev._inh_debt = 1.0  # 欠抑制
+        dev._stats["proliferated"] = dev._effective_max_proliferate() + 10
+        inh_before = len(self._dyn_inh(n))
+        dev.run_development_cycle(time=1)
+        inh_after = len(self._dyn_inh(n))
+        assert inh_after > inh_before, \
+            "饱和分支未补抑制（run_development_cycle 拦截了抑制通路）"
+
     def test_small_batch_adds_inhibitory(self):
         """小批量增殖（n=3，单次不足 _INH_RATIO）也应按比例补抑制。
 
