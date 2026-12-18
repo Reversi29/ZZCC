@@ -29,6 +29,9 @@ from services.brain import reasoning as rsn
 from services.brain import rules as rls
 from services.brain.broker import MemoryBroker
 
+from services.brain.action_executor import build_action_feedback_signal, replay_action_feedback
+from services.brain.snn_region import snn_region as _snn_region
+
 logger = logging.getLogger("brain.core")
 
 
@@ -280,6 +283,16 @@ class BrainCore:
                     if self.execute_actions and cognition.actions:
                         action_results = await ae.executor.execute_all(cognition, db)
                         total_actions += len(action_results)
+                        # 闭环反馈（2026-12-18，本体感觉）：动作结果回灌 SNN，
+                        # 让 SNN 感知「哪个动作 + 结果如何」，学会调整行为。
+                        # 异步不阻塞执行主路径——反馈是增强，非必要条件。
+                        try:
+                            for _res in action_results:
+                                fb_sig = build_action_feedback_signal(
+                                    _res.get("action_type", ""), _res, cognition.to_dict())
+                                replay_action_feedback(_snn_region, fb_sig)
+                        except Exception:
+                            pass
 
                     await mem.log_decision(db, cognition.to_dict())
                     await self.broker.remember_signal_and_cognition(db, signal.to_dict(), cognition.to_dict(), action_results)

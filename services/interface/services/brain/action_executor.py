@@ -281,3 +281,103 @@ class ActionExecutor:
 
 
 executor = ActionExecutor()
+
+
+# ════════════════════════════════════════════════════════════
+# 闭环反馈（本体感觉：动作结果回灌 SNN，2026-12-18）
+# ════════════════════════════════════════════════════════════
+# 生物脑是闭合的：感知→决策→动作→本体反馈→修正。
+# 原实现是开环的——ActionExecutor 发出动作后无反馈回路告诉 SNN
+# 「我做完了、结果如何」。本层把动作结果回灌成反馈信号，
+# 让 SNN 能感知「动作→结果」关联，学会调整自己的行为。
+
+def build_action_feedback_signal(
+    action_type: str,
+    result: Optional[Dict[str, Any]],
+    cognition: Optional[Dict[str, Any]],
+) -> Any:
+    """动作结果 → 反馈信号（NeuralSignal，type=action_feedback）。
+
+    payload 概念化：把动作结果转为 SNN 可感知的概念——
+    feedback_ok / feedback_error（成败）、feedback_<action_type>（动作类型）。
+    这些概念名经 _ensure_concept_channel 映射为概念通道神经元，
+    SNN 据此感知「哪个动作」+「结果如何」。
+
+    安全降级：result/cognition 缺失时 ok=False，仍产生反馈信号
+    （失败也是反馈——SNN 需要知道「这次没成功」）。
+    """
+    from models.brain import NeuralSignal
+
+    result = result if isinstance(result, dict) else {}
+    cognition = cognition if isinstance(cognition, dict) else {}
+    ok = bool(result.get("ok"))
+    payload: Dict[str, Any] = {
+        "action_type": action_type or result.get("action_type", ""),
+        "ok": ok,
+        "error": result.get("error", ""),
+        "signal_id": cognition.get("signal_id", ""),
+        "decision": cognition.get("decision", ""),
+        "confidence": cognition.get("confidence", 0.0),
+        "action_results": {
+            # 概念化结果：供 _encode_signal 映射为概念通道激活
+            "feedback_ok" if ok else "feedback_error",
+            f"feedback_{action_type or result.get('action_type', 'unknown')}",
+        },
+        "executed_at": result.get("executed_at", _executed_at()),
+    }
+    return NeuralSignal(
+        type="action_feedback",
+        modality="structured_event",
+        payload=payload,
+        source="action_executor",
+        urgency=int(cognition.get("confidence", 0.0) * 100) or 50,
+    )
+
+
+def replay_action_feedback(region: Any, signal: Any) -> Dict[str, Any]:
+    """把反馈信号回灌 SNN（感知「动作→结果」关联）。
+
+    两步闭环：
+    1. 感知：_encode_signal 把反馈信号编码为输入神经元 + 概念通道激活
+       （feedback_ok / feedback_error / feedback_<action>），SNN 感知到
+       「哪个动作」「成功还是失败」。
+    2. 学习：用动作成败作 reward 信号，强化/惩罚原决策通路——
+       成功→原动作通路强化（值得重复）；失败→惩罚（该避免）。
+
+    安全降级：region 为 None 或编码失败时返回状态字典，不抛异常、
+    不阻断执行主路径（反馈是增强，不是必要条件）。
+
+    Returns:
+        {"ok": bool, "nids": list, "feedback_concepts": list, "learned": bool}
+    """
+    result: Dict[str, Any] = {"ok": False, "nids": [], "feedback_concepts": [], "learned": False}
+    if region is None or signal is None:
+        return result
+    try:
+        payload = getattr(signal, "payload", None) or {}
+        concepts = payload.get("action_results") or []
+        result["feedback_concepts"] = list(concepts)
+        # 1. 感知：编码为输入神经元（类型槽）+ 概念通道激活
+        nids = region._encode_signal(signal)
+        result["nids"] = list(nids)
+        result["ok"] = bool(nids)
+        # 2. 学习：动作用于作 reward（成功强化原决策通路，失败惩罚）
+        ok_flag = bool(payload.get("ok"))
+        decision = str(payload.get("decision") or "")
+        if decision and hasattr(region, "train_from_feedback"):
+            # correct_decision：成功→原决策；失败→ None（只惩罚不指定正确动作）
+            try:
+                region.train_from_feedback(
+                    correct_decision=decision if ok_flag else None,
+                    was_correct=ok_flag,
+                    eta=0.02,
+                )
+                result["learned"] = True
+            except Exception:
+                result["learned"] = False
+        logger.info(
+            "action_feedback_replayed: action=%s ok=%s nids=%d learned=%s",
+            payload.get("action_type"), ok_flag, len(nids), result["learned"])
+    except Exception as e:
+        logger.warning("action_feedback_replay_failed: %s", e)
+    return result

@@ -932,34 +932,6 @@ class SNNRegion:
                     self._last_pause_temporal = None
                     self._last_acoustic_temporal = None
                     pass
-                # ── 视觉扫视时序（2026-12-18，时空认知第一层）──
-                # 扫视路径逐窗口概念序列 → 帧级时序注入，让 SNN 感知
-                # 「先看到什么、再看到什么」的扫视顺序（非单帧融合结果）。
-                # 概念名→概念通道 nid 映射；帧 key 统一为 nid（与音频同形）。
-                try:
-                    payload = signal.payload or {}
-                    vst = payload.get("_visual_scan_temporal")
-                    if vst and isinstance(vst, list):
-                        vis_frames: List[Dict[int, float]] = []
-                        for frame in vst:
-                            if not isinstance(frame, dict):
-                                continue
-                            step_nids: Dict[int, float] = {}
-                            for cname, strength in frame.items():
-                                if not isinstance(cname, str):
-                                    continue
-                                cnid = self._ensure_concept_channel(cname)
-                                if cnid is not None:
-                                    step_nids[cnid] = max(
-                                        step_nids.get(cnid, 0.0),
-                                        1.0 + float(strength or 0.0) * 2.0)
-                            vis_frames.append(step_nids)
-                        self._last_visual_temporal = vis_frames or None
-                    else:
-                        self._last_visual_temporal = None
-                except Exception:
-                    self._last_visual_temporal = None
-                    pass
                 # ── 音素语义域统计学习(多模态共现) ──
                 # 音素共现 → 语音语义域（「听」维度）。与字形域平行：
                 # 音素域神经元注入 SNN 提供听觉感知，但**不参与说字**
@@ -1000,6 +972,61 @@ class SNNRegion:
                         pass
             except Exception:
                 pass
+
+        # ── 视觉扫视时序（2026-12-18，时空认知第一层）──
+        # 扫视路径逐窗口概念序列 → 帧级时序注入，让 SNN 感知
+        # 「先看到什么、再看到什么」的扫视顺序（非单帧融合结果）。
+        # 独立于 text/字形域（图像信号无 text，必须顶层处理）。
+        # 概念名→概念通道 nid 映射；帧 key 统一为 nid（与音频同形）。
+        try:
+            payload = signal.payload or {}
+            vst = payload.get("_visual_scan_temporal")
+            if vst and isinstance(vst, list):
+                vis_frames: List[Dict[int, float]] = []
+                for frame in vst:
+                    if not isinstance(frame, dict):
+                        continue
+                    step_nids: Dict[int, float] = {}
+                    for cname, strength in frame.items():
+                        if not isinstance(cname, str):
+                            continue
+                        cnid = self._ensure_concept_channel(cname)
+                        if cnid is not None:
+                            step_nids[cnid] = max(
+                                step_nids.get(cnid, 0.0),
+                                1.0 + float(strength or 0.0) * 2.0)
+                    vis_frames.append(step_nids)
+                self._last_visual_temporal = vis_frames or None
+            else:
+                self._last_visual_temporal = None
+        except Exception:
+            self._last_visual_temporal = None
+            pass
+
+        # ── 闭环反馈概念（2026-12-18，本体感觉：动作结果回灌）──
+        # action_feedback 信号的 payload.action_results 是概念集合
+        # （feedback_ok / feedback_error / feedback_<action_type>），
+        # 映射到概念通道神经元，SNN 感知「哪个动作 + 结果如何」。
+        # 与视觉时序同层独立处理（不依赖 text/视觉）。
+        try:
+            payload = signal.payload or {}
+            ar = payload.get("action_results")
+            if ar:
+                if isinstance(ar, (list, set, tuple)):
+                    for cname in ar:
+                        if isinstance(cname, str) and cname:
+                            cnid = self._ensure_concept_channel(cname)
+                            if cnid is not None and cnid not in neurons:
+                                neurons.append(cnid)
+                elif isinstance(ar, dict):
+                    for cname, strength in ar.items():
+                        if not isinstance(cname, str) or not cname:
+                            continue
+                        cnid = self._ensure_concept_channel(cname)
+                        if cnid is not None and cnid not in neurons:
+                            neurons.append(cnid)
+        except Exception:
+            pass
 
         return neurons or [10]  # 默认 noise
 
