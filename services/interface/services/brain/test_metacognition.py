@@ -58,7 +58,7 @@ class TestTaskSignature:
 class TestStrategyFeatures:
     def test_record_accumulates(self):
         """记录推理特征到窗口。"""
-        t = MetacognitionTracker(window=10)
+        t = MetacognitionTracker(window=10, persist_path=None)
         t.record(
             task={"concepts": {"sequence": 0.9}},
             features={"confidence": 0.8, "urgency": 0.3},
@@ -69,7 +69,7 @@ class TestStrategyFeatures:
 
     def test_window_bounded(self):
         """窗口有上限，旧记录被淘汰。"""
-        t = MetacognitionTracker(window=5)
+        t = MetacognitionTracker(window=5, persist_path=None)
         for i in range(8):
             t.record(task={"concepts": {"seq": 0.9}}, features={"c": 0.5}, outcome=0.5)
         assert len(t.records) == 5
@@ -78,7 +78,7 @@ class TestStrategyFeatures:
 class TestAggregation:
     def test_aggregate_groups_by_signature(self):
         """聚合按任务签名分组，统计策略特征均值。"""
-        t = MetacognitionTracker(window=100)
+        t = MetacognitionTracker(window=100, persist_path=None)
         # 任务 A：sequence 主导，多次高置信
         for _ in range(4):
             t.record(task={"concepts": {"sequence": 0.9}},
@@ -103,7 +103,7 @@ class TestAggregation:
         元认知核心：不是预设"归纳法好"，而是统计"这个任务结构下，
         高置信策略确实带来高 outcome" → 涌现为该任务的推荐策略。
         """
-        t = MetacognitionTracker(window=100)
+        t = MetacognitionTracker(window=100, persist_path=None)
         # 任务 X：高置信策略 → 高 outcome
         for _ in range(5):
             t.record(task={"concepts": {"sequence": 0.9}},
@@ -125,7 +125,7 @@ class TestAggregation:
 class TestMetacognitionIntegration:
     def test_full_flow_record_aggregate_profile(self):
         """完整流：记录 → 聚合 → 产出可回灌的策略画像。"""
-        t = MetacognitionTracker(window=50)
+        t = MetacognitionTracker(window=50, persist_path=None)
         # 模拟 3 类任务
         for task in ["sequence", "limit", "bayes"]:
             for _ in range(6):

@@ -19,7 +19,7 @@ from services.brain.metacognition import MetacognitionTracker, TaskStrategyProfi
 class TestFeatureExtraction:
     def test_profile_includes_new_features(self):
         """聚合画像应包含扩充特征（默认 0 不崩）。"""
-        t = MetacognitionTracker(window=100)
+        t = MetacognitionTracker(window=100, persist_path=None)
         t.record(task={"concepts": {"a": 0.9}},
                  features={"confidence": 0.8, "urgency": 0.6,
                            "concept_diversity": 0.4, "pred_error": 0.2,
@@ -35,7 +35,7 @@ class TestFeatureExtraction:
 
     def test_new_features_avg(self):
         """多记录时扩充特征取均值。"""
-        t = MetacognitionTracker(window=100)
+        t = MetacognitionTracker(window=100, persist_path=None)
         for i in range(3):
             t.record(task={"concepts": {"b": 0.9}},
                      features={"confidence": 0.5, "urgency": 0.5,
@@ -50,7 +50,7 @@ class TestFeatureExtraction:
 
     def test_old_records_default_zero(self):
         """旧格式记录（无新特征）不崩，新特征均值 0。"""
-        t = MetacognitionTracker(window=100)
+        t = MetacognitionTracker(window=100, persist_path=None)
         t.record(task={"concepts": {"c": 0.9}},
                  features={"confidence": 0.5, "urgency": 0.5,
                            "concept_diversity": 0.3, "pred_error": 0.5},
@@ -62,7 +62,7 @@ class TestFeatureExtraction:
 
     def test_to_dict_includes_new(self):
         """to_dict 应输出扩充特征。"""
-        t = MetacognitionTracker(window=100)
+        t = MetacognitionTracker(window=100, persist_path=None)
         t.record(task={"concepts": {"d": 0.9}},
                  features={"confidence": 0.7, "urgency": 0.4,
                            "concept_diversity": 0.2, "pred_error": 0.3,

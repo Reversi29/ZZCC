@@ -436,6 +436,15 @@ class ReasoningEngineV2:
                 _flags = [_flags]
             # 质量代理：独立于 confidence（用一致性标志，避免自我指涉）
             _outcome = _compute_outcome(result.confidence, list(_flags))
+            # 抑制参与度（坑4 修复）：读真实 SNN 输入神经元入边负权重占比，
+            # 替代原硬编码 0.0 死特征。从 snn_region 单例取本轮计算值。
+            _inhib_participation = 0.0
+            try:
+                from services.brain import snn_region as _snn_mod
+                _inhib_participation = float(getattr(
+                    _snn_mod.snn_region, "_last_inhibition_participation", 0.0) or 0.0)
+            except Exception:
+                _inhib_participation = 0.0
             self.metacognition.record(
                 task={"concepts": _cv, "signal_type": signal.type or ""},
                 features={
@@ -445,7 +454,7 @@ class ReasoningEngineV2:
                     "pred_error": 1.0 - result.confidence,
                     "sentience_arousal": _arousal,
                     "memory_retrieval": _memory_retrieval,
-                    "inhibition_participation": 0.0,
+                    "inhibition_participation": _inhib_participation,
                 },
                 outcome=_outcome,
             )

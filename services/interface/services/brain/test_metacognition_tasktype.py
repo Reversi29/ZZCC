@@ -28,7 +28,7 @@ class TestTaskTypeLabel:
 
     def test_profile_lookup_respects_type(self):
         """画像查询按 (type, concepts) 精确匹配。"""
-        t = MetacognitionTracker(window=100)
+        t = MetacognitionTracker(window=100, persist_path=None)
         for _ in range(3):
             t.record(task={"concepts": {"a": 0.9}, "signal_type": "query"},
                      features={"confidence": 0.9, "urgency": 0.5,

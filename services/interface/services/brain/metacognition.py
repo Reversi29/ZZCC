@@ -195,16 +195,28 @@ class MetacognitionTracker:
     """
 
     def __init__(self, window: int = 200,
-                 persist_path: Optional[str] = None):
+                 persist_path: Optional[str] = None,
+                 per_task_cap: int = 60):
         self.window = max(1, window)
+        # 坑6 修复：全局窗口淘汰会挤掉低频任务画像。改为每任务签名保留最近
+        # per_task_cap 条（低频任务不再被高频任务挤出）。全局上限仍用 window
+        # 作为安全阀（防极端膨胀），但默认不靠它淘汰低频画像。
+        self.per_task_cap = max(1, per_task_cap)
         self.records: List[Dict[str, Any]] = []
-        self.persist_path = persist_path or os.path.join(
-            os.environ.get("BRAIN_CONFIG_DIR", "/app/config_data"),
-            "metacognition_records.json")
+        # persist_path=None 显式禁用持久化（纯内存）：用于测试隔离，
+        # 避免多个 tracker 共享默认路径互相污染。None → 不落盘。
+        if persist_path is None:
+            self.persist_path: Optional[str] = None
+        else:
+            self.persist_path = persist_path or os.path.join(
+                os.environ.get("BRAIN_CONFIG_DIR", "/app/config_data"),
+                "metacognition_records.json")
         self._load()
 
     def _load(self):
-        """从磁盘加载历史（重启不丢积累）。"""
+        """从磁盘加载历史（重启不丢积累）。persist_path=None 时跳过（纯内存）。"""
+        if not self.persist_path:
+            return
         try:
             if os.path.exists(self.persist_path):
                 with open(self.persist_path, "r", encoding="utf-8") as f:
@@ -213,7 +225,7 @@ class MetacognitionTracker:
                 if isinstance(recs, list):
                     # 兼容：signature 落盘为 list，读回转 tuple
                     self.records = []
-                    for r in recs[-self.window:]:
+                    for r in recs[-self.window * 2:]:
                         r = dict(r)
                         r["signature"] = tuple(r.get("signature", []))
                         self.records.append(r)
@@ -221,14 +233,60 @@ class MetacognitionTracker:
             pass  # 加载失败不阻塞
 
     def _save(self):
-        """落盘（尽力而为，失败不阻塞推理）。"""
+        """落盘（尽力而为，失败不阻塞推理）。persist_path=None 时跳过。"""
+        if not self.persist_path:
+            return
         try:
             os.makedirs(os.path.dirname(self.persist_path), exist_ok=True)
             with open(self.persist_path, "w", encoding="utf-8") as f:
-                json.dump({"records": self.records[-self.window:]}, f,
+                json.dump({"records": self._trim()}, f,
                           ensure_ascii=False)
         except Exception:
             pass
+
+    def _trim(self) -> List[Dict[str, Any]]:
+        """坑6：按任务签名裁剪——每签名保留最近 per_task_cap 条，全局不超 window。
+
+        替代全局窗口 records[-window:]：高频任务被限到 per_task_cap 条，
+        低频任务保留其全部记录（直到 per_task_cap），不再被高频挤出。
+
+        裁剪策略：
+        1. 先按签名裁剪，每签名保留最近 per_task_cap 条（坑6 核心）。
+        2. 若总量仍超全局 window（安全阀），按时间淘汰最旧，但保证
+           每个签名至少保留 1 条（低频画像不被彻底清空）。
+        """
+        if not self.records:
+            return []
+        # 1. 按签名裁剪（每签名最近 per_task_cap 条）
+        by_sig: Dict[Tuple[str, ...], List[Dict[str, Any]]] = {}
+        for r in self.records:
+            by_sig.setdefault(tuple(r["signature"]), []).append(r)
+        kept: List[Dict[str, Any]] = []
+        for sig, recs in by_sig.items():
+            if len(recs) > self.per_task_cap:
+                kept.extend(recs[-self.per_task_cap:])
+            else:
+                kept.extend(recs)
+        # 2. 全局安全阀：超 window 时淘汰最旧，但每签名保留最近 1 条
+        if len(kept) > self.window:
+            # 每签名最近 1 条必保
+            protected: List[Dict[str, Any]] = []
+            for sig, recs in by_sig.items():
+                if recs:
+                    protected.append(recs[-1])
+            protected_ids = {id(r) for r in protected}
+            # 可淘汰的（非保护）按时间序
+            droppable = [r for r in kept if id(r) not in protected_ids]
+            # 保留：protected + 最新可淘汰的，直到 window
+            remain = list(protected)
+            droppable_sorted = droppable  # records 已按时间序（append 有序）
+            # 从最新往前取
+            for r in reversed(droppable_sorted):
+                if len(remain) >= self.window:
+                    break
+                remain.append(r)
+            kept = remain
+        return kept
 
     def record(self, task: Dict[str, Any], features: Dict[str, Any],
                outcome: float) -> None:
@@ -247,9 +305,8 @@ class MetacognitionTracker:
             "features": dict(features),
             "outcome": float(outcome),
         })
-        # 窗口淘汰
-        if len(self.records) > self.window:
-            self.records = self.records[-self.window:]
+        # 坑6：按任务签名裁剪（每签名保留最近 per_task_cap 条，低频不丢）
+        self.records = self._trim()
         # 持久化（节流：每 5 条落盘一次，平衡 IO 与丢失）
         if len(self.records) % 5 == 0:
             self._save()
@@ -270,5 +327,15 @@ class MetacognitionTracker:
         return None
 
     def _stats(self) -> Dict[str, Any]:
+        # 坑8 修复：distinct_tasks 用 signature 计数时含 type 前缀，同概念不同
+        # 类型算 2 个，统计口径膨胀。改为去 type 前缀的纯概念签名计数。
+        _concept_only = set()
+        for r in self.records:
+            sig = tuple(r["signature"])
+            # 去掉首元素（signal_type 前缀）后的概念部分
+            if sig and (r.get("signal_type") or "") == sig[0]:
+                _concept_only.add(sig[1:])
+            else:
+                _concept_only.add(sig)
         return {"window": self.window, "records": len(self.records),
-                "distinct_tasks": len({r["signature"] for r in self.records})}
+                "distinct_tasks": len(_concept_only)}

@@ -2935,6 +2935,40 @@ class SNNRegion:
             result = {"ok": False, "updated": 0, "reason": f"error: {e}"}
         return result
 
+    def _inhibition_participation(self, input_neurons: list[int]) -> float:
+        """抑制参与度（坑4 修复：原硬编码 0.0 死特征）。
+
+        定义：本轮激活的输入神经元集合中，其入边里负权重（抑制）边的占比。
+        - 输入神经元若收到较多抑制入边 → 该任务结构高度依赖抑制调制。
+        - 读 SNN 静态拓扑（in_edges[target][source].weight < 0），非运行时临时态。
+
+        返回 0~1（0 = 无抑制入边，1 = 全抑制入边）。无输入/无网络 → 0.0。
+        """
+        try:
+            snn = self.snn
+            if snn is None or not input_neurons:
+                return 0.0
+            total = 0
+            neg = 0
+            for nid in input_neurons:
+                if nid >= snn.num_neurons:
+                    continue
+                ie = snn.in_edges.get(nid)
+                if not ie:
+                    continue
+                for _src, conn in ie.items():
+                    total += 1
+                    try:
+                        if conn.weight < 0:
+                            neg += 1
+                    except Exception:
+                        pass
+            if total == 0:
+                return 0.0
+            return min(1.0, neg / total)
+        except Exception:
+            return 0.0
+
     def _decode_output(self, outputs: Dict[int, bool],
                         active: List[int],
                         window_fires: Optional[Dict[int, int]] = None) -> Optional[CognitionResult]:
@@ -3303,6 +3337,13 @@ class SNNRegion:
             # 活动流：最近一次推理的逐帧放电序列（供流式消费/反刍）
             self._last_activity_trace = activity_trace
             self._stats["last_activity_trace"] = activity_trace
+
+            # 抑制参与度（坑4）：输入神经元入边里的抑制（负权重）占比。
+            # 写 _last_inhibition_participation 供 reasoning_v2 元认知特征读（原硬编码 0.0）。
+            try:
+                self._last_inhibition_participation = self._inhibition_participation(input_neurons)
+            except Exception:
+                self._last_inhibition_participation = 0.0
 
             # 记录探索结果
             if boundary_detected:

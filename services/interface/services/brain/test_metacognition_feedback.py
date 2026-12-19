@@ -22,7 +22,7 @@ class TestCalibrateConfidence:
 
     def test_mastered_task_rewards(self):
         """掌握的任务 → 温和奖励上调（双向校准）。"""
-        t = MetacognitionTracker(window=100)
+        t = MetacognitionTracker(window=100, persist_path=None)
         for _ in range(5):
             t.record(task={"concepts": {"sequence": 0.9}},
                      features={"confidence": 0.9, "pred_error": 0.1},
@@ -37,7 +37,7 @@ class TestCalibrateConfidence:
 
     def test_unmastered_task_downgrades(self):
         """陌生任务（历史低 outcome）→ 置信度下调。"""
-        t = MetacognitionTracker(window=100)
+        t = MetacognitionTracker(window=100, persist_path=None)
         for _ in range(5):
             t.record(task={"concepts": {"limit": 0.9}},
                      features={"confidence": 0.2, "pred_error": 0.9},
@@ -51,7 +51,7 @@ class TestCalibrateConfidence:
 
     def test_calibration_is_bounded(self):
         """置信度校准不越界（≥0）。"""
-        t = MetacognitionTracker(window=100)
+        t = MetacognitionTracker(window=100, persist_path=None)
         for _ in range(5):
             t.record(task={"concepts": {"x": 0.9}},
                      features={"confidence": 0.1, "pred_error": 0.9},
