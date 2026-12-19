@@ -124,6 +124,7 @@ class DriftReport:
         self.issues = []      # 致命：触发恢复
         self.warnings = []   # 非致命：仅报告，不触发恢复
         self._health = None   # 健康度探针结果（预检超阈时计算）
+        self.generalization = None  # 泛化探针结果（grokking 趋势量）
 
     def _confirm_health(self, net=None):
         """功能退化二次确认：预检超阈时算网络健康度，确认是否退化。
@@ -277,6 +278,21 @@ class DriftReport:
                         f"strengthened {self.strengthened} = "
                         f"{self.penalized / self.strengthened:.2f} > "
                         f"{PENALIZE_RATIO}")
+                # grokking 泛化探针：训练累积超阈时一并测（趋势量）
+                # 不直接判 healthy=False（测量噪声），作趋势警告供连续观察。
+                if self.training_count > MAX_TRAINING:
+                    self.generalization = _generalization_prod()
+                    mr = self.generalization.get("memorized_ratio")
+                    vd = self.generalization.get("verdict")
+                    if vd == "memorizing":
+                        self.warnings.append(
+                            f"泛化探针：memorized_ratio={mr} ({vd})——"
+                            f"分布外组合退记忆表，连续恶化时需干预（趋势量，"
+                            f"不自动恢复）")
+                    elif vd == "mixed":
+                        self.warnings.append(
+                            f"泛化探针：memorized_ratio={mr} ({vd})——"
+                            f"部分组合退记忆表，观察趋势")
             except Exception:
                 pass
 
@@ -315,6 +331,14 @@ class DriftReport:
                 f"权重均值={self._health.get('weight_mean')} "
                 f"出度={self._health.get('edge_density')} "
                 f"{'健康' if self._health.get('healthy') else '退化'}")
+        if self.generalization is not None:
+            g = self.generalization
+            lines.append(
+                f"  泛化探针（grokking）: memorized_ratio="
+                f"{g.get('memorized_ratio')} "
+                f"verdict={g.get('verdict')} "
+                f"({g.get('memorized_pairs')}/{g.get('pairs_tested')} 对退记忆表，"
+                f"趋势量，连续观察）")
         if self.warnings:
             lines.append("  提示:")
             lines += [f"    ⚠ {w}" for w in self.warnings]
@@ -486,8 +510,39 @@ def main():
     return 1
 
 
+def _generalization_prod() -> dict:
+    """在容器内对生产 region 跑泛化探针（grokking 第三层判据）。
+
+    与静态/推理漂移探针不同：泛化探针需要已实例化的 region
+    （生产单例），只能通过 docker exec 在容器内跑。
+    探针内部用副本 + 禁用 Hebbian 学习，不污染生产单例。
+    失败时保守返回 unknown（不阻断护栏，避免探针故障导致漏报）。
+
+    注意：泛化探针是**趋势量**，不是布尔判据。单次测量有噪声
+    （5 对样本，单对翻转就动 ±0.2），护栏用它作趋势警告而非
+    直接触发恢复——避免测量噪声导致误恢复生产网络。
+    """
+    try:
+        code = (
+            "import sys; sys.path.insert(0, '/app');"
+            "from services.brain.snn_region import snn_region;"
+            "from services.brain.generalization_probe import generalization_health;"
+            "import json;"
+            "print(json.dumps(generalization_health(snn_region, reps=2)))"
+        )
+        out = docker_exec(["python3", "-c", code])
+        return json.loads(out.strip().splitlines()[-1])
+    except Exception:
+        return {"healthy": True, "verdict": "unknown"}
+
+
 def _health_prod():
-    """对当前生产网络算健康度（不依赖业务 eval）。"""
+    """对当前生产网络算健康度（不依赖业务 eval）。
+
+    泛化探针作为第三层判据加入，但**不直接翻转 healthy**——
+    它是趋势量，单次测量有噪声（5 对样本），直接判 healthy=False
+    会因测量噪声误触发恢复。护栏把 memorized_ratio 作趋势警告。
+    """
     import os as _os
     import sys as _sys
     _sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -499,6 +554,8 @@ def _health_prod():
     with open(local_net, encoding="utf-8") as f:
         h = static_health(json.load(f))
     h["healthy"] = is_static_healthy(h)
+    # 第三层：泛化探针（趋势量，不翻转 healthy）
+    h["generalization"] = _generalization_prod()
     return h
 
 

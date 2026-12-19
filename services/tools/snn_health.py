@@ -177,12 +177,14 @@ def is_healthy(h: Dict[str, Any]) -> bool:
     return True
 
 
-def health_of_region(region: Any, dynamic: bool = False) -> Dict[str, Any]:
+def health_of_region(region: Any, dynamic: bool = False,
+                    generalize: bool = False) -> Dict[str, Any]:
     """从已实例化的 SNNRegion 取健康指标。
 
     Args:
         region: 已实例化的 SNNRegion。
         dynamic: True 时额外跑推理漂移探针（开销大，仅预检超阈时用）。
+        generalize: True 时额外跑泛化探针（grokking 判据，副本零污染）。
 
     Returns:
         指标 dict + ``healthy`` 布尔结论。
@@ -194,6 +196,22 @@ def health_of_region(region: Any, dynamic: bool = False) -> Dict[str, Any]:
         h["probe_fired"] = r["fired"]
         h["probe_weight_mean_before"] = r.get("weight_mean_before")
         h["probe_weight_mean_after"] = r.get("weight_mean_after")
+    if generalize:
+        try:
+            import os as _os, sys as _sys
+            # generalization_probe 位于 interface/services/brain/
+            _iface = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)),
+                                   "..", "interface")
+            if _iface not in _sys.path:
+                _sys.path.insert(0, _iface)
+            from services.brain.generalization_probe import generalization_health
+            g = generalization_health(region, reps=2)
+            h["generalization"] = g
+            if not g.get("healthy", True):
+                h["healthy"] = False
+        except Exception as e:
+            h["generalization_error"] = str(e)
+            h["generalization"] = {"healthy": True, "verdict": "unknown"}
     h["healthy"] = is_healthy(h)
     return h
 
