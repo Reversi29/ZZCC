@@ -51,6 +51,9 @@ class TaskStrategyProfile:
     concept_diversity_mean: float
     pred_error_mean: float
     outcome_mean: float
+    sentience_arousal_mean: float = 0.0
+    memory_retrieval_mean: float = 0.0
+    inhibition_participation_mean: float = 0.0
 
     def is_mastered(self) -> bool:
         """该任务结构下是否"掌握"：高 outcome + 低预测误差。"""
@@ -65,22 +68,30 @@ class TaskStrategyProfile:
             "concept_diversity_mean": round(self.concept_diversity_mean, 4),
             "pred_error_mean": round(self.pred_error_mean, 4),
             "outcome_mean": round(self.outcome_mean, 4),
+            "sentience_arousal_mean": round(self.sentience_arousal_mean, 4),
+            "memory_retrieval_mean": round(self.memory_retrieval_mean, 4),
+            "inhibition_participation_mean": round(self.inhibition_participation_mean, 4),
             "mastered": self.is_mastered(),
         }
 
 
 def task_signature(concepts: Dict[str, float],
+                   signal_type: str = "",
                    min_weight: float = _SIG_MIN_WEIGHT,
                    max_concepts: int = _SIG_MAX_CONCEPTS) -> Tuple[str, ...]:
-    """从概念向量提取任务结构签名（稳定分组键）。
+    """从概念向量 + 信号类型提取任务结构签名（稳定分组键）。
+
+    signal_type 作前缀：同概念但不同信号类型（query vs approval_pending）
+    独立统计，不混组。无 signal_type 时不加前缀（向后兼容）。
 
     高权重概念主导，尾部噪声忽略，按权重降序截断后排序（保证确定性）。
     """
     if not concepts:
-        return ()
+        return ((signal_type,) if signal_type else ())
     kept = [(k, float(v)) for k, v in concepts.items() if float(v) >= min_weight]
     kept.sort(key=lambda kv: (-kv[1], kv[0]))
-    return tuple(k for k, _ in kept[:max_concepts])
+    names = tuple(k for k, _ in kept[:max_concepts])
+    return (signal_type,) + names if signal_type else names
 
 
 def aggregate_strategy(records: List[Dict[str, Any]]) -> List[TaskStrategyProfile]:
@@ -102,6 +113,9 @@ def aggregate_strategy(records: List[Dict[str, Any]]) -> List[TaskStrategyProfil
             concept_diversity_mean=_m("concept_diversity"),
             pred_error_mean=_m("pred_error"),
             outcome_mean=sum(float(r.get("outcome", 0.0)) for r in recs) / n,
+            sentience_arousal_mean=_m("sentience_arousal"),
+            memory_retrieval_mean=_m("memory_retrieval"),
+            inhibition_participation_mean=_m("inhibition_participation"),
         ))
     # 按 outcome 降序（高 outcome 任务结构优先）
     profiles.sort(key=lambda p: -p.outcome_mean)
@@ -136,14 +150,16 @@ class MetacognitionTracker:
                outcome: float) -> None:
         """记录一次推理的策略特征与结果。
 
-        task       = {"concepts": {...}}
+        task       = {"concepts": {...}, "signal_type": "..."}
         features   = {"confidence","urgency","concept_diversity","pred_error", ...}
         outcome    = 0~1 质量代理
         """
         concepts = task.get("concepts") or {}
+        sig_type = task.get("signal_type") or ""
         self.records.append({
-            "signature": task_signature(concepts),
+            "signature": task_signature(concepts, signal_type=sig_type),
             "concepts": dict(concepts),
+            "signal_type": sig_type,
             "features": dict(features),
             "outcome": float(outcome),
         })
@@ -154,9 +170,13 @@ class MetacognitionTracker:
     def aggregate(self) -> List[TaskStrategyProfile]:
         return aggregate_strategy(self.records)
 
-    def get_profile(self, concepts: Dict[str, float]) -> TaskStrategyProfile | None:
-        """查询当前任务结构的历史策略画像（回灌用）。"""
-        sig = task_signature(concepts)
+    def get_profile(self, concepts: Dict[str, float],
+                   signal_type: str = "") -> TaskStrategyProfile | None:
+        """查询当前任务结构的历史策略画像（回灌用）。
+
+        按 (signal_type, concepts) 精确匹配。无 signal_type 时向后兼容。
+        """
+        sig = task_signature(concepts, signal_type=signal_type)
         for p in self.aggregate():
             if p.task_signature == sig:
                 return p

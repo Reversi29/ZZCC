@@ -419,19 +419,33 @@ class ReasoningEngineV2:
         # 元认知记录：从真实推理统计策略特征（自主总结，非预设）
         try:
             _cv = concept_vector.concepts if hasattr(concept_vector, "concepts") else {}
+            # 感受唤醒：threat+safety+interest 均值（内在反应强度）
+            _sent = result.memory_updates.get("sentience", {})
+            _sentiments = _sent.get("sentiments", {}) if isinstance(_sent, dict) else {}
+            _arousal_dims = ["threat", "safety", "interest"]
+            _arousal = sum(float(_sentiments.get(d, 0.0)) for d in _arousal_dims) / 3.0
+            # 记忆检索强度：语义记忆检索命中的概念数占比
+            _mem = result.memory_updates.get("_v2", {}) if isinstance(
+                result.memory_updates.get("_v2"), dict) else {}
+            _concept_n = len(_cv)
+            _dominant = _mem.get("dominant_concepts", []) if isinstance(_mem, dict) else []
+            _memory_retrieval = min(1.0, len(_dominant) / 3.0) if _dominant else 0.0
             self.metacognition.record(
-                task={"concepts": _cv},
+                task={"concepts": _cv, "signal_type": signal.type or ""},
                 features={
                     "confidence": result.confidence,
                     "urgency": (signal.urgency or 0) / 100.0,
-                    "concept_diversity": min(1.0, len(_cv) / 5.0),
+                    "concept_diversity": min(1.0, _concept_n / 5.0),
                     "pred_error": 1.0 - result.confidence,
+                    "sentience_arousal": _arousal,
+                    "memory_retrieval": _memory_retrieval,
+                    "inhibition_participation": 0.0,
                 },
                 outcome=result.confidence,
             )
             self._stats["metacognition_records"] = self.metacognition._stats()["records"]
             # 回灌：陌生任务下调置信度（知道自己不会，更谨慎）
-            _profile = self.metacognition.get_profile(_cv)
+            _profile = self.metacognition.get_profile(_cv, signal_type=signal.type or "")
             if _profile is not None:
                 _calibrated = calibrate_confidence(result.confidence, _profile)
                 if abs(_calibrated - result.confidence) > 1e-6:
