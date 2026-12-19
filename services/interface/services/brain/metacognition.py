@@ -108,6 +108,23 @@ def aggregate_strategy(records: List[Dict[str, Any]]) -> List[TaskStrategyProfil
     return profiles
 
 
+def calibrate_confidence(confidence: float,
+                         profile: TaskStrategyProfile | None) -> float:
+    """元认知回灌：按历史策略画像校准置信度。
+
+    陌生任务（历史 mastered=False，低 outcome 高预测误差）→ 下调置信度，
+    更谨慎（网络知道自己"不会"）。掌握任务（mastered=True）→ 维持。
+    无历史画像 → 原样返回（零回归）。
+    """
+    if profile is None or profile.record_count < 3:
+        return confidence  # 样本不足不校准
+    if not profile.is_mastered():
+        # 陌生：按 outcome 缺口下调，最低保留 20%
+        gap = max(0.0, 0.5 - profile.outcome_mean)
+        return max(0.0, confidence * (1.0 - min(0.5, gap)))
+    return confidence
+
+
 class MetacognitionTracker:
     """元认知追踪器：记录推理，涌现任务→策略映射。"""
 

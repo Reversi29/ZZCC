@@ -22,7 +22,7 @@ from models.brain import CognitionResult, NeuralSignal
 from services.brain.perception import Perception, PerceptionResult
 from services.brain.sentience import SentienceNet, SentimentState, SentienceDrivenBudget, _lexeme_enabled
 from services.brain.cognitive_coder import CognitiveCoder, ConceptVector
-from services.brain.metacognition import MetacognitionTracker
+from services.brain.metacognition import MetacognitionTracker, calibrate_confidence
 from services.brain.reasoning import ReasoningEngine
 
 logger = logging.getLogger("brain.reasoning_v2")
@@ -430,6 +430,13 @@ class ReasoningEngineV2:
                 outcome=result.confidence,
             )
             self._stats["metacognition_records"] = self.metacognition._stats()["records"]
+            # 回灌：陌生任务下调置信度（知道自己不会，更谨慎）
+            _profile = self.metacognition.get_profile(_cv)
+            if _profile is not None:
+                _calibrated = calibrate_confidence(result.confidence, _profile)
+                if abs(_calibrated - result.confidence) > 1e-6:
+                    self._stats["metacognition_calibrations"] = self._stats.get("metacognition_calibrations", 0) + 1
+                    result.confidence = _calibrated
         except Exception:
             pass  # 元认知失败不阻塞主推理
 
