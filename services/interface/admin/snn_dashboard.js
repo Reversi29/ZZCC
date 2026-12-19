@@ -193,7 +193,7 @@ function drawSnn(container, status, graph, decisions) {
         <div style="display:flex;align-items:center;gap:10px">
           <div class="legend">
             <span class="legend-item"><span class="legend-dot" style="background:#58a6ff"></span>输入</span>
-            <span class="legend-item"><span class="legend-dot" style="background:#3fb950"></span>隐藏</span>
+            <span class="legend-item"><span class="legend-dot" style="background:#3fb950"></span>兴奋</span>
             <span class="legend-item"><span class="legend-dot" style="background:#f85149"></span>输出</span>
             <span class="legend-item"><span class="legend-dot" style="background:#bc8cff"></span>中继</span>
             <span class="legend-item"><span class="legend-dot" style="background:#d29922"></span>抑制</span>
