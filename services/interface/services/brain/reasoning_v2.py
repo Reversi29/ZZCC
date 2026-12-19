@@ -22,6 +22,7 @@ from models.brain import CognitionResult, NeuralSignal
 from services.brain.perception import Perception, PerceptionResult
 from services.brain.sentience import SentienceNet, SentimentState, SentienceDrivenBudget, _lexeme_enabled
 from services.brain.cognitive_coder import CognitiveCoder, ConceptVector
+from services.brain.metacognition import MetacognitionTracker
 from services.brain.reasoning import ReasoningEngine
 
 logger = logging.getLogger("brain.reasoning_v2")
@@ -162,6 +163,8 @@ class ReasoningEngineV2:
             "consistency_flags": 0,
             "concept_calls": 0,
         }
+        # 元认知：方法论自主总结（从真实推理统计任务→策略，非预设表）
+        self.metacognition = MetacognitionTracker(window=500)
 
     async def reason(
         self,
@@ -412,6 +415,23 @@ class ReasoningEngineV2:
                 result.reasoning += f" | [concepts] 主导概念: {desc}"
             else:
                 result.reasoning = f"[concepts] 主导概念: {desc}"
+
+        # 元认知记录：从真实推理统计策略特征（自主总结，非预设）
+        try:
+            _cv = concept_vector.concepts if hasattr(concept_vector, "concepts") else {}
+            self.metacognition.record(
+                task={"concepts": _cv},
+                features={
+                    "confidence": result.confidence,
+                    "urgency": (signal.urgency or 0) / 100.0,
+                    "concept_diversity": min(1.0, len(_cv) / 5.0),
+                    "pred_error": 1.0 - result.confidence,
+                },
+                outcome=result.confidence,
+            )
+            self._stats["metacognition_records"] = self.metacognition._stats()["records"]
+        except Exception:
+            pass  # 元认知失败不阻塞主推理
 
         return result
 
