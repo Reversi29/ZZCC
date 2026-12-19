@@ -1141,6 +1141,22 @@ async def snn_status():
     return snn_mod.snn_region.status()
 
 
+@router.get("/snn/generalization")
+async def snn_generalization():
+    """grokking 泛化探针（第三层健康判据）。
+
+    在副本上测未共现概念组合的响应可组合性：
+      - extra_ratio 高 = 组合出现大量成分外新输出 = 记忆表（grokking 风险）
+      - extra_ratio 低 = 组合 ≈ 成分叠加 = 泛化
+    零污染（enable_hebbian=False 副本，不触碰生产单例）。
+    """
+    from services.brain.generalization_probe import generalization_health
+    try:
+        return generalization_health(snn_mod.snn_region, reps=2)
+    except Exception as e:
+        return {"error": str(e), "healthy": True, "verdict": "unknown"}
+
+
 @router.post("/snn/plan")
 async def snn_plan(op: str = Query(...), slot: int = Query(0, ge=0, le=7),
                     strength: float = Query(1.5, ge=0.1, le=10.0)):

@@ -780,8 +780,6 @@ class SNNRegion:
         同类型信号可通过 payload 特征区分(如 approval_pending 小额→flag / 大额→escalate)。
         """
         neurons: List[int] = []
-        # 感觉-效应共享表征：收集本信号激活的概念（用于概念→表达映射）
-        self._active_concepts: Dict[str, float] = {}
         # 帧级时序注入重置：每信号开始清空，仅当本信号含 MFCC 帧序列时
         # 由 audio_mfcc 分支重新填充（避免上次推理的时序权重泄漏到本次）。
         self._last_timbre_temporal = None
