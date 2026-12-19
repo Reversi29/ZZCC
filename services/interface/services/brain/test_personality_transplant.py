@@ -21,6 +21,8 @@ from services.brain.personality_transplant import (
     map_bigfive_to_params,
     apply_profile_to_snn,
     remove_profile_from_snn,
+    apply_profile_to_region,
+    load_profile_from_env,
 )
 
 
@@ -92,6 +94,70 @@ class TestApplyAndRemove:
         apply_profile_to_snn(snn, BigFiveProfile.neutral())
         after = [n.threshold for n in snn.neurons[:16]]
         assert all(abs(a - b) < 1e-9 for a, b in zip(after, before))
+
+
+class TestProductionWiring:
+    def test_env_disabled_by_default(self):
+        """未设置 BRAIN_PERSONALITY → 不应用（零回归）。"""
+        import os
+        old = os.environ.get("BRAIN_PERSONALITY")
+        os.environ.pop("BRAIN_PERSONALITY", None)
+        try:
+            snn = _mk_snn()
+            before = [n.threshold for n in snn.neurons[:16]]
+            bias = apply_profile_to_region(snn)
+            after = [n.threshold for n in snn.neurons[:16]]
+            assert all(v == 0.0 for v in bias.values())
+            assert all(abs(a - b) < 1e-9 for a, b in zip(after, before))
+        finally:
+            if old is not None:
+                os.environ["BRAIN_PERSONALITY"] = old
+
+    def test_env_enabled_applies(self):
+        """BRAIN_PERSONALITY=1 + 高神经质 → 阈值降。"""
+        import os
+        old = os.environ.get("BRAIN_PERSONALITY")
+        old_ne = os.environ.get("BRAIN_PF_NEUROTISSIM")
+        os.environ["BRAIN_PERSONALITY"] = "1"
+        os.environ["BRAIN_PF_NEUROTISSIM"] = "0.9"
+        try:
+            snn = _mk_snn()
+            before = [n.threshold for n in snn.neurons[:16]]
+            bias = apply_profile_to_region(snn)
+            after = [n.threshold for n in snn.neurons[:16]]
+            assert bias["threshold_bias"] < 0
+            assert all(a <= b for a, b in zip(after, before))
+            assert any(a < b for a, b in zip(after, before))
+        finally:
+            if old is not None:
+                os.environ["BRAIN_PERSONALITY"] = old
+            else:
+                os.environ.pop("BRAIN_PERSONALITY", None)
+            if old_ne is not None:
+                os.environ["BRAIN_PF_NEUROTISSIM"] = old_ne
+            else:
+                os.environ.pop("BRAIN_PF_NEUROTISSIM", None)
+
+    def test_env_parses_clamped(self):
+        """越界得分夹到 0~1。"""
+        import os
+        old = os.environ.get("BRAIN_PERSONALITY")
+        old_o = os.environ.get("BRAIN_PF_OPENNESS")
+        os.environ["BRAIN_PERSONALITY"] = "1"
+        os.environ["BRAIN_PF_OPENNESS"] = "1.7"
+        try:
+            p = load_profile_from_env()
+            assert p is not None
+            assert p.openness == 1.0  # 夹到上限
+        finally:
+            if old is not None:
+                os.environ["BRAIN_PERSONALITY"] = old
+            else:
+                os.environ.pop("BRAIN_PERSONALITY", None)
+            if old_o is not None:
+                os.environ["BRAIN_PF_OPENNESS"] = old_o
+            else:
+                os.environ.pop("BRAIN_PF_OPENNESS", None)
 
 
 class TestInternalization:

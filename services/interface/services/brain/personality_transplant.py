@@ -177,3 +177,57 @@ def remove_profile_from_snn(snn) -> bool:
 def get_active_bias(snn) -> Dict[str, float]:
     """查询当前激活的偏置（未移植时返回全 0）。"""
     return getattr(snn, _ATTR, {k: 0.0 for k in BIAS_KEYS})
+
+
+# ── 生产接入：环境变量配置（默认关闭，符合项目惯例）───────
+PERSONALITY_ENV = "BRAIN_PERSONALITY"
+PF_ENV_KEYS = {
+    "openness": "BRAIN_PF_OPENNESS",
+    "conscientiousness": "BRAIN_PF_CONSCIENTIOUSNESS",
+    "extraversion": "BRAIN_PF_EXTRAVERSION",
+    "agreeableness": "BRAIN_PF_AGREEABLENESS",
+    "neuroticism": "BRAIN_PF_NEUROTISSIM",
+}
+
+
+def load_profile_from_env() -> Optional[BigFiveProfile]:
+    """从环境变量加载大五人格配置（生产接入）。
+
+    BRAIN_PERSONALITY=1 时启用；5 个得分从 BRAIN_PF_<DIM> 读，
+    默认 0.5（中性，无偏置）。未启用返回 None。
+
+    设计原则（项目惯例）：生产特性默认关闭，显式开启才生效。
+    默认中性人格 = 无行为改变 = 零回归。
+    """
+    import os
+    if os.environ.get(PERSONALITY_ENV, "") != "1":
+        return None
+    def _read(env_key: str, default: float = 0.5) -> float:
+        raw = os.environ.get(env_key, "")
+        if raw.strip() == "":
+            return default
+        try:
+            v = float(raw)
+        except ValueError:
+            return default
+        return max(0.0, min(1.0, v))
+    return BigFiveProfile(
+        openness=_read(PF_ENV_KEYS["openness"]),
+        conscientiousness=_read(PF_ENV_KEYS["conscientiousness"]),
+        extraversion=_read(PF_ENV_KEYS["extraversion"]),
+        agreeableness=_read(PF_ENV_KEYS["agreeableness"]),
+        neuroticism=_read(PF_ENV_KEYS["neuroticism"]),
+    ).clamped()
+
+
+def apply_profile_to_region(snn) -> Dict[str, float]:
+    """从环境变量应用人格到 SNN（生产启动路径）。
+
+    未启用时返回全 0 偏置（不改动网络）。
+    Returns:
+        应用的偏置 dict（未启用时全 0）。
+    """
+    profile = load_profile_from_env()
+    if profile is None:
+        return {k: 0.0 for k in BIAS_KEYS}
+    return apply_profile_to_snn(snn, profile)

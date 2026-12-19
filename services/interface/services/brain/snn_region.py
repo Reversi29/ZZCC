@@ -533,6 +533,20 @@ class SNNRegion:
         # 概念区冻结对齐: 概念预训练种子(220+)不参与结构可塑性演化
         self.snn.concept_freeze_start = _CONCEPT_NEURON_BASE
 
+        # ── 大五人格移植（生产接入，默认关闭）──
+        # 用户 2026-12-19: 内禀有涌现/移植/内化三个来源。把大五翻译成
+        # 调制参数移植给 SNN，长期内化，移除外挂参数后行为倾向保留 = 内化成功。
+        # BRAIN_PERSONALITY=1 启用；默认中性人格 = 无偏置 = 零回归。
+        try:
+            from services.brain.personality_transplant import apply_profile_to_region
+            self.personality_bias = apply_profile_to_region(self.snn)
+            if any(abs(v) > 1e-9 for v in self.personality_bias.values()):
+                logger.info("snn: personality transplanted %s", self.personality_bias)
+        except Exception as e:
+            # 人格移植失败不阻塞启动（降级：无偏置）
+            self.personality_bias = {}
+            logger.warning("snn: personality transplant failed (%s)", e)
+
         # ── 说话计划工作记忆回路（Plan Attractor）──
         # 用户 2026-12-01: plan buffer 不是 Python 对象，是 SNN 内在神经回路。
         # 240+ 高位，不碰核心/概念/动态区，ewc 固化防修剪打穿。
