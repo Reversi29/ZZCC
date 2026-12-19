@@ -22,7 +22,7 @@ from models.brain import CognitionResult, NeuralSignal
 from services.brain.perception import Perception, PerceptionResult
 from services.brain.sentience import SentienceNet, SentimentState, SentienceDrivenBudget, _lexeme_enabled
 from services.brain.cognitive_coder import CognitiveCoder, ConceptVector
-from services.brain.metacognition import MetacognitionTracker, calibrate_confidence
+from services.brain.metacognition import MetacognitionTracker, calibrate_confidence, _compute_outcome
 from services.brain.reasoning import ReasoningEngine
 
 logger = logging.getLogger("brain.reasoning_v2")
@@ -430,6 +430,12 @@ class ReasoningEngineV2:
             _concept_n = len(_cv)
             _dominant = _mem.get("dominant_concepts", []) if isinstance(_mem, dict) else []
             _memory_retrieval = min(1.0, len(_dominant) / 3.0) if _dominant else 0.0
+            # 一致性标志（来自 _validate_consistency 写入的 memory_updates["consistency"]）
+            _flags = result.memory_updates.get("consistency") or []
+            if isinstance(_flags, str):
+                _flags = [_flags]
+            # 质量代理：独立于 confidence（用一致性标志，避免自我指涉）
+            _outcome = _compute_outcome(result.confidence, list(_flags))
             self.metacognition.record(
                 task={"concepts": _cv, "signal_type": signal.type or ""},
                 features={
@@ -441,7 +447,7 @@ class ReasoningEngineV2:
                     "memory_retrieval": _memory_retrieval,
                     "inhibition_participation": 0.0,
                 },
-                outcome=result.confidence,
+                outcome=_outcome,
             )
             self._stats["metacognition_records"] = self.metacognition._stats()["records"]
             # 回灌：陌生任务下调置信度（知道自己不会，更谨慎）

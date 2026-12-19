@@ -20,8 +20,8 @@ class TestCalibrateConfidence:
         """无历史画像 → 不校准（零回归）。"""
         assert calibrate_confidence(0.8, None) == 0.8
 
-    def test_mastered_task_maintains(self):
-        """掌握的任务 → 置信度维持（不下调）。"""
+    def test_mastered_task_rewards(self):
+        """掌握的任务 → 温和奖励上调（双向校准）。"""
         t = MetacognitionTracker(window=100)
         for _ in range(5):
             t.record(task={"concepts": {"sequence": 0.9}},
@@ -30,7 +30,10 @@ class TestCalibrateConfidence:
         profile = t.get_profile({"sequence": 0.9})
         assert profile is not None and profile.is_mastered()
         new_conf = calibrate_confidence(0.6, profile)
-        assert abs(new_conf - 0.6) < 0.05, "掌握任务不应下调置信度"
+        # 0.6 + 0.10*0.95 = 0.695
+        assert new_conf > 0.6, "掌握任务应温和奖励上调"
+        assert new_conf <= 0.7, "奖励不超过 10%"
+        assert abs(new_conf - 0.695) < 0.01
 
     def test_unmastered_task_downgrades(self):
         """陌生任务（历史低 outcome）→ 置信度下调。"""

@@ -31,14 +31,59 @@
 """
 from __future__ import annotations
 
+import json
+import os
+import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 
 # 进入任务签名的概念权重阈值（低于此忽略，避免尾部噪声）
 _SIG_MIN_WEIGHT = 0.3
 # 签名保留的最大概念数
 _SIG_MAX_CONCEPTS = 5
+
+
+# 一致性标志：感受与决策冲突 → outcome 打折
+_CONSISTENCY_PENALTY = {
+    "threat_but_approved": 0.35,   # 威胁却批准
+    "confused_but_escalated": 0.40,  # 困惑却升级
+    "safe_but_escalated": 0.45,   # 安全却升级
+    "urgent_but_noaction": 0.30,  # 紧急却不动
+}
+
+
+def _compute_outcome(confidence: float,
+                     consistency_flags: List[str]) -> float:
+    """计算质量代理（独立于 confidence 的自变量，避免自我指涉）。
+
+    outcome 不再由 confidence 直接推出，而是基于：
+    - 决策一致性：感受与决策不冲突（_CONSISTENCY_PENALTY 打折）
+    - confidence 仅作基础权重（不一致时打折幅度更大）
+
+    高置信但威胁却批准 → 低 outcome（决策质量差）
+    高置信且一致 → 高 outcome
+
+    Args:
+        confidence: 决策置信度（基础分，但非唯一决定因素）
+        consistency_flags: 一致性冲突标志列表
+
+    Returns:
+        0~1 质量代理
+    """
+    base = max(0.0, min(1.0, float(confidence)))
+    if not consistency_flags:
+        return base
+    # 多个冲突取最严重（最低乘数）
+    worst = min((_CONSISTENCY_PENALTY.get(f, 1.0) for f in consistency_flags),
+                default=1.0)
+    return round(base * worst, 4)
+
+
+def _mastered_from_outcome(outcome_mean: float,
+                           pred_error_mean: float) -> bool:
+    """掌握判据：结果质量达标 + 预测误差可控。"""
+    return outcome_mean > 0.5 and pred_error_mean < 0.5
 
 
 @dataclass
@@ -124,27 +169,66 @@ def aggregate_strategy(records: List[Dict[str, Any]]) -> List[TaskStrategyProfil
 
 def calibrate_confidence(confidence: float,
                          profile: TaskStrategyProfile | None) -> float:
-    """元认知回灌：按历史策略画像校准置信度。
+    """元认知回灌：按历史策略画像双向校准置信度。
 
-    陌生任务（历史 mastered=False，低 outcome 高预测误差）→ 下调置信度，
-    更谨慎（网络知道自己"不会"）。掌握任务（mastered=True）→ 维持。
-    无历史画像 → 原样返回（零回归）。
+    双向（修复单向收敛陷阱）：
+    - 掌握任务（mastered=True）→ 温和奖励上调（+≤10%，封顶 1.0）。
+    - 陌生任务（mastered=False）→ 按缺口下调，最低保留 20%。
+    - 无画像 / 样本<3 → 原样返回（零回归）。
     """
     if profile is None or profile.record_count < 3:
         return confidence  # 样本不足不校准
-    if not profile.is_mastered():
-        # 陌生：按 outcome 缺口下调，最低保留 20%
-        gap = max(0.0, 0.5 - profile.outcome_mean)
-        return max(0.0, confidence * (1.0 - min(0.5, gap)))
-    return confidence
+    if profile.is_mastered():
+        # 掌握：温和奖励，confidence 越高奖励越多但封顶
+        reward = 0.10 * min(1.0, profile.outcome_mean)
+        return min(1.0, confidence + reward)
+    # 陌生：按 outcome 缺口下调，最低保留 20%
+    gap = max(0.0, 0.5 - profile.outcome_mean)
+    return max(0.0, confidence * (1.0 - min(0.5, gap)))
 
 
 class MetacognitionTracker:
-    """元认知追踪器：记录推理，涌现任务→策略映射。"""
+    """元认知追踪器：记录推理，涌现任务→策略映射。
 
-    def __init__(self, window: int = 200):
+    持久化：records 落盘到 config_data/metacognition_records.json，
+    重启不丢积累（修复坑2：原纯内存，重启归零）。
+    """
+
+    def __init__(self, window: int = 200,
+                 persist_path: Optional[str] = None):
         self.window = max(1, window)
         self.records: List[Dict[str, Any]] = []
+        self.persist_path = persist_path or os.path.join(
+            os.environ.get("BRAIN_CONFIG_DIR", "/app/config_data"),
+            "metacognition_records.json")
+        self._load()
+
+    def _load(self):
+        """从磁盘加载历史（重启不丢积累）。"""
+        try:
+            if os.path.exists(self.persist_path):
+                with open(self.persist_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                recs = data.get("records") if isinstance(data, dict) else None
+                if isinstance(recs, list):
+                    # 兼容：signature 落盘为 list，读回转 tuple
+                    self.records = []
+                    for r in recs[-self.window:]:
+                        r = dict(r)
+                        r["signature"] = tuple(r.get("signature", []))
+                        self.records.append(r)
+        except Exception:
+            pass  # 加载失败不阻塞
+
+    def _save(self):
+        """落盘（尽力而为，失败不阻塞推理）。"""
+        try:
+            os.makedirs(os.path.dirname(self.persist_path), exist_ok=True)
+            with open(self.persist_path, "w", encoding="utf-8") as f:
+                json.dump({"records": self.records[-self.window:]}, f,
+                          ensure_ascii=False)
+        except Exception:
+            pass
 
     def record(self, task: Dict[str, Any], features: Dict[str, Any],
                outcome: float) -> None:
@@ -166,6 +250,9 @@ class MetacognitionTracker:
         # 窗口淘汰
         if len(self.records) > self.window:
             self.records = self.records[-self.window:]
+        # 持久化（节流：每 5 条落盘一次，平衡 IO 与丢失）
+        if len(self.records) % 5 == 0:
+            self._save()
 
     def aggregate(self) -> List[TaskStrategyProfile]:
         return aggregate_strategy(self.records)
