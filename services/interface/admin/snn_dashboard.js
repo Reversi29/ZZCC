@@ -97,8 +97,8 @@ function drawSnn(container, status, graph, decisions) {
       </div>
       <div class="card">
         <div class="card-label">训练计数</div>
-        <div class="card-value ${(st.training_count || 0) > 20 ? 'yellow' : ''}">${st.training_count ?? '-'}</div>
-        <div class="card-sub">护栏阈值 20</div>
+        <div class="card-value ${(st.training_count || 0) > 60 ? 'yellow' : ''}">${st.training_count ?? '-'}</div>
+        <div class="card-sub">护栏阈值 60</div>
       </div>
       <div class="card">
         <div class="card-label">加强/惩罚比</div>
@@ -115,6 +115,46 @@ function drawSnn(container, status, graph, decisions) {
         <div class="card-value sm">${decisionTag(st.last_decision || '-')}</div>
         <div class="card-sub">conf ${st.last_confidence ?? '-'}</div>
       </div>
+    </div>
+
+    <!-- 第二行 KPI：泛化探针 + readiness 分量 + 结构健康（2026-12-19 用户：后台看板缺 SNN 指标） -->
+    <div class="grid">
+      <div class="card">
+        <div class="card-label">泛化探针</div>
+        <div class="card-value sm" id="gen-verdict">加载中...</div>
+        <div class="card-sub" id="gen-detail">memorized_ratio —</div>
+      </div>
+      <div class="card">
+        <div class="card-label">readiness</div>
+        <div class="card-value sm">${(status.readiness?.score ?? 0).toFixed(3)}</div>
+        <div class="card-sub" id="readiness-comp">分量...</div>
+      </div>
+      <div class="card">
+        <div class="card-label">EWC 保护边</div>
+        <div class="card-value">${st.ewc_protected_edges ?? net.ewc_count ?? '-'}</div>
+        <div class="card-sub">EWC 均值 ${net.ewc_mean ?? '-'}</div>
+      </div>
+      <div class="card">
+        <div class="card-label">发育演化</div>
+        <div class="card-value sm">${st.dyn_edges ?? '-'} 边</div>
+        <div class="card-sub">生长 ${st.dyn_grown_total ?? 0} · 修剪 ${st.dyn_pruned_total ?? 0} · 步长展布 ${st.dyn_step_spread ?? '-'}</div>
+      </div>
+      <div class="card">
+        <div class="card-label">预测编码</div>
+        <div class="card-value sm">匹配率 ${(st.prediction_match_prob ?? 0).toFixed(2)}</div>
+        <div class="card-sub">误差 ${st.prediction_error ?? '-'} · 中继放电 ${st.prediction_concept_relay_fired ?? 0}</div>
+      </div>
+      <div class="card">
+        <div class="card-label">学习率</div>
+        <div class="card-value sm">η+ ${net.eta_plus ?? '-'}</div>
+        <div class="card-sub">η− ${net.eta_minus ?? '-'} · 衰减 ${net.weight_decay ?? '-'}</div>
+      </div>
+    </div>
+
+    <!-- 泛化探针详情（加载后填充） -->
+    <div class="panel" id="gen-panel" style="display:none">
+      <div class="panel-title"><span>泛化探针详情（grokking）</span></div>
+      <div class="panel-body" id="gen-panel-body"></div>
     </div>
 
     <!-- 实时流面板（SSE：逐帧放电 + 共享神经元，流输出） -->
@@ -248,6 +288,12 @@ function drawSnn(container, status, graph, decisions) {
 
   // 启动 SSE 实时流（活动帧 + 共享神经元）
   initLiveStream();
+
+  // 加载泛化探针（grokking 判据，第三层）
+  loadGeneralizationProbe();
+
+  // 填充 readiness 分量（drawSnn 里未展示的 5 个分量）
+  fillReadinessComponents(status);
 
   // 首次加载后自动定位到拓扑面板（按钮/明细表可见）
   // scrollIntoView 比手动计算 scrollTo 更可靠（浏览器自行处理滚动容器）
@@ -1132,6 +1178,73 @@ function layoutForce(nodes, edges) {
   const result = { pos, fromCache: false };
   layoutCacheSave({ signature: sig, pos });
   return result;
+}
+
+// ── 泛化探针（grokking 第三层判据，2026-12-19 接入护栏）──
+async function loadGeneralizationProbe() {
+  const verdictEl = document.getElementById('gen-verdict');
+  const detailEl = document.getElementById('gen-detail');
+  const panel = document.getElementById('gen-panel');
+  if (!verdictEl) return;
+  try {
+    const g = await apiGet('/brain/snn/generalization');
+    const verdict = g.verdict || 'unknown';
+    const tag = verdict === 'generalizing' ? 'tag-green' :
+      verdict === 'memorizing' ? 'tag-red' : 'tag-yellow';
+    const text = verdict === 'generalizing' ? '泛化' :
+      verdict === 'memorizing' ? '记忆表' :
+      verdict === 'mixed' ? '混合' : verdict;
+    verdictEl.innerHTML = `<span class="tag ${tag}">${text}</span>`;
+    detailEl.textContent = `memorized_ratio ${(g.memorized_ratio ?? 0).toFixed(2)} · ${g.pairs_tested ?? 0} 对`;
+    if (panel) {
+      panel.style.display = '';
+      const body = document.getElementById('gen-panel-body');
+      if (body) {
+        const rows = (g.details || []).map(d => {
+          const pair = Array.isArray(d.pair) ? d.pair.join(' × ') : (d.pair || '-');
+          const ratio = d.extra_ratio ?? 0;
+          return `
+          <tr>
+            <td>${pair}</td>
+            <td>${ratio.toFixed(3)}</td>
+            <td>${(d.union_coverage ?? 0).toFixed(2)}</td>
+            <td style="color:${ratio > 0.4 ? '#f85149' : '#3fb950'}">${ratio > 0.4 ? '⚠ 记忆表' : '✓ 泛化'}</td>
+          </tr>`;
+        }).join('') || '<tr><td colspan="4" style="color:var(--text-dim)">无细节</td></tr>';
+        body.innerHTML = `
+          <div style="font-size:12px;color:var(--text-dim);margin-bottom:6px">
+            未共现概念组合探针：组合响应中成分外新输出占比（高=记忆表）
+          </div>
+          <table>
+            <thead><tr><th>组合</th><th>extra_ratio</th><th>并集覆盖</th><th>判定</th></tr></thead>
+            <tbody>${rows}</tbody>
+          </table>`;
+      }
+    }
+  } catch (e) {
+    verdictEl.innerHTML = '<span class="tag tag-yellow">加载失败</span>';
+    detailEl.textContent = e.message;
+  }
+}
+
+// ── readiness 5 分量（drawSnn 里只显示 score，分量缺失）──
+function fillReadinessComponents(status) {
+  const el = document.getElementById('readiness-comp');
+  if (!el) return;
+  const comp = (status.readiness || {}).components || {};
+  const names = {
+    explore_converged: '探索收敛',
+    representation_stable: '表征稳定',
+    teacher_aligned: '教师对齐',
+    ewc_consolidated: 'EWC固化',
+    self_consistent: '自洽',
+  };
+  const parts = Object.entries(comp).map(([k, v]) => {
+    const n = names[k] || k;
+    const color = v > 0.6 ? '#3fb950' : v > 0.4 ? '#d29922' : '#f85149';
+    return `<span style="color:${color}">${n} ${(v ?? 0).toFixed(2)}</span>`;
+  });
+  el.innerHTML = parts.join(' · ') || '<span style="color:var(--text-dim)">无分量</span>';
 }
 
 // ── 决策趋势图（ECharts） ──
