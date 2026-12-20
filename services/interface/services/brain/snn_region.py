@@ -4679,7 +4679,13 @@ class SNNRegion:
     # ── 持久化 ──────────────────────────────────────────────
 
     def _auto_save(self):
-        """自动保存网络状态和统计。"""
+        """自动保存网络状态和统计。
+
+        测试隔离：self.auto_save = False 时跳过（避免单测频繁写盘拖慢）。
+        生产默认 True（概念/神经元/连接不丢失）。
+        """
+        if not getattr(self, "auto_save", True):
+            return
         try:
             self.snn.save(self.save_path)
             if hasattr(self, "_stats"):

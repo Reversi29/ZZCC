@@ -32,6 +32,14 @@ def perceiver():
     return SaccadePerceiver(visual_encoder=None)
 
 
+def _new_region():
+    """构造 SNNRegion 并禁用自动保存（测试隔离，避免频繁写盘拖慢）。"""
+    from services.brain.snn_region import SNNRegion
+    r = SNNRegion()
+    r.auto_save = False
+    return r
+
+
 class TestScanDvsEvents:
     """DVS 扫视路径契约。"""
 
@@ -104,7 +112,7 @@ class TestDvsEndToEnd:
             "_visual_scan_temporal": temporal,
             "_visual_motion": motion,
         })
-        region = SNNRegion()
+        region = _new_region()
         neurons = region._encode_signal(sig)
         outputs, _, _, _ = region.snn.step_with_learning(
             neurons, 2.0, temporal_weights=region._merged_temporal())
@@ -112,7 +120,7 @@ class TestDvsEndToEnd:
 
         # 对照：纯 query 无视觉 → 0 放电
         sig_none = NeuralSignal(type="query", payload={})
-        region2 = SNNRegion()
+        region2 = _new_region()
         n2 = region2._encode_signal(sig_none)
         out2, _, _, _ = region2.snn.step_with_learning(n2, 2.0, temporal_weights=None)
         firing_none = [k for k, v in out2.items() if v]
@@ -135,3 +143,93 @@ class TestDvsEndToEnd:
         # 非恒定（真运动的标志；静止图扫视会产出恒定值）
         assert len(set(round(s, 5) for s in strengths)) > 1, \
             f"运动强度应随样本变化，实际恒为 {strengths}"
+
+
+class TestSpatialBypass:
+    """空间分箱直连：绕过规则教师的 DVS 空间特征进概念通道。
+
+    根因（2026-12-20 诊断）：_visual_to_concepts 为 FA 业务图标调的阈值规则，
+    DVS 重建帧是灰度单色（red=green=blue、saturation≈0、edge≈0）→ 全分支
+    失败 → 回 default 判 danger。每帧只有 1 概念，4 个手势样本概念序列
+    完全相同（强度总和 22.405/22.404/22.411/22.399）。
+    修复：scan_dvs_events 把非空空间分箱注册为 spatial_bin_N 概念，
+    空间分布以连续强度进概念通道，不经过 _visual_to_concepts。
+    """
+
+    def test_spatial_bins_registered(self):
+        """不同质心样本 → 不同 spatial_bin 概念（空间信息保留）。"""
+        from services.brain.cognitive_coder import SaccadePerceiver
+        perc = SaccadePerceiver(visual_encoder=None)
+        r1 = perc.scan_dvs_events(_make_events(cx=0.2, cy=0.2), n_frames=4)
+        r2 = perc.scan_dvs_events(_make_events(cx=0.8, cy=0.8), n_frames=4)
+        bins1 = {k for wp in r1["path"] for k in (wp.get("concepts") or {}) if k.startswith("spatial_bin_")}
+        bins2 = {k for wp in r2["path"] for k in (wp.get("concepts") or {}) if k.startswith("spatial_bin_")}
+        assert bins1 and bins2, "两个样本都应注册空间分箱概念"
+        # 不同质心 → 空间分箱集合不同（空间位置信息被保留）
+        assert bins1 != bins2, f"不同质心应产不同空间分箱，实际 {bins1} vs {bins2}"
+
+    def test_spatial_concepts_in_temporal(self):
+        """_scan_temporal_from_path 展开后，spatial_bin 概念进入时序帧。"""
+        from services.brain.cognitive_coder import SaccadePerceiver
+        from services.brain.reasoning_v2 import _scan_temporal_from_path
+        perc = SaccadePerceiver(visual_encoder=None)
+        res = perc.scan_dvs_events(_make_events(cx=0.5, cy=0.5), n_frames=8)
+        temporal = _scan_temporal_from_path(res["path"])
+        assert len(temporal) == 8
+        has_spatial = any(any(k.startswith("spatial_bin_") for k in fr)
+                          for fr in temporal)
+        assert has_spatial, "时序帧应含 spatial_bin 概念"
+
+    def test_different_samples_distinct_output(self):
+        """端到端：不同样本输出放电模式应区分（0 区分度 → 高区分度）。"""
+        from services.brain.cognitive_coder import SaccadePerceiver
+        from services.brain.reasoning_v2 import _scan_temporal_from_path
+        from services.brain.snn_region import SNNRegion
+        from models.brain import NeuralSignal
+        perc = SaccadePerceiver(visual_encoder=None)
+        # 复用单个 SNNRegion（构造 4.5s，循环重建会累积超时）
+        r = _new_region()
+        patterns = set()
+        for i in range(3):
+            res = perc.scan_dvs_events(
+                _make_events(seed=i, cx=0.2 + i * 0.15, cy=0.3 + i * 0.1),
+                n_frames=16)
+            temporal = _scan_temporal_from_path(res["path"])
+            sig = NeuralSignal(type="query", payload={"_visual_scan_temporal": temporal})
+            nids = r._encode_signal(sig)
+            m = r._merged_temporal()
+            o, _, _, _ = r.snn.step_with_learning(nids, 2.0, temporal_weights=m)
+            firing = tuple(sorted(k for k, v in o.items() if v))
+            patterns.add(firing)
+        assert len(patterns) >= 2, \
+            f"不同样本应产生不同放电模式（区分度），实际 {len(patterns)}/3"
+
+
+class TestTemporalFullExpansion:
+    """时序完整展开：step_with_learning 不再截断长时序。
+
+    根因（2026-12-20 诊断）：for step in range(10) + 早停 fired_outputs
+    and step>=3 → DVS 16 帧只展开 4 帧（activity_trace 长度=4），75% 时序
+    信息被丢弃。修复：n_steps=max(10, len(temporal_weights))，时序未跑完
+    不早停。
+    """
+
+    def test_16_frames_fully_expanded(self):
+        """16 帧时序应全部展开（activity_trace 长度≥16 或输出稳定）。"""
+        from services.brain.cognitive_coder import SaccadePerceiver
+        from services.brain.reasoning_v2 import _scan_temporal_from_path
+        from services.brain.snn_region import SNNRegion
+        from models.brain import NeuralSignal
+        perc = SaccadePerceiver(visual_encoder=None)
+        res = perc.scan_dvs_events(_make_events(seed=7), n_frames=16)
+        temporal = _scan_temporal_from_path(res["path"])
+        assert len(temporal) == 16
+        sig = NeuralSignal(type="query", payload={"_visual_scan_temporal": temporal})
+        r = _new_region()
+        nids = r._encode_signal(sig)
+        m = r._merged_temporal()
+        _, _, _, trace = r.snn.step_with_learning(nids, 2.0, temporal_weights=m)
+        # 时序注入帧数（16）应被完整消费：trace 记录到至少最后一帧
+        # （trace 只在有活动时 append，空步可能跳过，但最后帧应被记录）
+        max_step = max((t["step"] for t in trace), default=-1)
+        assert max_step >= 15, f"时序应展开到最后一帧，实际最大 step={max_step}"

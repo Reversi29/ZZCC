@@ -2097,8 +2097,18 @@ class SNN:
         # 而非只有最终单发决策。不改变权重/拓扑，纯观测副产品。
         activity_trace: list[dict] = []
 
+        # ── 时间步数自适应：时序帧序列是逐帧展开，帧数即所需步数 ──
+        # 视觉/声学时序注入（temporal_weights）要求每帧一个时间步。
+        # 固定 10 步 + 输出早停会截断长时序（DVS 16 帧只展开 4 帧，
+        # 75% 时序信息被丢弃）。改为：帧数 > 10 时按帧数扩展步数，
+        # 但时序注入时不做输出早停（时序帧未跑完不退出，保证完整展开）。
+        n_temporal = len(temporal_weights) if temporal_weights else 0
+        n_steps = max(10, n_temporal)
+        # 安全阀：避免病态输入导致无限循环（上限 64 步，超过即截断）
+        n_steps = min(n_steps, 64)
+
         # 运行多个时间步（信号需要传播）
-        for step in range(10):
+        for step in range(n_steps):
             # 速率编码：每步重新注入连续通道（感觉输入持续存在）
             # 但只在第一拍之后注入（首拍已有 inject_weighted），避免双倍叠加
             if sustain_weights and step > 0:
@@ -2147,10 +2157,13 @@ class SNN:
             # is_firing 只在放电那一步为 True，信号传播完就变 False，
             # 导致循环后采样恒空 → EWC 永不累积（shadow ewc_count=0 的根因）。
 
-            # 如果输出已稳定，提前退出
-            fired_outputs = [nid for nid, v in outputs.items() if v]
-            if fired_outputs and step >= 3:
-                break
+            # 如果输出已稳定，提前退出（仅当无时序帧待注入时）
+            # 时序注入未跑完（step < n_temporal）时不早停——
+            # 视觉/声学帧序列要求完整展开，输出早停会丢弃后续帧。
+            if not (temporal_weights and step < n_temporal):
+                fired_outputs = [nid for nid, v in outputs.items() if v]
+                if fired_outputs and step >= 3:
+                    break
 
         # ── 微学习 ──
         # 1. 更新 EWC 重要性

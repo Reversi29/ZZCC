@@ -2492,12 +2492,43 @@ class SaccadePerceiver:
                 if len(sel) > 0:
                     cx = float(sel[:, 0].mean()) / sensor
                     cy = float(sel[:, 1].mean()) / sensor
+                    # 空间分布直方图（8×8 分箱）——绕过规则教师直连的原始空间信息
+                    gx = np.clip((sel[:, 0] / sensor * 8).astype(int), 0, 7)
+                    gy = np.clip((sel[:, 1] / sensor * 8).astype(int), 0, 7)
+                    sp_hist = np.bincount(gy * 8 + gx, minlength=64).astype(float)
+                    sp_hist = sp_hist / (sp_hist.sum() + 1e-9)
+                    # 极性比例（on/off 不对称——运动方向/速度的弱线索）
+                    pol = float(np.mean(sel[:, 2] >= 0.5))
+                    spatial = {
+                        "hist": sp_hist.tolist(),
+                        "cx": cx,
+                        "cy": cy,
+                        "pol": pol,
+                        "n": int(len(sel)),
+                    }
                 else:
                     cx, cy = 0.5, 0.5
+                    spatial = {"hist": [], "cx": 0.5, "cy": 0.5, "pol": 0.5, "n": 0}
                 win = {"center_x": cx, "center_y": cy, "radius": radius}
                 pr = self._run_window(frame_path, win)
                 pr["window"] = win
                 pr["frame_index"] = i
+                pr["spatial"] = spatial
+                # 空间分箱概念直连（绕过规则教师）：
+                # _run_window 的 concepts 对 DVS 灰度帧（red=green=blue、
+                # saturation≈0、edge≈0）全落 default 判 danger，抹平 8×8
+                # 空间信息（2026-12-20 诊断：4 个手势样本概念序列完全相同）。
+                # 改为把非空分箱作为空间概念名注入 concepts——_scan_temporal_from_path
+                # 展开后 _ensure_concept_channel 将其注册为概念通道，
+                # 空间分布以连续强度进入概念通道 nid，不经过 _visual_to_concepts。
+                c = pr.get("concepts") or {}
+                if not isinstance(c, dict):
+                    c = {}
+                hist = spatial.get("hist") or []
+                for idx, density in enumerate(hist):
+                    if density > 0.02:  # 非空分箱（>2% 事件密度）才注册
+                        c[f"spatial_bin_{idx}"] = min(1.0, float(density) * 1.5)
+                pr["concepts"] = c
                 path_results.append(pr)
                 self._saliency_memory[self._window_key(win)] = max(
                     self._saliency_memory.get(self._window_key(win), 0.0), pr["saliency"])
