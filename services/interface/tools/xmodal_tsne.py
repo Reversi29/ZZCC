@@ -37,13 +37,22 @@ def load_mnist():
 
 
 def visual_temporal_from_mnist(img, n_frames=16):
+    """MNIST 图 → 扫视时序（完整 8×8 空间直方图）。"""
     concepts = []
     for fr in range(n_frames):
         row = (fr * 28) // n_frames
         active_cols = np.where(img[row] > 0.5)[0]
         if len(active_cols) > 0:
-            centroid = int(active_cols.mean() * 8 / 28)
-            concepts.append({f"spatial_bin_{centroid}": 0.8})
+            gy = min(7, max(0, int(row * 8 / 28)))
+            gxs = np.clip((active_cols * 8 // 28).astype(int), 0, 7)
+            counts = np.bincount(gxs, minlength=8).astype(float)
+            total = counts.sum() + 1e-9
+            c = {}
+            for gx_i, cnt in enumerate(counts):
+                if cnt / total > 0.02:
+                    idx = gy * 8 + gx_i
+                    c[f"spatial_bin_{idx}"] = min(1.0, float(cnt) / total * 1.5)
+            concepts.append(c if c else {})
         else:
             concepts.append({})
     return concepts
@@ -82,19 +91,21 @@ def main():
         idx = np.where(labs == digit)[0][0]
         img = imgs[idx]
         vt = visual_temporal_from_mnist(img)
-        wav_path = f"/tmp/xmod_audio/digit_{digit}.wav"
+        wav_path = f"/tmp/xmod_speakers/Sinji_{digit}.wav"
         if not os.path.exists(wav_path):
             continue
-        from services.brain.acoustic import load_pcm, extract_mfcc
-        mfcc_frames = extract_mfcc(*load_pcm(wav_path))
+        from services.brain.acoustic import load_pcm, extract_mfcc, extract_f0
+        samples, sr = load_pcm(wav_path)
+        mfcc_frames = extract_mfcc(samples, sr)
+        f0_frames = extract_f0(samples, sr)
         if not mfcc_frames:
             continue
 
         # 三路注入
         for modality, payload in [
             ("vis", {'_visual_scan_temporal': vt}),
-            ("aud", {'audio_mfcc': mfcc_frames, 'text': pinyin[digit]}),
-            ("both", {'_visual_scan_temporal': vt, 'audio_mfcc': mfcc_frames, 'text': pinyin[digit]}),
+            ("aud", {'audio_mfcc': mfcc_frames, 'audio_f0': f0_frames, 'text': pinyin[digit]}),
+            ("both", {'_visual_scan_temporal': vt, 'audio_mfcc': mfcc_frames, 'audio_f0': f0_frames, 'text': pinyin[digit]}),
         ]:
             region._last_visual_temporal = None
             region._last_acoustic_temporal = None
