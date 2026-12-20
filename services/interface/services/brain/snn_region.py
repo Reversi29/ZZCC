@@ -907,7 +907,7 @@ class SNNRegion:
                             # 静态指纹（list[float]）才走一次性注入。
                             # 时序维度：保留「音色如何随时间变化」（如 a→i 滑动）。
                             temporal = self._phoneme_ch.timbre_temporal_from_mfcc_frames(
-                                amfcc)
+                                amfcc, adaptive=True)
                             self._last_timbre_temporal = temporal
                             # 首帧音色槽也做一次静态注入，保证窗口早期有音色信号
                             # （避免时序注入全部落在 step>0、首拍无音色）。

@@ -303,17 +303,21 @@ class PhonemeChannel:
     # 帧级版本保留时间轴：MFCC 逐帧序列 → 每帧量化到音色槽 → 逐时间步注入。
     # 让 SNN 感知「音色如何随时间变化」——如元音从 a 滑到 i（共振峰移动）。
     def timbre_temporal_from_mfcc_frames(
-        self, frames_mfcc: List[List[float]], max_steps: int = 10
+        self, frames_mfcc: List[List[float]], max_steps: int = 10,
+        adaptive: bool = False,
     ) -> List[Dict[int, float]]:
         """MFCC 帧序列 → 逐时间步音色槽注入权重。
 
-        帧 f 的 MFCC → c0 → 音色槽 nid → 在时间步 f 注入。
+        帧 f 的 MFCC → c1 → 音色槽 nid → 在时间步 f 注入。
         时序展开：帧 0 在第 0 步注入，帧 1 在第 1 步注入……
         这是「刺激演化」而非「刺激持续」（sustain）——每步注入不同帧。
 
         Args:
             frames_mfcc: MFCC 逐帧序列 [[c0..c7], ...]（extract_mfcc 输出）
             max_steps: 决策窗口步数上限（step_with_learning 默认 10）
+            adaptive: True 时用动态 min-max 归一化（每段音频 c1 的
+                min-max 拉伸到全槽 0-7），充分利用帧级动态范围。
+                默认 False 保持固定 tanh(c1/4) 标定（兼容既有行为）。
 
         Returns:
             [{nid: strength}, ...]，列表下标 = 时间步；
@@ -327,16 +331,37 @@ class PhonemeChannel:
             frames_mfcc = [
                 frames_mfcc[int(i * step_size)] for i in range(max_steps)
             ]
+        # 动态归一化：计算全部帧 c1 的 min/max，拉伸到全槽
+        import math as _m
+        _c1_lo = None
+        _c1_hi = None
+        if adaptive:
+            _c1_vals = [f[1] for f in frames_mfcc if len(f) > 1]
+            if _c1_vals:
+                _c1_lo = min(_c1_vals)
+                _c1_hi = max(_c1_vals)
         temporal: List[Dict[int, float]] = []
         for fi, mfcc in enumerate(frames_mfcc):
-            nids = self.timbre_nids_from_mfcc(mfcc)
-            # 帧强度：跨音色槽中继阈值（0.95），但保持亚阈值不触发隐藏层
-            # AND 门——音色槽→中继 0.30，膜电位 2.5 → 中继收到 0.75，
-            # 低于中继阈值 0.95，纯亚阈值调制。档位槽精确组合不受扰动。
-            if nids:
-                temporal.append({nid: 2.5 for nid in nids})
+            if adaptive and _c1_lo is not None and _c1_hi is not None and len(mfcc) > 1:
+                # 动态 min-max 归一化到 [0,1]
+                _rng = (_c1_hi - _c1_lo) if _c1_hi > _c1_lo else 1.0
+                _norm = max(0.0, min(1.0, (mfcc[1] - _c1_lo) / _rng))
+                _slot = max(0, min(_TIMBRE_SLOTS - 1, int(_norm * _TIMBRE_SLOTS)))
+                _nid = _TIMBRE_BASE + _slot
+                try:
+                    self._ensure(_nid)
+                    temporal.append({_nid: 2.5})
+                except Exception:
+                    temporal.append({})
             else:
-                temporal.append({})
+                nids = self.timbre_nids_from_mfcc(mfcc)
+                # 帧强度：跨音色槽中继阈值（0.95），但保持亚阈值不触发隐藏层
+                # AND 门——音色槽→中继 0.30，膜电位 2.5 → 中继收到 0.75，
+                # 低于中继阈值 0.95，纯亚阈值调制。档位槽精确组合不受扰动。
+                if nids:
+                    temporal.append({nid: 2.5 for nid in nids})
+                else:
+                    temporal.append({})
         return temporal
 
     # ── F0 轨迹频带注入（2026-12-15，感知侧句内韵律记忆）──
