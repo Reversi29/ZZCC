@@ -67,37 +67,25 @@ def events_from_pixels(img, n_frames=16, sensor=128):
                      fid.astype(float)], axis=1)
 
 
-def acoustic_temporal_from_digit(digit, n_frames=16):
-    """声学路：数字 → 合成音色时序。
+def acoustic_signal(digit):
+    """声学路：数字 → MFCC 帧 + 文本，走完整 audio_mfcc 管线。
 
-    数字 0-9 映射到音色槽 1080-1087（digit % 8），每帧注入该档位。
-    模拟"听到数字"——音色档位编码数字类别。
+    数字映射到 MFCC c1（数字越高 c1 越高），音色槽 1080-1087 量化。
+    需带 text（音频管线嵌套在 if text and _has_etymology 内）。
     """
-    slot = digit % 8
-    timbre_nid = 1080 + slot
-    temporal = []
-    # 音色持续注入（速率编码：刺激持续→持续放电）
-    for _ in range(n_frames):
-        # 音色槽强度 + F0 基础音高（数字越高音越高）
-        temporal.append({
-            timbre_nid: 0.8 + digit * 0.02,
-            # F0 频带槽（简单：数字映射到频带 0-7）
-            1090 + (digit % 8): 0.3 + digit * 0.03,
-        })
-    return temporal
+    c1 = 4.0 + digit * 1.0  # 数字→c1（分散到不同音色槽）
+    mfcc = [[0.5, c1, 1.0, 0.5] for _ in range(16)]
+    # 数字拼音（触发音频管线需要 text）
+    pinyin = ('ling','yi','er','san','si','wu','liu','qi','ba','jiu')[digit]
+    return {'audio_mfcc': mfcc, 'text': pinyin}
 
 
-def concept_activations(region, vis_temporal, aud_temporal, perc,
-                        from_visual=True, from_acoustic=True):
-    """注入并返回概念区激活 nid 集合。"""
+def concept_activations(region, payload, n_frames=16):
+    """注入 payload 并返回概念区激活 nid 集合。
+
+    payload 可含 _visual_scan_temporal（视觉）和 audio_mfcc/text（声学）。
+    """
     from models.brain import NeuralSignal
-    payload = {}
-    if from_visual and vis_temporal is not None:
-        payload['_visual_scan_temporal'] = vis_temporal
-    # 声学：直接填 _last_acoustic_temporal（绕过 MFCC 管线）
-    region._last_acoustic_temporal = aud_temporal if from_acoustic else None
-    region._last_visual_temporal = vis_temporal if from_visual else None
-
     sig = NeuralSignal(type='query', payload=payload)
     nids = region._encode_signal(sig)
     merged = region._merged_temporal()
@@ -107,9 +95,8 @@ def concept_activations(region, vis_temporal, aud_temporal, perc,
     for frame in (activity or []):
         if isinstance(frame, dict) and 'active' in frame:
             active.update(frame['active'])
-    # 概念区 nid（220-499）
-    return {n for n in active if CONCEPT_ZONE[0] <= n < CONCEPT_ZONE[1]}, \
-        outputs
+    return ({n for n in active if CONCEPT_ZONE[0] <= n < CONCEPT_ZONE[1]},
+            outputs, merged)
 
 
 def jaccard(a, b):
@@ -138,13 +125,12 @@ def main():
         for gi in idxs:
             img = imgs[gi]
             vt = visual_temporal(img, perc)
-            at = acoustic_temporal_from_digit(digit)
-            c_vis, out_vis = concept_activations(
-                region, vt, None, perc, from_visual=True, from_acoustic=False)
-            c_aud, out_aud = concept_activations(
-                region, None, at, perc, from_visual=False, from_acoustic=True)
-            c_both, out_both = concept_activations(
-                region, vt, at, perc, from_visual=True, from_acoustic=True)
+            payload_vis = {'_visual_scan_temporal': vt}
+            payload_aud = acoustic_signal(digit)
+            payload_both = {**payload_vis, **payload_aud}
+            c_vis, out_vis, _ = concept_activations(region, payload_vis)
+            c_aud, out_aud, _ = concept_activations(region, payload_aud)
+            c_both, out_both, _ = concept_activations(region, payload_both)
             jac = jaccard(c_vis, c_aud)
             results.append((digit, len(c_vis), len(c_aud), len(c_both),
                            jac, out_vis, out_aud, out_both))

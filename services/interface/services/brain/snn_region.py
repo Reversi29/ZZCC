@@ -973,6 +973,36 @@ class SNNRegion:
                                 _s.update(_pt[_si])
                             _merged.append(_s)
                         self._last_acoustic_temporal = _merged or None
+                        # ── 声学→概念通道映射（2026-12-20，跨模态无感映射）──
+                        # 音色槽（1080-1087）是感知输入，概念通道（220+）是
+                        # 共享表征层。声学注入后把激活的音色槽映射到概念名
+                        # timbre_<slot>，经 _ensure_concept_channel 注册为概念
+                        # 通道——让声学与视觉在概念区汇聚（无感映射：
+                        # 看到"7"和听到"七"激活同一概念）。
+                        # 与视觉的 _visual_scan_temporal→概念通道同构。
+                        try:
+                            _aud_frames: List[Dict[int, float]] = []
+                            for _fi in range(len(self._last_acoustic_temporal or [])):
+                                _s = self._last_acoustic_temporal[_fi]
+                                _step_nids: Dict[int, float] = {}
+                                for _nid, _strength in _s.items():
+                                    if 1080 <= _nid < 1088:
+                                        _slot = _nid - 1080
+                                        _cnid = self._ensure_concept_channel(
+                                            f"timbre_{_slot}")
+                                        if _cnid is not None:
+                                            _step_nids[_cnid] = max(
+                                                _step_nids.get(_cnid, 0.0),
+                                                1.0 + float(_strength or 0.0) * 2.0)
+                                _aud_frames.append(_step_nids)
+                            # 把音色概念通道合并回声学时序（保留 F0/停顿槽）
+                            if _aud_frames:
+                                self._last_acoustic_temporal = [
+                                    {**_aud_frames[i], **(_merged[i] if i < len(_merged) else {})}
+                                    for i in range(len(_aud_frames))
+                                ] or None
+                        except Exception:
+                            pass
                 except Exception:
                     self._last_f0_temporal = None
                     self._last_pause_temporal = None
