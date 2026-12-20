@@ -40,13 +40,30 @@ def load_mnist():
 
 
 def visual_temporal_from_mnist(img, n_frames=16):
+    """MNIST 图 → 扫视时序（完整 8×8 空间直方图，非单点 centroid）。
+
+    粒度提升：每帧非空分箱都注册为 spatial_bin_{idx}（最多 64 档），
+    而非单点 centroid（只有 1 个分箱）。空间分布以连续强度进入概念通道。
+    """
     concepts = []
     for fr in range(n_frames):
         row = (fr * 28) // n_frames
         active_cols = np.where(img[row] > 0.5)[0]
         if len(active_cols) > 0:
-            centroid = int(active_cols.mean() * 8 / 28)
-            concepts.append({f"spatial_bin_{centroid}": 0.8})
+            # 完整 8×8 直方图：该行激活列的 gx 分布（gy = 扫视行）
+            gy = min(7, max(0, int(row * 8 / 28)))
+            gxs = np.clip((active_cols * 8 // 28).astype(int), 0, 7)
+            counts = np.bincount(gxs, minlength=8).astype(float)
+            total = counts.sum() + 1e-9
+            c = {}
+            for gx_i, cnt in enumerate(counts):
+                if cnt / total > 0.02:  # 非空分箱（>2% 密度）
+                    idx = gy * 8 + gx_i
+                    c[f"spatial_bin_{idx}"] = min(1.0, float(cnt) / total * 1.5)
+            if c:
+                concepts.append(c)
+            else:
+                concepts.append({})
         else:
             concepts.append({})
     return concepts
