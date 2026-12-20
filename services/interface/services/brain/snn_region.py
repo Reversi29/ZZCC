@@ -986,14 +986,26 @@ class SNNRegion:
                                 _s = self._last_acoustic_temporal[_fi]
                                 _step_nids: Dict[int, float] = {}
                                 for _nid, _strength in _s.items():
+                                    _cnid = None
                                     if 1080 <= _nid < 1088:
+                                        # 音色槽 → timbre_<slot>
                                         _slot = _nid - 1080
                                         _cnid = self._ensure_concept_channel(
                                             f"timbre_{_slot}")
-                                        if _cnid is not None:
-                                            _step_nids[_cnid] = max(
-                                                _step_nids.get(_cnid, 0.0),
-                                                1.0 + float(_strength or 0.0) * 2.0)
+                                    elif 1088 <= _nid < 1092:
+                                        # F0 轨迹频带槽 → pitch_<band>
+                                        _band = _nid - 1088
+                                        _cnid = self._ensure_concept_channel(
+                                            f"pitch_{_band}")
+                                    elif 1092 <= _nid < 1094:
+                                        # 停顿槽 → pause_<type>
+                                        _ptype = _nid - 1092
+                                        _cnid = self._ensure_concept_channel(
+                                            f"pause_{_ptype}")
+                                    if _cnid is not None:
+                                        _step_nids[_cnid] = max(
+                                            _step_nids.get(_cnid, 0.0),
+                                            1.0 + float(_strength or 0.0) * 2.0)
                                 _aud_frames.append(_step_nids)
                             # 把音色概念通道合并回声学时序（保留 F0/停顿槽）
                             if _aud_frames:
