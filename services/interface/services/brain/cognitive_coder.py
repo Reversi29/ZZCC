@@ -2421,6 +2421,100 @@ class SaccadePerceiver:
                 fused[concept] = fused.get(concept, 0.0) + act * w
         return fused
 
+    def scan_dvs_events(self, events: Any, n_frames: int = 16,
+                     frame_dir: Optional[str] = None) -> Dict[str, Any]:
+        """主动感知扫视 DVS 事件流（事件相机数据）。
+
+        与 scan_image 的区别：图像是静止的，扫视窗口在空间上移动；
+        事件流是动态的，扫视窗口应跟着「运动焦点」移动。本方法用每帧
+        事件的质心作为窗口中心——对应「眼睛跟随运动目标」的生理机制，
+        而非固定网格采样。
+
+        帧重建与 scan_image 共享的特征/概念/显著性管线一致，保证两类视觉
+        输入（静态图 / 事件流）在 SNN 侧走同一概念通道，不引入分叉。
+
+        Args:
+            events: (N,4) 事件数组，列序 [x, y, p, t]（DVS 标准格式）。
+                x/y 为传感器坐标，p∈{0,1} 为极性，t 为时间戳（单调非递减）。
+            n_frames: 重建帧数（同时即扫视窗口数）
+            frame_dir: 重建帧 PNG 落盘目录；None 时用临时目录（自动清理）
+
+        Returns:
+            与 scan_image 同构：
+            {"fused_concepts", "path", "dominant_concept"}
+        """
+        import numpy as np
+        from PIL import Image
+        import tempfile
+        import shutil
+
+        events = np.asarray(events)
+        # 空/None/维度错误/列数不足 → 统一 error 兜底（与 scan_image 一致）
+        if events.ndim != 2 or events.shape[0] == 0 or events.shape[1] < 4:
+            return {"fused_concepts": {}, "path": [], "dominant_concept": None,
+                    "error": "invalid events"}
+
+        x, y, p, t = (events[:, 0].astype(float), events[:, 1].astype(float),
+                      events[:, 2].astype(float), events[:, 3].astype(float))
+        sensor = 128
+        t_min, t_max = float(t.min()), float(t.max())
+        if t_max - t_min < 1e-9:
+            t_norm = np.zeros(len(t), dtype=float)
+        else:
+            t_norm = (t - t_min) / (t_max - t_min)
+        frame_idx = np.clip((t_norm * n_frames).astype(int), 0, n_frames - 1)
+
+        tmp = frame_dir
+        own_tmp = False
+        if tmp is None:
+            tmp = tempfile.mkdtemp(prefix="dvs_frames_")
+            own_tmp = True
+        else:
+            os.makedirs(tmp, exist_ok=True)
+
+        path_results: List[Dict[str, Any]] = []
+        radius = self.SCALE_POOL[0]
+        try:
+            for i in range(n_frames):
+                mask = frame_idx == i
+                sel = events[mask]
+                acc = np.zeros((sensor, sensor), dtype=np.float32)
+                if len(sel) > 0:
+                    for xi, yi, pi in zip(sel[:, 0].astype(int),
+                                         sel[:, 1].astype(int), sel[:, 2]):
+                        acc[yi, xi] += 1.0 if pi >= 0.5 else -1.0
+                mx = float(np.abs(acc).max())
+                img_arr = (acc / mx * 127.5 + 127.5).astype(np.uint8) if mx > 0 else acc.astype(np.uint8)
+                frame_path = os.path.join(tmp, f"dvs_frame_{i:03d}.png")
+                Image.fromarray(img_arr, mode="L").save(frame_path)
+
+                # 眼睛跟随运动焦点：窗口中心 = 该帧事件质心（无事件 → 全图中心）
+                if len(sel) > 0:
+                    cx = float(sel[:, 0].mean()) / sensor
+                    cy = float(sel[:, 1].mean()) / sensor
+                else:
+                    cx, cy = 0.5, 0.5
+                win = {"center_x": cx, "center_y": cy, "radius": radius}
+                pr = self._run_window(frame_path, win)
+                pr["window"] = win
+                pr["frame_index"] = i
+                path_results.append(pr)
+                self._saliency_memory[self._window_key(win)] = max(
+                    self._saliency_memory.get(self._window_key(win), 0.0), pr["saliency"])
+            fused = self._fuse(path_results)
+            dominant = max(fused, key=fused.get) if fused else None
+            return {
+                "fused_concepts": fused,
+                "path": path_results,
+                "dominant_concept": dominant,
+                "n_frames": n_frames,
+                "motion_focus": [(pr["window"]["center_x"], pr["window"]["center_y"])
+                                 for pr in path_results],
+            }
+        finally:
+            if own_tmp and tmp and os.path.isdir(tmp):
+                shutil.rmtree(tmp, ignore_errors=True)
+
     def scan_image(self, path: str, n_windows: Optional[int] = None) -> Dict[str, Any]:
         """主动感知扫视一张图。
 
