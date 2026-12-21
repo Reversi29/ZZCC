@@ -998,8 +998,11 @@ class SNN:
 
         for start, end, target_ratio in regions:
             # 区域内活跃神经元(排除已回收)
+            # 阶段2：排除抑制神经元——抑制由 _homeostatic_inhibitory_control 单独按亚型调控，
+            # 不能被当普通兴奋节点混进兴奋区丰度（否则抑制边被按兴奋规则生长/修剪）。
             region_neurons = [nid for nid in range(start, end)
-                              if nid < self.num_neurons and nid not in self._recycled]
+                              if nid < self.num_neurons and nid not in self._recycled
+                              and self.neurons[nid].neuron_type != NeuronType.INHIBITORY]
             if not region_neurons:
                 continue
 
@@ -1035,6 +1038,99 @@ class SNN:
             # 零度节点回收(神经元数匹配边数)
             if self.homeostatic_zero_recycle:
                 self._recycle_zero_neurons(region_neurons, t)
+
+        # 阶段2：抑制神经元丰度调控（按亚型独立，排除于兴奋区之外）
+        self._homeostatic_inhibitory_control(t)
+
+    def _homeostatic_inhibitory_control(self, t: int):
+        """抑制神经元丰度调控（阶段2）。
+
+        用户 2026-12-20 架构提议：抑制神经元纳入动态丰度调控（PV/SST/VIP 丰度自适应）。
+        生物脑：抑制神经元局部投射、密度低于兴奋，按亚型独立调控突触:神经元比例。
+        核心区抑制（28-31）固定拓扑不动（保护 12/12 精确放电组合）。
+        默认关闭（homeostatic_inh_enable=False），显式启用才生效。
+        """
+        if not self.homeostatic_inh_enable:
+            return
+        # 按亚型分组（排除回收 + 核心区固定抑制）
+        groups = defaultdict(list)
+        for nid in range(self.num_neurons):
+            if nid in self._recycled:
+                continue
+            n = self.neurons[nid]
+            if n.neuron_type != NeuronType.INHIBITORY:
+                continue
+            if nid < 40:  # 核心区固定拓扑不动
+                continue
+            groups[n.inh_subtype].append(nid)
+        if not groups:
+            return
+        for subtype, inh_ids in groups.items():
+            if not inh_ids:
+                continue
+            # 密度 = 总出边数 / 神经元数（每个抑制神经元平均局部投射数）
+            total_out = sum(len(self.out_edges.get(nid, {})) for nid in inh_ids)
+            ratio = total_out / len(inh_ids)
+            target = self.homeostatic_inh_target_ratio
+            # v3 区间参数：lo/hi 系数（0.5/1.5），非固定 tolerance
+            lo = target * self.homeostatic_interval_lo
+            hi = target * self.homeostatic_interval_hi
+            if ratio < lo:
+                self._homeostatic_inh_grow(inh_ids, subtype)
+            elif ratio > hi:
+                self._homeostatic_inh_prune(inh_ids, subtype)
+
+    def _homeostatic_inh_grow(self, inh_ids: list, subtype: str):
+        """抑制群突触稀疏 → 生长：为抑制神经元建局部兴奋目标连接（负权重）。
+
+        只连到 ID 距离窗口内的兴奋神经元（局部投射），初始权重 homeostatic_inh_new_weight。
+        """
+        grown = 0
+        max_grow = self.homeostatic_grow_batch
+        for inh in inh_ids:
+            if grown >= max_grow:
+                break
+            existing = self.out_edges.get(inh, {})
+            if len(existing) >= self.homeostatic_inh_target_ratio:
+                continue
+            # 局部兴奋目标：ID 距离窗口内、未连接、非回收
+            lo = max(40, inh - self.homeostatic_inh_local_window)
+            hi = min(self.num_neurons, inh + self.homeostatic_inh_local_window)
+            candidates = [
+                t for t in range(lo, hi)
+                if t != inh and t not in existing
+                and t not in self._recycled
+                and self.neurons[t].neuron_type == NeuronType.EXCITATORY
+            ]
+            if not candidates:
+                continue
+            tgt = random.choice(candidates)
+            self.connect(inh, tgt, weight=self.homeostatic_inh_new_weight,
+                         step=self.step_min)
+            grown += 1
+
+    def _homeostatic_inh_prune(self, inh_ids: list, subtype: str):
+        """抑制群突触过密 → 修剪：断开抑制源低权重出边。
+
+        抑制边权重为负，修剪判据是「接近 0」（-0.05 ~ 0 视为弱抑制，可剪）。
+        保护 EWC 高或权重强（更负）的边（重要抑制回路）。
+        """
+        pruned = 0
+        max_prune = self.homeostatic_prune_batch
+        for inh in inh_ids:
+            for tgt, conn in list(self.out_edges.get(inh, {}).items()):
+                if pruned >= max_prune:
+                    break
+                # 保护：核心区目标不剪（防止破坏 12/12）
+                if self.plasticity_core_freeze and tgt < 40:
+                    continue
+                ewc = self._ewc_importance.get((inh, tgt), 0.0)
+                if ewc >= 0.5:
+                    continue  # EWC 高 → 固化保护
+                # 弱抑制（接近 0）才可剪；强抑制（更负）保留
+                if conn.weight > -self.homeostatic_prune_threshold:
+                    self.disconnect(inh, tgt)
+                    pruned += 1
 
     def _get_homeostatic_regions(self) -> list:
         """返回丰度调控区域列表 [(start, end, target_ratio)]。
@@ -1532,6 +1628,18 @@ class SNN:
         self.homeostatic_prune_threshold: float = 0.3  # 低于此权重才可修剪(保护中等以上连接)
         self.homeostatic_regions: list = []        # 自定义区域 [(start,end,target)],空用默认
         self._last_homeostatic_check: int = 0      # 上次检测时间
+        # ── 抑制神经元丰度调控（阶段2）──
+        # 用户 2026-12-20 架构提议：抑制神经元纳入动态丰度调控（PV/SST/VIP 丰度自适应）。
+        # 现有 _homeostatic_ratio_control 只管理兴奋区，抑制神经元分散在扩展区
+        # 被当成兴奋处理。本配置为抑制亚型独立丰度目标。
+        # 默认关闭：不改变现有行为，需显式启用（BRAIN_INH_HOMEOSTATIC=1）。
+        self.homeostatic_inh_enable: bool = (
+            _os.environ.get("BRAIN_INH_HOMEOSTATIC", "0") == "1"
+        )
+        # 抑制亚型目标突触:神经元比例（每抑制神经元平均出边数，局部化投射密度低）
+        self.homeostatic_inh_target_ratio: float = 2.0
+        self.homeostatic_inh_new_weight: float = -0.1  # 新抑制连接初始权重（负）
+        self.homeostatic_inh_local_window: int = 200   # 抑制生长目标 ID 距离（局部投射）
         # 睡眠大规模修剪（独立门控，默认跟随丰度调控）
         # 对应人脑睡眠突触稳态（SHY）——清醒细水长流，睡眠集中修剪
         self.enable_sleep_prune: bool = (
@@ -2423,6 +2531,11 @@ class SNN:
             "homeostatic_prune_batch": self.homeostatic_prune_batch,
             "homeostatic_new_weight": self.homeostatic_new_weight,
             "homeostatic_regions": self.homeostatic_regions,
+            # 抑制神经元丰度调控（阶段2）
+            "homeostatic_inh_enable": self.homeostatic_inh_enable,
+            "homeostatic_inh_target_ratio": self.homeostatic_inh_target_ratio,
+            "homeostatic_inh_new_weight": self.homeostatic_inh_new_weight,
+            "homeostatic_inh_local_window": self.homeostatic_inh_local_window,
             # 丰度调控 v3(区间+活跃度+距离聚类+零度回收)
             "homeostatic_interval_lo": self.homeostatic_interval_lo,
             "homeostatic_interval_hi": self.homeostatic_interval_hi,
@@ -2533,6 +2646,15 @@ class SNN:
             "homeostatic_new_weight", net.homeostatic_new_weight)
         net.homeostatic_regions = data.get(
             "homeostatic_regions", net.homeostatic_regions)
+        # 抑制神经元丰度调控（阶段2，向后兼容：旧文件无这些键用默认）
+        net.homeostatic_inh_enable = data.get(
+            "homeostatic_inh_enable", net.homeostatic_inh_enable)
+        net.homeostatic_inh_target_ratio = data.get(
+            "homeostatic_inh_target_ratio", net.homeostatic_inh_target_ratio)
+        net.homeostatic_inh_new_weight = data.get(
+            "homeostatic_inh_new_weight", net.homeostatic_inh_new_weight)
+        net.homeostatic_inh_local_window = data.get(
+            "homeostatic_inh_local_window", net.homeostatic_inh_local_window)
         # 丰度调控 v3(向后兼容:旧文件无这些键用默认)
         net.homeostatic_interval_lo = data.get(
             "homeostatic_interval_lo", net.homeostatic_interval_lo)
