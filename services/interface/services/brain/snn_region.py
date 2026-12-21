@@ -547,6 +547,16 @@ class SNNRegion:
 
         self._stats_path = self.save_path.replace(".json", "_stats.json")
 
+        # ── 探针只读模式（2026-12-21）──
+        # 实验探针（诊断脚本）加载生产网络后，_auto_save 会在 reason/learn
+        # 路径写回 snn_network.json，与并行探针或生产进程撞车。
+        # 设 probe_readonly=True 后，任何写盘调用（_auto_save/save）被拦截。
+        # BRAIN_PROBE_READONLY=1 全局开启（供探针脚本统一走环境变量）。
+        # 生产不设此标志 → 正常写盘，零回归。
+        self.probe_readonly = bool(int(os.environ.get("BRAIN_PROBE_READONLY", "0")))
+        # auto_save 显式初始化（此前靠 getattr 兄底 True）
+        self.auto_save = True
+
         # 加载或创建默认网络
         self.snn = SNN.load(self.save_path)
         if self.snn is None:
@@ -4966,8 +4976,11 @@ class SNNRegion:
         """自动保存网络状态和统计。
 
         测试隔离：self.auto_save = False 时跳过（避免单测频繁写盘拖慢）。
-        生产默认 True（概念/神经元/连接不丢失）。
+        探针只读：self.probe_readonly = True 时拦截写盘（2026-12-21，防探针
+        回写生产网络造成并发写冲突损坏）。生产默认写盘，零回归。
         """
+        if self.probe_readonly:
+            return
         if not getattr(self, "auto_save", True):
             return
         try:
@@ -4979,6 +4992,9 @@ class SNNRegion:
 
     def save(self) -> bool:
         """手动保存。"""
+        # 探针只读模式：拦截任何显式写盘（2026-12-21）
+        if self.probe_readonly:
+            return False
         # 2026-12-05：保存前固化已学语块连接（EWC 保护），防后续训练/结构
         # 可塑性覆盖。consolidate 设 _ewc_importance，save 的 to_dict 会持久化。
         try:

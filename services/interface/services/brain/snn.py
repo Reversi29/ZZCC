@@ -2830,14 +2830,41 @@ class SNN:
         return net
 
     def save(self, path: str) -> bool:
-        """保存到 JSON 文件。"""
+        """保存到 JSON 文件（原子写，防写中断/并发写损坏）。
+
+        2026-12-21 修复：原实现直接 `open(path, "w")` 覆盖写，两个风险——
+        ① 写中断（kill/磁盘满/断电）留下截断文件；② 并发写（多个进程同时
+        open 同一文件）交错覆盖，实测曾把 12.6MB 网络损坏成 2.9MB。
+
+        现改为 写临时文件 → fsync → os.replace 原子替换。POSIX 下 os.replace
+        是原子操作：任何时刻目标文件要么是完整的旧版、要么是完整的新版，
+        永不出现截断或半写状态。临时文件与目标同目录（保证同文件系统）。
+        """
         import json
+        import os
+        import tempfile
         try:
-            import os
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            with open(path, "w", encoding="utf-8") as f:
-                json.dump(self.to_dict(), f, ensure_ascii=False, indent=2)
-            return True
+            directory = os.path.dirname(os.path.abspath(path)) or "."
+            os.makedirs(directory, exist_ok=True)
+            # 同目录临时文件 + 唯一后缀（pid+随机），避免并发互相覆盖临时文件
+            fd, tmp_path = tempfile.mkstemp(
+                prefix=".snn_net_", suffix=".tmp", dir=directory
+            )
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump(self.to_dict(), f, ensure_ascii=False, indent=2)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp_path, path)  # 原子替换
+                return True
+            except Exception:
+                # 临时文件残留时清理，不中断
+                try:
+                    if os.path.exists(tmp_path):
+                        os.unlink(tmp_path)
+                except OSError:
+                    pass
+                raise
         except Exception:
             return False
 
