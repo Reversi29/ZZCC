@@ -1143,6 +1143,13 @@ class SNNRegion:
                         continue
                     step_nids: Dict[int, float] = {}
                     for cname, strength in frame.items():
+                        if isinstance(cname, int):
+                            # V1 层直连注入（nid 键，如 5182）——不走概念名映射。
+                            # V1 视觉层（5000+）在 _ensure_v1_layer 已建，
+                            # 直接用 nid 注入，强度亚阈值（_V1_STRENGTH=0.5）。
+                            if cname >= _V1_BASE and cname < _V2_BASE:
+                                step_nids[cname] = max(step_nids.get(cname, 0.0), float(strength or 0.0))
+                            continue
                         if not isinstance(cname, str):
                             continue
                         cnid = self._ensure_concept_channel(cname)
