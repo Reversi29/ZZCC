@@ -689,6 +689,25 @@ class SNNRegion:
         # 隐藏层活动度 EMA（中继放电后跟踪哪些隐藏层被驱动）
         self._relay_hidden_activity: dict[int, float] = {}
         self._relay_last_learn: int = 0
+
+        # ── 概念区相互 WTA（2026-12-21，概念区全响应根因修复）──
+        # 用户 2026-12-21 17:33：手工构造 WTA。概念区 220-271 内部稠密
+        # 广播连接（240-255 每对 +1.5）使任何输入激活全部概念节点（全响应）。
+        # 相互 WTA：概念区内每对节点改为相互抑制（-w），让注入差异（spatial_bin
+        # 连不同概念，权重 0.35-0.55）能产生空间选择性。实测（探针）：
+        #   w=1.8 → 概念区 Jaccard 0.9814→0.4275，隐藏层 0.9769→0.6397，
+        #   数字激活子集不同（0: 9 个，7: 16 个）。
+        # 默认关闭（BRAIN_CONCEPT_WTA=1 启用），零回归。
+        self._concept_wta_enable: bool = (
+            os.environ.get("BRAIN_CONCEPT_WTA", "0") == "1"
+        )
+        self._concept_wta_weight: float = float(os.environ.get("BRAIN_CONCEPT_WTA_WEIGHT", "1.8"))
+        self._concept_wta_lo: int = 220   # 概念区起点
+        self._concept_wta_hi: int = 272   # 概念区终点（220-271）
+        self._concept_wta_applied: bool = False
+        if self._concept_wta_enable:
+            self._apply_concept_wta()
+
         # 注入筛选学习钩子（step 末尾回调，用 snn.time 作时间步）
         self.snn.post_step_hook = lambda _t: self._learn_relay_targets(self.snn.time)
 
@@ -1420,6 +1439,44 @@ class SNNRegion:
         # 一次性注入会在传播后衰减,永远到不了阈值。
         self._relay_threshold_applied = True
         self._auto_save()
+
+    def _apply_concept_wta(self) -> None:
+        """概念区相互 WTA（2026-12-21，概念区全响应根因修复）。
+
+        用户 2026-12-21 17:33：手工构造 WTA。概念区 220-271 内部稠密
+        广播连接（240-255 每对 +1.5）使任何输入激活全部概念节点（全响应，
+        Jaccard 0.98）。相互 WTA：概念区内每对节点改为相互抑制（-w），
+        让注入差异（spatial_bin 连不同概念，权重 0.35-0.55）产生空间选择性。
+
+        实测（探针 w=1.8）：概念区 Jaccard 0.9814→0.4275，隐藏层 0.9769→
+        0.6397，数字激活子集不同（0: 9 个，7: 16 个）。
+
+        幂等：_concept_wta_applied 防止重复应用。仅作用于概念区内每对节点，
+        不改节点入边（spatial_bin 注入不变），不改输出层映射。
+        """
+        if self._concept_wta_applied:
+            return
+        snn = self.snn
+        lo, hi = self._concept_wta_lo, self._concept_wta_hi
+        w = self._concept_wta_weight
+        changed = 0
+        for a in range(lo, hi):
+            if a >= len(snn.neurons):
+                continue
+            e_a = snn.out_edges.get(a, {})
+            for b in range(lo, hi):
+                if a == b or b >= len(snn.neurons):
+                    continue
+                conn = e_a.get(b)
+                if conn is None:
+                    snn.connect(a, b, weight=-w, step=1)
+                    changed += 1
+                elif conn.weight > 0:
+                    # 广播正权重 → 相互抑制（WTA 取代兴奋广播）
+                    conn.weight = -w
+                    changed += 1
+        self._concept_wta_applied = True
+        logger.info("snn_region: concept WTA applied (w=%s, %d edges in [%d,%d))", w, changed, lo, hi)
 
     def _learn_relay_targets(self, t: int) -> None:
         """筛选规则可学（阶段3）：按隐藏层活动度演化中继→隐藏层目标集。
