@@ -293,6 +293,29 @@ _RELAY_HIDDEN_TARGETS = (17, 18, 20, 21, 26)  # escalate 相关隐藏层
 # 经独立概念中继子网接入既有隐藏层。概念槽与连续通道（200/201）、
 # 动态类型槽（40+）、动态动作槽（100+）分属不同 ID 区，互不冲突。
 # 概念→决策连接靠 STDP/反馈学习收敛，而非硬编码语义映射。
+# ── V1 视觉层（2026-12-21 路径A，V1 样视网膜拓扑）─────────────────
+# 决定性诊断（2026-12-21）：概念区余弦 0.8952（全响应），瓶颈是
+# spatial_bin 概念经中继→枢纽（17/18/20/21/26）广播到全网络。
+# V1 层参照生物视觉 V1（视网膜拓扑，DoG 中心-环绕感受野）：
+#   784 神经元编码 28×28 空间位置的边缘响应（连续值，非网格密度）。
+# 验证（tools/v1_v2_scan.py）：稀疏 V1 注入（top-2% 位置）+ V2 局部连接，
+# 区分度 0.8952 → 0.5088（-0.386，改善 43%）。
+# 关键：稀疏度是唯一决定变量（k=2% 0.509 / 4% 0.807 / 8% 0.892 / 基线 0.895），
+# 注入强度 0.4-1.0 无影响（亚阈值已足）。
+# 神经元 ID 必须超出 num_neurons（生产 4861），否则 _ensure_dynamic_neuron
+# 不新建而覆盖现有连接（2000-3051 已被现有神经元占用，踩过此坑）。
+_V1_BASE = 5000            # V1 层起点（28×28=784 神经元）
+_V1_GRID = 28               # V1 空间网格边长（784 位置）
+_V1_DOG_SIGMA = 1.5         # DoG 边缘检测 sigma
+_V1_SPARSE_K = 2             # 稀疏注入 top-k%（生物 V1 稀疏激活 ~2-5%）
+_V1_STRENGTH = 0.5          # V1 注入强度（亚阈值）
+_V2_BASE = 6000             # V2 空间概念层起点
+_V2_N = 52                  # V2 概念神经元数
+_V1_V2_STRIDE = 15           # 每 15 个 V1 位置 → 1 个 V2
+_V2_CENTER_W = 0.3           # V1→V2 中心连接权重
+_V2_NEIGHBOR_W = 0.15        # V1→V2 邻域连接权重
+_V1_THRESHOLD = 0.5         # V1/V2 神经元阈值
+
 _CONCEPT_NEURON_BASE = 220    # 概念输入神经元起点
 _CONCEPT_RELAY_BASE = 230     # 概念中继神经元起点
 # 概念中继驱动输出的决策话语权加成。概念是语义记忆的直接激活，
@@ -647,6 +670,11 @@ class SNNRegion:
         self.relay_learn_interval: int = 100   # 每多少步学习一次
         self.relay_learn_rate: float = 0.01     # 演化速率（极低，防撒网复现）
         self.relay_learn_max_targets: int = 8   # 目标集上限（种子 5 → 最多 8）
+        # V1 视觉层（路径A，2026-12-21）：V1 样视网膜拓扑，默认关闭零回归
+        self._v1_enable: bool = (
+            os.environ.get("BRAIN_V1_LAYER", "0") == "1"
+        )
+        self._v1_initialized: bool = False
         self.relay_learn_min_weight: float = 0.05  # 权重下限（保留核心投射）
         # 隐藏层活动度 EMA（中继放电后跟踪哪些隐藏层被驱动）
         self._relay_hidden_activity: dict[int, float] = {}
@@ -692,6 +720,24 @@ class SNNRegion:
                 self.snn.save(self.save_path)
             except Exception as _e:
                 logger.warning(f"snn_region: lexeme persist failed: {_e}")
+
+        # ── V1 视觉层（路径A，2026-12-21）──────
+        # 默认关闭（BRAIN_V1_LAYER=1 启用），零回归。
+        # V1=784（28×28 DoG 边缘响应）+ V2=52（空间概念层），
+        # 稀疏 V1 注入（top-2%）+ V1→V2 局部连接。
+        # 验证：区分度 0.8952 → 0.5088（改善 43%）。
+        if self._v1_enable and not self._v1_initialized:
+            try:
+                if self._ensure_v1_layer():
+                    self._v1_initialized = True
+                    logger.info(
+                        "snn_region: V1 层已构造 "
+                        "(V1=%d+%d, V2=%d+%d)"
+                        % (_V1_BASE, _V1_GRID * _V1_GRID,
+                           _V2_BASE, _V2_N)
+                    )
+            except Exception as _e:
+                logger.warning("snn_region: V1 层构造失败: %s", _e)
 
         # ── 多 SNN 容错健康状态（P2）──────────────
         # 连续无有效决策计数。SNN 可能不抛异常但持续返回
@@ -1598,6 +1644,79 @@ class SNNRegion:
             if n.neuron_type != ntype:
                 n.neuron_type = ntype
                 n.threshold = 0.5
+
+    def _ensure_v1_layer(self) -> bool:
+        """构造 V1 视觉层（784 神经元）+ V2 空间概念层（52 神经元）。
+
+        路径A（2026-12-21）：V1 样视网膜拓扑，DoG 边缘响应编码空间位置。
+        V1 神经元 ID 从 _V1_BASE（5000）起，必须超出 num_neurons（生产 4861）
+        否则 _ensure_dynamic_neuron 不新建而覆盖现有连接（2000-3051 已占用）。
+
+        V1 → V2 局部连接：每 _V1_V2_STRIDE 个 V1 位置映射 1 个 V2（邻域±1）。
+        V2 是空间概念层，独立于业务概念区（220-271，保持语义驱动）。
+
+        默认关闭（BRAIN_V1_LAYER=1 启用），不改变现有行为。
+        """
+        if not self._v1_enable:
+            return False
+        snn = self.snn
+        for pos in range(_V1_GRID * _V1_GRID):
+            nid = _V1_BASE + pos
+            if nid >= snn.num_neurons:
+                snn.add_neuron(nid, NeuronType.EXCITATORY, threshold=_V1_THRESHOLD)
+        for v2 in range(_V2_N):
+            nid = _V2_BASE + v2
+            if nid >= snn.num_neurons:
+                snn.add_neuron(nid, NeuronType.EXCITATORY, threshold=_V1_THRESHOLD)
+        for pos in range(_V1_GRID * _V1_GRID):
+            v1 = _V1_BASE + pos
+            v2_main = (pos // _V1_V2_STRIDE) % _V2_N
+            for dv in (-1, 0, 1):
+                v2 = (v2_main + dv) % _V2_N
+                tgt = _V2_BASE + v2
+                if tgt < snn.num_neurons:
+                    w = _V2_CENTER_W if dv == 0 else _V2_NEIGHBOR_W
+                    snn.connect(v1, tgt, weight=w, step=1)
+        return True
+
+    def _v1_dog_response(self, img, sigma: float = _V1_DOG_SIGMA):
+        """DoG 中心-环绕边缘响应（连续值，0-1 归一化）。
+
+        参照生物 V1 感受野：高斯差分检测边缘/对比。
+        输入 img：28×28 灰度（0-1）。返回 28×28 归一化边缘响应。
+        """
+        try:
+            import numpy as _np
+            from scipy import ndimage as _ndi
+        except ImportError:
+            import numpy as _np
+            z = _np.zeros((_V1_GRID, _V1_GRID))
+            return z
+        r = _ndi.gaussian_filter(img, sigma) - _ndi.gaussian_filter(img, sigma * 1.6)
+        r = _np.abs(r)
+        mx = r.max()
+        if mx < 1e-9:
+            return r
+        return r / mx
+
+    def _v1_sparse_inject(self, img) -> dict:
+        """稀疏 V1 注入：DoG 边缘响应 → top-k% 位置 V1 神经元激活。
+
+        稀疏度是区分度关键（k=2% → 0.5088 vs k=8% → 0.892 vs 基线 0.8952）。
+        注入强度亚阈值（_V1_STRENGTH=0.5），保证 V1 不广泛放电。
+        返回 {V1_nid: strength}。
+        """
+        import numpy as _np
+        resp = self._v1_dog_response(img)
+        flat = resp.flatten()
+        if flat.size == 0:
+            return {}
+        thr = float(_np.percentile(flat, 100 - _V1_SPARSE_K))
+        frame: dict = {}
+        for pos, val in enumerate(flat):
+            if val > thr and val > 0.1:
+                frame[_V1_BASE + pos] = float(val) * _V1_STRENGTH
+        return frame
 
     def _seed_lexeme_outputs(self) -> None:
         """初始化语块库：派生字源语块 + 登记意图候选 + 注册输出动作。
