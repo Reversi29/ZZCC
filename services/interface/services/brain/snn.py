@@ -704,6 +704,10 @@ class SNN:
                 self._fire_history[n_id].pop(0)
         # _recent_fire 已在 4b 步（结构可塑性之前）记录，此处不重复。
 
+        # 6.5 阶段3：筛选规则可学钩子（region 注入，默认 None）
+        if self.post_step_hook is not None:
+            self.post_step_hook(t)
+
         return self.get_outputs()
 
     # ── 学习 ─────────────────────────────────────────────────
@@ -1581,6 +1585,8 @@ class SNN:
         self.eta_istdp: float = 0.02        # 抑制可塑性速率（保守，小于一阶）
         self.istdp_window: int = 2          # 时序对称窗口（步）
         self.istdp_max_weight: float = 2.0  # 抑制权重下限（绝对值上限，防过度抑制）
+        # 阶段3：筛选规则可学钩子（region 注入，step 末尾回调）
+        self.post_step_hook = None
 
         # ── 结构可塑性(生长/修剪/步长演化)──
         # 默认关闭:不改变现有行为,需显式启用。

@@ -633,6 +633,27 @@ class SNNRegion:
                 if _ch_name not in _entry:
                     _entry[_ch_name] = _w
 
+        # ── 筛选规则可学（阶段3）──
+        # 用户 2026-12-20 架构提议：注意力筛选规则本身可学，非硬编码。
+        # _RELAY_HIDDEN_TARGETS（中继→隐藏层汇聚点）从模块级常量改为实例可学属性：
+        #   初始 = 种子（17/18/20/21/26，保留现有 12/12 eval）
+        #   可学 = 基于隐藏层活动度缓慢演化（默认关闭 BRAIN_RELAY_LEARN=1 启用）
+        # 关键约束（MEMORY）：无差别撒网 16-21 破坏 12/12（实测 8/12），
+        #   选择性投射保持 12/12。故演化必须从种子出发、每次限幅、速率极低。
+        self.relay_hidden_targets: list = list(_RELAY_HIDDEN_TARGETS)
+        self.relay_learn_enable: bool = (
+            os.environ.get("BRAIN_RELAY_LEARN", "0") == "1"
+        )
+        self.relay_learn_interval: int = 100   # 每多少步学习一次
+        self.relay_learn_rate: float = 0.01     # 演化速率（极低，防撒网复现）
+        self.relay_learn_max_targets: int = 8   # 目标集上限（种子 5 → 最多 8）
+        self.relay_learn_min_weight: float = 0.05  # 权重下限（保留核心投射）
+        # 隐藏层活动度 EMA（中继放电后跟踪哪些隐藏层被驱动）
+        self._relay_hidden_activity: dict[int, float] = {}
+        self._relay_last_learn: int = 0
+        # 注入筛选学习钩子（step 末尾回调，用 snn.time 作时间步）
+        self.snn.post_step_hook = lambda _t: self._learn_relay_targets(self.snn.time)
+
         # 决策日志路径
         self._decision_log_path = self.save_path.replace(".json", "_decision_log.jsonl")
 
@@ -1302,7 +1323,7 @@ class SNNRegion:
             self._ensure_dynamic_neuron(rid, NeuronType.EXCITATORY)
             if len(self.snn.out_edges.get(rid, ())) == 0:
                 # 中继 → 既有隐藏层(弱调制,不触发 AND 门)
-                for hid in _RELAY_HIDDEN_TARGETS:
+                for hid in self.relay_hidden_targets:
                     if hid < self.snn.num_neurons:
                         self.snn.connect(rid, hid, weight=_RELAY_OUT_WEIGHT, step=1)
                         # 不连输出层:避免 _decode_output 把中继分数计入所有输出
@@ -1336,6 +1357,101 @@ class SNNRegion:
         # 一次性注入会在传播后衰减,永远到不了阈值。
         self._relay_threshold_applied = True
         self._auto_save()
+
+    def _learn_relay_targets(self, t: int) -> None:
+        """筛选规则可学（阶段3）：按隐藏层活动度演化中继→隐藏层目标集。
+
+        用户 2026-12-20 架构提议：注意力筛选规则本身可学。
+        _RELAY_HIDDEN_TARGETS 硬编码（17/18/20/21/26）→ 实例可学 self.relay_hidden_targets。
+
+        关键约束（MEMORY）：无差别撒网 16-21 破坏 12/12（实测 8/12），
+        选择性投射保持 12/12。故演化必须：
+        1. 从种子出发（初始 = 17/18/20/21/26）
+        2. 每次限幅（最多增/减 1 个目标）
+        3. 速率极低（relay_learn_rate=0.01）
+
+        机制：中继放电后跟踪隐藏层活动度 EMA。
+        - 活动度高的隐藏层 → 强化（权重增强，纳入筛选）
+        - 活动度低的隐藏层 → 削弱（权重降低，但不下限，保留核心投射）
+        - 允许在高活动非种子隐藏层新增连接（生长，限幅）
+
+        默认关闭（relay_learn_enable=False，BRAIN_RELAY_LEARN=1 启用），不改变现有行为。
+        """
+        if not self.relay_learn_enable:
+            return
+        if t - self._relay_last_learn < self.relay_learn_interval:
+            return
+        self._relay_last_learn = t
+
+        # 中继神经元（210-215 感觉中继 + 230+ 概念中继）
+        relay_ids = list(range(_RELAY_START, _RELAY_START + _RELAY_COUNT))
+        relay_ids += [
+            r for r in range(_CONCEPT_RELAY_BASE, self.snn.num_neurons)
+        ]
+
+        # 1. 更新隐藏层活动度 EMA（基于中继近期放电）
+        #    只追踪 16-27（既有隐藏层核心带）
+        for rid in relay_ids:
+            if rid >= self.snn.num_neurons:
+                continue
+            # 中继近期放电（last_fire_time 接近当前时间步）→ 相关隐藏层
+            # fire_count 是累计值不可用，须用 last_fire_time 判近期
+            relay_recent = (
+                self.snn.neurons[rid].last_fire_time
+                >= self.snn.time - self.relay_learn_interval
+            )
+            for hid in self.snn.out_edges.get(rid, {}):
+                if hid < 16 or hid >= self.snn.num_neurons:
+                    continue
+                act = self._relay_hidden_activity.get(hid, 0.0)
+                if relay_recent:
+                    self._relay_hidden_activity[hid] = act + self.relay_learn_rate
+                else:
+                    self._relay_hidden_activity[hid] = act * 0.99  # 衰减
+
+        # 2. 演化目标集：活动度高的纳入，低的削弱（限幅）
+        #    计算每个候选隐藏层的平均活动度
+        candidates = [
+            hid for hid in range(16, 28)
+            if hid < self.snn.num_neurons
+        ]
+        if not candidates:
+            return
+        avg_act = {
+            hid: self._relay_hidden_activity.get(hid, 0.0)
+            for hid in candidates
+        }
+        # 高活动非种子层 → 尝试纳入
+        sorted_cands = sorted(avg_act.items(), key=lambda x: -x[1])
+        changed = False
+        for hid, act in sorted_cands:
+            if hid not in self.relay_hidden_targets:
+                if len(self.relay_hidden_targets) < self.relay_learn_max_targets \
+                        and act > 0.05:
+                    # 新增连接（限幅：每次最多 1 个新目标）
+                    self.relay_hidden_targets.append(hid)
+                    for rid in relay_ids:
+                        if rid < self.snn.num_neurons \
+                                and len(self.snn.out_edges.get(rid, ())) > 0:
+                            # 只补到已有出边的中继（新连接低权重）
+                            if hid not in self.snn.out_edges.get(rid, {}):
+                                self.snn.connect(rid, hid, weight=0.05, step=1)
+                    changed = True
+                    break
+        # 低活动种子层 → 尝试排除（但保留下限，防破坏核心投射）
+        for hid in list(self.relay_hidden_targets):
+            if hid not in avg_act:
+                continue
+            if avg_act[hid] < self.relay_learn_min_weight \
+                    and len(self.relay_hidden_targets) > len(_RELAY_HIDDEN_TARGETS):
+                # 只排除种子之外的（种子 5 个永不排除，保 12/12）
+                if hid not in _RELAY_HIDDEN_TARGETS:
+                    self.relay_hidden_targets.remove(hid)
+                    changed = True
+                    break
+        if changed:
+            logger.info(
+                f"snn_region: relay targets evolved -> {self.relay_hidden_targets}")
 
     def _ensure_sentience_channels(self) -> None:
         """确保感受认知输入神经元存在并建立中继子网。
@@ -2583,7 +2699,7 @@ class SNNRegion:
                 self.snn.connect(nid, relay_nid, weight=_CONCEPT_RELAY_IN_WEIGHT, step=1)
             # 中继 → 既有隐藏层（亚阈值调制，不触发 AND 门）
             if len(self.snn.out_edges.get(relay_nid, ())) == 0:
-                for hid in _RELAY_HIDDEN_TARGETS:
+                for hid in self.relay_hidden_targets:
                     if hid < self.snn.num_neurons:
                         self.snn.connect(relay_nid, hid, weight=_CONCEPT_RELAY_OUT_WEIGHT, step=1)
             # P3 概念预训练种子：新概念首次出现即预置目标输出连接，
