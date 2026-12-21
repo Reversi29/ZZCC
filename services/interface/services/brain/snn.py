@@ -668,7 +668,12 @@ class SNN:
         if self.enable_hebbian:
             self._hebbian_update(t, fired_this_step)
 
-        # 4a. 最近放电历史（无条件记录，v3）
+        # 4a. iSTDP 抑制性可塑性（阶段1，默认关闭）
+        # 与兴奋 STDP 严格分离：_hebbian_update 已跳过抑制源，
+        # 抑制边仅由这里处理（反 Hebbian / 时序对称）。
+        self._istdp_update(t, fired_this_step)
+
+        # 4b. 最近放电历史（无条件记录，v3）
         # _recent_fire 原只在 _structural_plasticity_update 内填充（受
         # enable_structural_plasticity 门控）。生产推理时该开关为 False →
         # _recent_fire 恒空 → 步长演化（development_tick 的 _evolve_steps
@@ -680,10 +685,10 @@ class SNN:
             if len(self._recent_fire[n_id]) > self.history_window:
                 self._recent_fire[n_id].pop(0)
 
-        # 4b. 结构可塑性(生长/修剪/步长演化,默认关闭,需显式启用)
+        # 4c. 结构可塑性(生长/修剪/步长演化,默认关闭,需显式启用)
         self._structural_plasticity_update(t, fired_this_step)
 
-        # 4c. 丰度调控(homeostatic ratio,独立于结构可塑性开关)
+        # 4d. 丰度调控(homeostatic ratio,独立于结构可塑性开关)
         # 有自己的 enable_homeostatic_ratio 门控,不受 enable_structural_plasticity 影响。
         # 这样即使结构可塑性关闭,丰度调控仍可独立运行(用户 2026-11-24 需求)。
         self._homeostatic_ratio_control(t)
@@ -697,7 +702,7 @@ class SNN:
             self._fire_history[n_id].append(t)
             if len(self._fire_history[n_id]) > self.history_window:
                 self._fire_history[n_id].pop(0)
-        # _recent_fire 已在 4a 步（结构可塑性之前）记录，此处不重复。
+        # _recent_fire 已在 4b 步（结构可塑性之前）记录，此处不重复。
 
         return self.get_outputs()
 
@@ -753,6 +758,13 @@ class SNN:
 
             for src_id, conn in self.in_edges.get(target_id, {}).items():
                 src_neuron = self.neurons[src_id]
+                # ── iSTDP 分离（阶段1）──
+                # 抑制性源不参与兴奋性 STDP——否则负权重边会被 LTP/LTD 规则
+                # 错误增强（向 0 方向）或错误削弱，与反 Hebbian 的 iSTDP 冲突。
+                # 抑制边统一由 _istdp_update 处理（若 enable_istdp），
+                # 否则保持静态（现状）。
+                if src_neuron.neuron_type == NeuronType.INHIBITORY:
+                    continue
                 src_fire_t = src_neuron.last_fire_time
 
                 if src_fire_t >= 0 and tgt_fire_t > src_fire_t:
@@ -821,6 +833,43 @@ class SNN:
                         conn.weight = max(-self.max_weight, w)
                     else:
                         conn.weight = max(0.0, w)
+
+    def _istdp_update(self, t: int, fired_now: set[int]):
+        """iSTDP (inhibitory Spike-Timing-Dependent Plasticity)
+
+        反 Hebbian / 时序对称规则（抑制边专用，与兴奋 STDP 严格分离）：
+        - 抑制源放电 + 目标未放电（抑制成功压住）→ 增强抑制（权重更负）
+        - 抑制源放电 + 目标放电（抑制失败）→ 减弱抑制（权重向 0，保护下游输出）
+        - 权重夹取在 [-istdp_max_weight, 0]（抑制边保持负）
+
+        用户 2026-12-20 架构提议：抑制权重可学是可学习注意力的前提。
+        只处理本步放电的抑制神经元出边；兴奋边完全不受影响（_hebbian_update 管）。
+        默认关闭（enable_istdp=False），显式启用才改变权重。
+        """
+        if not self.enable_istdp:
+            return
+        # 本步放电的抑制神经元（作为抑制源）
+        fired_inh = [
+            nid for nid in fired_now
+            if self.neurons[nid].neuron_type == NeuronType.INHIBITORY
+        ]
+        if not fired_inh:
+            return
+        for inh_id in fired_inh:
+            for tgt_id, conn in self.out_edges.get(inh_id, {}).items():
+                # EWC 保护：固化突触（ewc 高）更新量缩放，防打断已固化知识
+                _ewc = self._ewc_importance.get((inh_id, tgt_id), 0.0)
+                scale = 1.0 / (1.0 + _ewc)
+                if tgt_id in fired_now:
+                    # 抑制失败：目标仍放电 → 减弱抑制（去抑制，权重向 0）
+                    # 时序对称：抑制源放电而目标也放电，说明抑制未压住目标
+                    conn.weight = min(0.0, conn.weight + self.eta_istdp * scale)
+                else:
+                    # 抑制成功：目标未放电 → 增强抑制（权重更负）
+                    # 时序对称：抑制源放电且目标被压住，强化这条有效抑制回路
+                    room = max(0.0, self.istdp_max_weight + conn.weight)
+                    eff = self.eta_istdp * scale * (room / self.istdp_max_weight)
+                    conn.weight = max(-self.istdp_max_weight, conn.weight - eff)
 
     def _structural_plasticity_update(self, t: int, fired_now: set[int]):
         """结构可塑性(独立于 STDP 的强度调节)。
@@ -1422,10 +1471,24 @@ class SNN:
         self._inference_ltp: bool = False
         self.eta_plus_inference: float = 0.02  # 推理 LTP 速率（比训练小一个量级）
 
+        # ── iSTDP（抑制性突触可塑性，阶段1）──
+        # 反 Hebbian / 时序对称规则：抑制边的更新方向与兴奋 STDP 相反。
+        #   抑制源放电 + 目标未放电（抑制成功）→ 增强抑制（权重更负）
+        #   抑制源放电 + 目标放电（抑制失败）→ 减弱抑制（权重向 0，保护下游输出）
+        # 与兴奋 STDP 严格分离：_hebbian_update 跳过抑制源，仅由本规则处理抑制边。
+        # 用户 2026-12-20 架构提议：抑制权重可学是可学习注意力的前提。
+        # 默认关闭：不改变现有行为，需显式启用（BRAIN_ISTDP=1 或 enable_istdp=True）。
+        import os as _os
+        self.enable_istdp: bool = (
+            _os.environ.get("BRAIN_ISTDP", "0") == "1"
+        )
+        self.eta_istdp: float = 0.02        # 抑制可塑性速率（保守，小于一阶）
+        self.istdp_window: int = 2          # 时序对称窗口（步）
+        self.istdp_max_weight: float = 2.0  # 抑制权重下限（绝对值上限，防过度抑制）
+
         # ── 结构可塑性(生长/修剪/步长演化)──
         # 默认关闭:不改变现有行为,需显式启用。
         # 可用环境变量 BRAIN_STRUCTURAL_PLASTICITY=1 全局开启(生产运维开关)。
-        import os as _os
         self.enable_structural_plasticity: bool = (
             _os.environ.get("BRAIN_STRUCTURAL_PLASTICITY", "0") == "1"
         )
@@ -2327,6 +2390,11 @@ class SNN:
             "weight_decay": self.weight_decay,
             "max_weight": self.max_weight,
             "history_window": self.history_window,
+            # iSTDP 配置（阶段1，持久化）
+            "enable_istdp": self.enable_istdp,
+            "eta_istdp": self.eta_istdp,
+            "istdp_window": self.istdp_window,
+            "istdp_max_weight": self.istdp_max_weight,
             # 停留参数（视觉停留/闪存的时间常数）
             "persistence_decay": self.persistence_decay,
             "persistence_refractory": self.persistence_refractory,
@@ -2419,6 +2487,11 @@ class SNN:
         net.eta_minus = data.get("eta_minus", 0.005)
         net.weight_decay = data.get("weight_decay", 0.0)
         net.max_weight = data.get("max_weight", 5.0)
+        # iSTDP 配置（向后兼容：旧文件无这些键用默认）
+        net.enable_istdp = data.get("enable_istdp", net.enable_istdp)
+        net.eta_istdp = data.get("eta_istdp", net.eta_istdp)
+        net.istdp_window = data.get("istdp_window", net.istdp_window)
+        net.istdp_max_weight = data.get("istdp_max_weight", net.istdp_max_weight)
         # 停留参数（向后兼容：旧文件无这些键用默认）
         net.persistence_decay = float(data.get("persistence_decay", net.persistence_decay))
         net.persistence_refractory = int(data.get("persistence_refractory", net.persistence_refractory))
