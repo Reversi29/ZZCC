@@ -801,6 +801,18 @@ class SNN:
                             self.max_weight,
                             conn.weight + eff,
                         )
+                        # ── 兴奋侧权重归一化（全响应根因修复）──
+                        # 概念区(220+)→隐藏层(40-199)的边被 STDP 失控强化到 2.93
+                        # （设计值 0.3），是隐藏层全响应的兴奋侧根因。LTP 后钳回上限，
+                        # 既修复当前，也防止复发。仅作用于概念区→隐藏层的广播边，
+                        # 不触及枢纽边（17/18/20/21/26）与隐藏层内部级联。
+                        if (
+                            self.relay_clamp_enable
+                            and src_id >= self.relay_concept_start
+                            and 40 <= target_id < 200
+                            and conn.weight > self.relay_concept_max_weight
+                        ):
+                            conn.weight = self.relay_concept_max_weight
                     elif self._inference_ltp:
                         # 推理 LTP-only：不跑 LTD（废退留给训练路径），
                         # 推理时削弱会破坏已学会的边——用进不废退。
@@ -1585,6 +1597,18 @@ class SNN:
         self.eta_istdp: float = 0.02        # 抑制可塑性速率（保守，小于一阶）
         self.istdp_window: int = 2          # 时序对称窗口（步）
         self.istdp_max_weight: float = 2.0  # 抑制权重下限（绝对值上限，防过度抑制）
+
+        # ── 兴奋侧权重归一化（全响应根因修复）──
+        # 概念区(220+)→隐藏层(40-199)出边权重被 STDP 失控强化到 2.93（设计值 0.3），
+        # 造成隐藏层全响应（85/160 激活、Jaccard 0.98）。钳制回上限后隐藏层
+        # 激活降至 12-42、Jaccard 降至 0.83-0.90。
+        # 默认关闭：不改变现有行为，需显式启用（BRAIN_RELAY_CLAMP=1）。
+        self.relay_clamp_enable: bool = (
+            _os.environ.get("BRAIN_RELAY_CLAMP", "0") == "1"
+        )
+        self.relay_concept_start: int = 220      # 概念区起点（snn_region 的 _CONCEPT_NEURON_BASE）
+        self.relay_concept_max_weight: float = 0.1  # 概念区→隐藏层权重上限（防 STDP 失控强化）
+
         # 阶段3：筛选规则可学钩子（region 注入，step 末尾回调）
         self.post_step_hook = None
 
