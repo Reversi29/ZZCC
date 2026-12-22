@@ -153,6 +153,32 @@ class TestFiringClustering:
             learner.observe_firing([100, 101, 102], input_fingerprint=inp)
         assert learner.active_firing_domains(inp), "同指纹应激活 firing 域"
 
+    def test_dedupe_merges_duplicate_fingerprint(self, learner):
+        """dedupe：同指纹重复域合并为一个，其余从激活映射移除。"""
+        inp = [5, 6, 7]
+        # 手工制造碎片：同指纹 3 个域（绕过聚类直接用 _firing_inputs）
+        for _ in range(3):
+            learner.observe_firing([100, 101, 102, 103],
+                                   input_fingerprint=[5, 6, 7, 8])
+        # 强制多域（模拟历史碎片）：改指纹使其不同但都匹配 inp
+        # 直接构造 3 个同指纹域
+        from services.brain.semantic_domain import SemanticDomainLearner
+        # 清理现有
+        learner._firing_inputs.clear()
+        learner._domain_members.clear()
+        for i in range(3):
+            d = learner._form_domain(1000 + i, kind="firing")
+            learner._firing_inputs[d] = set([5, 6, 7])
+            learner._domain_members[d] = set([1000 + i])
+        removed = learner.dedupe_firing_domains()
+        assert removed >= 2, f"应清理至少 2 个重复域，实际 {removed}"
+        # 剩一个域
+        match = [d for d, fp in learner._firing_inputs.items()
+                 if fp == set([5, 6, 7])]
+        assert len(match) == 1, "清理后应只剩 1 个同指纹域"
+        # 仍能激活
+        assert learner.active_firing_domains([5, 6, 7]), "清理后仍可激活"
+
 
 if __name__ == "__main__":
     import sys as _s

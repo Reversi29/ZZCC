@@ -350,6 +350,14 @@ class SemanticDomainLearner:
         self._domain_members.setdefault(dnid, set()).update(fired_set)
         self._stats["firing_domains_formed"] = self._stats.get(
             "firing_domains_formed", 0) + 1
+        # 同指纹已有重复域（历史碎片）→ 自动清理
+        same_fp = [d for d, e in self._firing_inputs.items()
+                   if e == fp and d != dnid]
+        if same_fp:
+            try:
+                self.dedupe_firing_domains()
+            except Exception:
+                pass
         return dnid
 
     def _maybe_form_domains_firing(self, fired_set: Set[int],
@@ -558,6 +566,38 @@ class SemanticDomainLearner:
             if fp & inp_set:
                 active.append(dnid)
         return active
+
+    def dedupe_firing_domains(self) -> int:
+        """ZZCC7 聚类清理：合并同指纹的重复 firing 域。
+
+        生产实测碎片化：111 个 firing 域中 110 个同一指纹重复（聚类修正
+        前按单放电 nid 建域累积）。合并同指纹到保留者，其余从激活映射
+        移除（神经元保留，避免破坏网络边）。
+
+        返回清理的域数量。
+        """
+        from collections import defaultdict
+        by_fp: Dict[Tuple[int, ...], List[int]] = defaultdict(list)
+        for dnid, fp in self._firing_inputs.items():
+            by_fp[tuple(sorted(fp))].append(dnid)
+        removed = 0
+        for fp, dnids in by_fp.items():
+            if len(dnids) <= 1:
+                continue
+            keep = min(dnids)  # 保留最小 nid
+            merged_members: Set[int] = set()
+            for d in dnids:
+                merged_members.update(self._domain_members.get(d, set()))
+            self._domain_members[keep] = merged_members
+            for d in dnids:
+                if d != keep:
+                    self._firing_inputs.pop(d, None)
+                    self._domain_members.pop(d, None)
+                    self._domain_kind.pop(d, None)
+                    removed += 1
+        if removed:
+            self.save()
+        return removed
 
     def active_domains(self, struct_nids: List[int]) -> List[int]:
         """返回当前激活的语义域神经元列表（按特异性排序）。
