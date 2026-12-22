@@ -3827,11 +3827,13 @@ class SNNRegion:
             # 从 SNN 自身放电模式统计语义域——「学习总结归纳能力」的自主通路。
             # 语义域不再是只从字源查表喂结构，而是从推理后的放电簇自组织。
             # 相同输入 → 相同放电簇 → 形成可复现的语义域（归纳）。
+            # 数据源用 active（最近 10 步放电的神经元，含隐藏/概念/输出层）——
+            # SNN 决策来自内部激活竞争，不是 outputs 布尔（实测输出层放电恒 0，
+            # 但 active 有 18-43 个神经元真放电，这才是归纳的放电簇）。
             try:
                 if self._has_semantic_domain():
-                    fired_all = [nid for nid, v in outputs.items() if v]
-                    if fired_all:
-                        self._semantic_domain.observe_firing(fired_all)
+                    if active:
+                        self._semantic_domain.observe_firing(active)
             except Exception as _e_firing:
                 logger.debug("snn_region: observe_firing failed: %s", _e_firing)
 
