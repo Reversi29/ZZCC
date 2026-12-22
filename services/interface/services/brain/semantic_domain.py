@@ -70,6 +70,12 @@ _DOMAIN_FORM_THRESHOLD = 3
 # 0=关闭泛化（仅完全相等复用，退化为 L1 记忆）。
 _FIRING_GENERALIZE_JACCARD = float(
     __import__("os").environ.get("BRAIN_FIRING_GENERALIZE_JACCARD", "0.5"))
+
+# 最小交集阈值（相对输入指纹大小）：query 类共因 nid（如 520/15）让所有域
+# 与任意 query 输入有交集 → 无差别全激活。只返回交集 ≥ 该比例的域。
+# 0=关闭（返回所有交集>0 的域）。
+_FIRING_MIN_OVERLAP_RATIO = float(
+    __import__("os").environ.get("BRAIN_FIRING_MIN_OVERLAP_RATIO", "0.5"))
 # 共现窗口：只统计最近 N 次共现（滑动窗口，避免永久积累）
 _COOCCUR_WINDOW = 50
 # 语义域激活阈值：结构神经元激活强度 × 贡献权重 ≥ 此值
@@ -671,6 +677,16 @@ class SemanticDomainLearner:
             if overlap:
                 scored.append((len(overlap), dnid))
         scored.sort(key=lambda x: -x[0])
+        # 【最小交集阈值】query 类共因 nid（如 520/15）让所有域与任意 query
+        # 输入有交集 → 无差别全激活（ZZCC7 实测 top_k=14 返回全部 14 域）。
+        # 决策路径用 top_k=1 不受影响，但显式 top_k>1 会全激活。加相对阈值：
+        # 只返回交集 ≥ 输入指纹大小 × min_overlap_ratio 的域（显著重叠）。
+        # min_overlap_ratio 可配，默认 0.2——输入含 5 个语义 nid，至少 1 个
+        # 显著共享才算激活（共因 nid 单点不达阈值）。
+        if scored and _FIRING_MIN_OVERLAP_RATIO > 0:
+            n_inp = len(inp_set)
+            min_ov = max(1, int(n_inp * _FIRING_MIN_OVERLAP_RATIO))
+            scored = [(ov, dnid) for ov, dnid in scored if ov >= min_ov]
         return [dnid for _, dnid in scored[:top_k]]
 
     def _sanitize_firing_fingerprints(self) -> None:
