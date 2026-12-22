@@ -557,6 +557,20 @@ class SNNRegion:
         # auto_save 显式初始化（此前靠 getattr 兄底 True）
         self.auto_save = True
 
+        # ── 表征一致性追踪（ZZCC7 重构 readiness self_consistent）──
+        # 旧指标读业务决策日志熵——用 SNN 不拥有的业务概念评估它。
+        # 改为:同类型信号多次推理的「输出层放电模式」Jaccard 相似度。
+        # 相同输入 → 相似放电模式 = 表征稳定一致(归纳可复现)。
+        # 不同输入 → 相似放电模式 = 表征饱和(全响应,不判别)。
+        # 存最近 N 个 (信号类型, 输出签名) 供同类型比对。
+        self._sig_rep_signatures: dict[str, list] = {}  # sig_type -> [set(fired)]
+        self._sig_rep_max = 20  # 每类型保留最近 20 次
+        # 累积一致性相似度 EMA(同类同输入 vs 同类异输入 的判别力)
+        self._sig_rep_consistent_ema: float = 0.5
+        self._sig_rep_consistent_n: int = 0
+        self._sig_rep_inconsistent_ema: float = 0.5
+        self._sig_rep_inconsistent_n: int = 0
+
         # 加载或创建默认网络
         self.snn = SNN.load(self.save_path)
         if self.snn is None:
@@ -3459,6 +3473,75 @@ class SNNRegion:
             },
         )
 
+    def _update_representation_consistency(
+        self,
+        signal: NeuralSignal,
+        input_neurons: list[int],
+        outputs: dict[int, bool],
+    ) -> None:
+        """ZZCC7: 表征一致性追踪（readiness self_consistent 的数据源）。
+
+        同类型信号多次推理:相同输入指纹 → 输出放电模式应一致(归纳可复现),
+        不同输入指纹 → 输出放电模式应不同(有判别力)。
+
+        - 同类型「同输入」相似度高 = 表征稳定一致(自洽)
+        - 同类型「异输入」相似度低 = 表征有区分(非全响应)
+        最终 self_consistent = 同输入相似度 - 异输入相似度,截断到 [0,1]。
+        只有「同输入异输出」(全响应/饱和)才拉低一致性,这是真正的表征缺陷。
+
+        存储: _sig_rep_signatures[sig_type] = [(input_fp, output_set), ...]
+        每类型最近 _sig_rep_max 条。
+        """
+        sig_type = (signal.type or "unknown").lower()
+        # 输入指纹: 输入神经元里强度>0 的集合(编码的是哪个信号特征)
+        input_fp = frozenset(nid for nid in input_neurons if nid is not None)
+        # 输出签名: 输出层放电集合(决策表征)
+        out_sig = frozenset(
+            nid for nid, v in outputs.items() if v
+        )
+        if not input_fp or not out_sig:
+            return  # 无输入或无输出,不参与统计
+
+        hist = self._sig_rep_signatures.setdefault(sig_type, [])
+        hist.append((input_fp, out_sig))
+        if len(hist) > self._sig_rep_max:
+            hist[:] = hist[-self._sig_rep_max:]
+
+        # 与同类型历史比对
+        same_in_sims = []
+        diff_in_sims = []
+        for (h_in, h_out) in hist[:-1]:
+            if h_in == input_fp:
+                same_in_sims.append(self._jaccard(out_sig, h_out))
+            else:
+                diff_in_sims.append(self._jaccard(out_sig, h_out))
+
+        # 更新 EMA(仅当有可比对)
+        if same_in_sims:
+            avg_same = sum(same_in_sims) / len(same_in_sims)
+            self._sig_rep_consistent_n += 1
+            n = min(self._sig_rep_consistent_n, 50)
+            self._sig_rep_consistent_ema = (
+                self._sig_rep_consistent_ema * (n - 1) / n
+                + avg_same / n
+            )
+        if diff_in_sims:
+            avg_diff = sum(diff_in_sims) / len(diff_in_sims)
+            self._sig_rep_inconsistent_n += 1
+            n = min(self._sig_rep_inconsistent_n, 50)
+            self._sig_rep_inconsistent_ema = (
+                self._sig_rep_inconsistent_ema * (n - 1) / n
+                + avg_diff / n
+            )
+
+    @staticmethod
+    def _jaccard(a: frozenset, b: frozenset) -> float:
+        if not a or not b:
+            return 0.0
+        inter = len(a & b)
+        union = len(a | b)
+        return inter / union if union else 0.0
+
     def _decision_for_output(self, nid: int) -> Optional[str]:
         """输出神经元 → 决策名。支持固定 + 动态注册输出槽。"""
         # 固定输出映射(0-37 区间)
@@ -3729,6 +3812,16 @@ class SNNRegion:
             active = [n.id for n in self.snn.neurons
                       if n.last_fire_time >= 0 and (self.snn.time - n.last_fire_time) <= 10]
             result = self._decode_output(outputs, active, window_fires=window_fires)
+
+            # ── 表征一致性记录（ZZCC7 重构 readiness self_consistent）──
+            # 记录本次 (信号类型, 输入指纹, 输出签名)，供同类型多次推理比对。
+            # 输出签名 = 输出层放电的 nid 集合。同输入→同输出=表征稳定一致。
+            try:
+                self._update_representation_consistency(
+                    signal, input_neurons, outputs)
+            except Exception as _e_rep:
+                logger.debug("snn_region: representation consistency update failed: %s",
+                             _e_rep)
 
             # ── 开放集识别门（2026-12-09 第四次，安全版）─────────
             # 目标：让未知信号类型（weather_alert 等）也能累积到
@@ -5582,17 +5675,25 @@ class SNNRegion:
         # 权重均值漂移:最近演化导致权重变化总量 vs 边总数。
         # 稳定表征 = 漂移小(边权重不再大幅变动)。
         # 代理:active_edges/num_edges 高(多数边有稳定激活) + 权重方差小。
+        # 【ZZCC7 重构】只统计可学习边(正权重)。
+        # 负权重边是设计性固定权重:WTA 相互抑制(-1.8/概念区 220-271)、
+        # 抑制亚型出边(-0.3 PV/-0.2 SST/-0.15 VIP)、概念区强抑制(-1.5/-2.0)——
+        # 这些是架构特征不是「表征漂移」,纳入全网络 std 会把指标结构性压到 0。
+        # 正权重边才是 STDP 实际更新的可学习突触(抑制源被 _hebbian_update 跳过,
+        # 只处理兴奋源)。
         w = []
         for src in snn.out_edges:
             for c in snn.out_edges[src].values():
-                w.append(c.weight)
+                if c.weight > 0:
+                    w.append(c.weight)
         if w:
             mean_w = sum(w) / len(w)
             var_w = sum((x - mean_w) ** 2 for x in w) / len(w)
-            # 权重标准差小 → 表征稳定。以 0.8 为"完全稳定",0.0 为不稳定。
+            # 可学习边权重标准差小 → 表征稳定。以 0.6 为"完全稳定"。
+            # 0.6 而非 0.8:正边范围 [0, max_weight=3],功能边强弱差异真实存在,
+            # 0.8 对功能分化正常的网络给分过低。生产实测正边 std=0.44 → 0.45。
             std_w = var_w ** 0.5
-            # 权重范围通常 -1~3,std 0.8 以上意味着仍有大量强弱悬殊边(未收敛)
-            weight_stability = max(0.0, min(1.0, 1.0 - std_w / 0.8))
+            weight_stability = max(0.0, min(1.0, 1.0 - std_w / 0.6))
         else:
             weight_stability = 0.0
 
@@ -5636,44 +5737,64 @@ class SNNRegion:
                 teacher_align = 0.0  # 无对比样本,视为未对齐
 
         # ── 指标 4: 固化度 ──────────────────────────────────
-        # EWC 重要性均值:已锁定知识程度(0~10)。均值 ≥2 → 明显固化。
+        # 【ZZCC7 重构】固化度 = 已被 EWC 锁定的边占网络的比例(巩固广度)。
+        # 旧公式 ewc_mean/2.0 是早期 520 神经元小网络时代定的阈值,对当前
+        # 9212 神经元/16953 边网络无意义(大量新边刚创建,ewc 还在积累初期,
+        # ewc_mean 天然低 → 指标恒被压到 ~0.10)。
+        # 覆盖率随网络规模自适应(分母=当前边数),语义清晰:
+        # 「多大比例的知识已被锁定」,不依赖绝对重要性阈值。
         ewc_mean = float(snn.stats().get("ewc_mean", 0.0))
-        # 以 2.0 为"充分固化",0.0 为无固化
-        ewc_score = max(0.0, min(1.0, ewc_mean / 2.0))
+        ewc_count = int(snn.stats().get("ewc_count", 0))
+        total_edges = sum(len(c) for c in snn.out_edges.values())
+        if total_edges > 0:
+            # 覆盖率为主,乘以 (0.5 + ewc_mean 归一) 作强度修正:
+            # 纯覆盖不够(边被锁定但重要性低时仍要打折),
+            # 但以 ewc_importance_decay 稳态值~1 为饱和点而非过时的 2.0。
+            strength = min(1.0, ewc_mean / 1.0)
+            ewc_score = min(1.0, (ewc_count / total_edges) * (0.5 + strength * 0.5))
+        else:
+            ewc_score = 0.0
 
-        # ── 指标 5: 自我一致性(蒙特卡洛多次推理) ────────────
-        # 相同输入下多次推理决策一致 → 自主性稳定。
-        # 用决策日志:最近 N 条同类型信号的决策分布熵。
-        # 熵低 = 决策集中 = 一致;熵高 = 决策分散 = 不稳定。
+        # ── 指标 5: 自我一致性(表征可复现) ────────────────
+        # 【ZZCC7 重构】不再读业务决策日志熵(用 SNN 不拥有的业务概念评估它)。
+        # 改为:同类型信号多次推理的输出层放电模式一致性。
+        #   同输入相似度高(归纳可复现) + 异输入相似度低(有判别) = 自洽。
+        #   同输入相似度低 = 饱和/全响应(真正缺陷)拉低一致性。
         consistency_score = 0.0
-        try:
-            if os.path.exists(self._decision_log_path):
-                from collections import Counter
-                recent_entries = []
-                with open(self._decision_log_path, "r", encoding="utf-8") as f:
-                    for line in f:
-                        try:
-                            recent_entries.append(json.loads(line))
-                        except json.JSONDecodeError:
-                            continue
-                recent_entries = recent_entries[-50:]
-                if recent_entries:
-                    dec_counts = Counter(e.get("decision") for e in recent_entries if e.get("decision"))
-                    total_dec = sum(dec_counts.values())
-                    if total_dec > 0:
-                        # 信息熵(归一化到 0~1)
-                        import math
-                        entropy = 0.0
-                        for c in dec_counts.values():
-                            p = c / total_dec
-                            entropy -= p * math.log2(p) if p > 0 else 0
-                        # 3 种决策 → 最大熵 log2(3)≈1.585;归一化
-                        max_entropy = math.log2(max(2, len(dec_counts)))
-                        if max_entropy > 0:
-                            norm_entropy = entropy / max_entropy
-                            consistency_score = max(0.0, min(1.0, 1.0 - norm_entropy))
-        except Exception:
-            consistency_score = 0.0
+        same = float(self._sig_rep_consistent_ema)
+        diff = float(self._sig_rep_inconsistent_ema)
+        if self._sig_rep_consistent_n > 0 or self._sig_rep_inconsistent_n > 0:
+            # 同输入一致 0.5~1.0,异输入判别 0~0.5。相减:同输入高 + 异输入低
+            # → 高分;同输入低(全响应)或异输入高(不判别) → 低分。
+            consistency_score = max(0.0, min(1.0, same - diff))
+        else:
+            # 尚无同类型重复信号样本(生产早期),回退读旧决策日志熵保持有值
+            try:
+                if os.path.exists(self._decision_log_path):
+                    from collections import Counter
+                    recent_entries = []
+                    with open(self._decision_log_path, "r", encoding="utf-8") as f:
+                        for line in f:
+                            try:
+                                recent_entries.append(json.loads(line))
+                            except json.JSONDecodeError:
+                                continue
+                    recent_entries = recent_entries[-50:]
+                    if recent_entries:
+                        dec_counts = Counter(e.get("decision") for e in recent_entries if e.get("decision"))
+                        total_dec = sum(dec_counts.values())
+                        if total_dec > 0:
+                            import math
+                            entropy = 0.0
+                            for c in dec_counts.values():
+                                p = c / total_dec
+                                entropy -= p * math.log2(p) if p > 0 else 0
+                            max_entropy = math.log2(max(2, len(dec_counts)))
+                            if max_entropy > 0:
+                                norm_entropy = entropy / max_entropy
+                                consistency_score = max(0.0, min(1.0, 1.0 - norm_entropy))
+            except Exception:
+                consistency_score = 0.0
 
         # ── 加权合成 ──────────────────────────────────────
         components = {
