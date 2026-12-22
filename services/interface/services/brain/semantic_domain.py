@@ -116,6 +116,12 @@ class SemanticDomainLearner:
         self._persist_path = persist_path
         self._load()
         self._sync_bitcode_domain_ids()
+        # 加载后清理历史碎片（同指纹重复 firing 域）——生产累积 110 个重复域
+        try:
+            if self._firing_inputs:
+                self.dedupe_firing_domains()
+        except Exception:
+            pass
 
     def _sync_bitcode_domain_ids(self) -> None:
         """同步真语义域 nid 白名单到 snn.bitcode_domain_ids。
