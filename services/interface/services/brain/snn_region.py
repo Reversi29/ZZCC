@@ -315,6 +315,19 @@ _V1_V2_STRIDE = 15           # 每 15 个 V1 位置 → 1 个 V2
 _V2_CENTER_W = 0.3           # V1→V2 中心连接权重
 _V2_NEIGHBOR_W = 0.15        # V1→V2 邻域连接权重
 _V1_THRESHOLD = 0.5         # V1/V2 神经元阈值
+# ── V2 二维拓扑（ZZCC8 2026-12-23，方向A：V1→V2 二维→一维坍缩修复）──────
+# 现状：`v2_main = (pos // 15) % 52` 几乎只编码 V1 行坐标（row 0-9 → v2 0-16
+# 单调），列坐标被压缩到 2-3 个 V2 神经元，造成二维空间→一维行坍缩。
+# 实测（真实 DVS-Gesture user01_natural 0-10，11 样本，55 对非对角）：
+#   V1 (784) Jaccard 0.1400（强判别）→ V2 (52) 0.5379（退化 4 倍）。
+# 修复：行列独立量化到 _V2_ROWS×_V2_COLS 网格 + 邻域±1，恢复二维拓扑。
+# 探针实测（容器 /app/tools/dvs_v2_fix_experiment.py）：
+#   二维拓扑（52）0.6928（未配 bin 铺满，单用反而更差）；
+#   二维拓扑 + bin 铺满（52）0.3901（改善 1.4 倍，与 0.5379 基线对照）。
+# 默认关闭（BRAIN_V2_2D_TOPO=1 启用），零回归。
+_V2_2D_TOPO: bool = os.environ.get("BRAIN_V2_2D_TOPO", "0") == "1"
+_V2_ROWS = 7                # V2 网格行数（7×8=56 > 52，末 4 个 v2 索引跳过）
+_V2_COLS = 8                # V2 网格列数
 
 _CONCEPT_NEURON_BASE = 220    # 概念输入神经元起点
 _CONCEPT_RELAY_BASE = 230     # 概念中继神经元起点
@@ -1786,15 +1799,49 @@ class SNNRegion:
                 n = snn.neurons[nid]
                 n.threshold = _V1_THRESHOLD
                 n.neuron_type = NeuronType.EXCITATORY
+        # V1→V2 连接：一维行索引（_V1_V2_STRIDE）或二维拓扑（行列量化）。
+        # ZZCC8 方向A：一维 `pos//15` 只编码 V1 行坐标，列坐标丢失（row 0-9
+        # → v2 0-16 单调，col 0-27 仅贡献 2-3 个 v2），致 V2 区分度从 V1 的
+        # 0.14 退化到 0.54。二维拓扑按行列独立量化到 7×8 网格，邻域±1 保持
+        # 空间连续性。默认关闭（BRAIN_V2_2D_TOPO=1 启用），零回归。
+        # 二维拓扑启用时清除存档中残留的一维 V1→V2 边。
+        # snn.connect 是覆盖式（同 src→tgt 覆盖），但一维 `v2=(v2_main+dv)%_V2_N`
+        # 与二维 `v2=r2*_V2_COLS+c2` 的目标集合不同——二维只叠加新边（0,1,8），
+        # 旧边（如 51）仍残留，致连接变成"一维+二维混合"（实测 V1[0]→[0,1,8,51]）。
+        # ZZCC8 方向A：实测叠加后 Jaccard 不改善（两档均 0.5468），必须清除。
+        if _V2_2D_TOPO:
+            for src in range(_V1_BASE, _V1_BASE + _V1_GRID * _V1_GRID):
+                if src in snn.out_edges:
+                    dead = [t for t in snn.out_edges[src]
+                            if _V2_BASE <= t < _V2_BASE + _V2_N]
+                    for t in dead:
+                        snn.disconnect(src, t)
         for pos in range(_V1_GRID * _V1_GRID):
             v1 = _V1_BASE + pos
-            v2_main = (pos // _V1_V2_STRIDE) % _V2_N
-            for dv in (-1, 0, 1):
-                v2 = (v2_main + dv) % _V2_N
-                tgt = _V2_BASE + v2
-                if tgt < snn.num_neurons:
-                    w = _V2_CENTER_W if dv == 0 else _V2_NEIGHBOR_W
-                    snn.connect(v1, tgt, weight=w, step=1)
+            if _V2_2D_TOPO:
+                row = pos // _V1_GRID
+                col = pos % _V1_GRID
+                gr = min((row * _V2_ROWS) // _V1_GRID, _V2_ROWS - 1)
+                gc = min((col * _V2_COLS) // _V1_GRID, _V2_COLS - 1)
+                for dgr, dgc in ((-1, 0), (0, 0), (1, 0), (0, -1), (0, 1)):
+                    r2 = max(0, min(_V2_ROWS - 1, gr + dgr))
+                    c2 = max(0, min(_V2_COLS - 1, gc + dgc))
+                    v2_main = r2 * _V2_COLS + c2
+                    if v2_main >= _V2_N:
+                        continue
+                    tgt = _V2_BASE + v2_main
+                    if tgt < snn.num_neurons:
+                        center = (dgr == 0 and dgc == 0)
+                        w = _V2_CENTER_W if center else _V2_NEIGHBOR_W
+                        snn.connect(v1, tgt, weight=w, step=1)
+            else:
+                v2_main = (pos // _V1_V2_STRIDE) % _V2_N
+                for dv in (-1, 0, 1):
+                    v2 = (v2_main + dv) % _V2_N
+                    tgt = _V2_BASE + v2
+                    if tgt < snn.num_neurons:
+                        w = _V2_CENTER_W if dv == 0 else _V2_NEIGHBOR_W
+                        snn.connect(v1, tgt, weight=w, step=1)
         return True
 
     def _v1_dog_response(self, img, sigma: float = _V1_DOG_SIGMA):

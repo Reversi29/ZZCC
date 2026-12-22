@@ -2570,6 +2570,32 @@ class SaccadePerceiver:
                             # V1 永不放电（实测 V2 激活 0）。ZZCC6 结论：稀疏度是关键，
                             # 强度 0.4-1.0 对区分度无影响。
                             c[int(v1_base + idx)] = float(v1_strength)
+                    # ZZCC8 方向A：bin→V1 均匀铺满（BRAIN_V1_SPREAD=1 启用）。
+                    # 现状：bin 索引 0-255 直接注入 V1 位置 0-255，只覆盖 V1 28×28
+                    # 网格的左上 16×16 子区（行 0-15×列 0-15），空间信息部分丢失
+                    # （V1 放电全落行 2-9、列 0-27）。均匀铺满把 bin 映射到 784
+                    # 位置的中心，恢复全网格空间。实测（真实 DVS）：
+                    #   基线 bin 直连 V2(52)=0.5379 → bin 铺满 0.4093（改善）。
+                    # 默认关闭（BRAIN_V1_SPREAD=1 启用），零回归。
+                    if os.environ.get("BRAIN_V1_SPREAD", "0") == "1":
+                        from services.brain import snn_region as _sr2
+                        _v1_grid = _sr2._V1_GRID
+                        _v1_base2 = _sr2._V1_BASE
+                        new_c = {}
+                        for k, v in c.items():
+                            if isinstance(k, int) and k >= _v1_base2:
+                                pos = k - _v1_base2
+                                if pos < grid * grid:
+                                    gr = pos // grid
+                                    gc = pos % grid
+                                    row = (gr * _v1_grid + grid // 2) // grid
+                                    col = (gc * _v1_grid + grid // 2) // grid
+                                    new_c[_v1_base2 + row * _v1_grid + col] = v
+                                else:
+                                    new_c[k] = v
+                            else:
+                                new_c[k] = v
+                        c = new_c
                     # DVS 灰度帧（red=green=blue、saturation≈0）不携带业务
                     # 语义，规则教师会把每帧判成 danger——移除该污染，
                     # 让 V1 空间表征独占空间通道，不被 danger 噪声掩盖。
