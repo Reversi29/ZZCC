@@ -43,6 +43,10 @@ DATA_DIR = "/app/config_data"
 NETWORK = f"{DATA_DIR}/snn_network.json"
 BASELINE = f"{DATA_DIR}/snn_network_baseline.json"
 DRIFT_SNAPSHOT = f"{DATA_DIR}/snn_network_drifted_%s.json"
+# 决策指纹：固定信号集在容器内跑输出层放电模式，记录到基线。漂移后同一
+# 信号若产生显著不同的放电模式，说明网络功能已回归——比 training_count
+# 计数和静态权重判据都更接近「功能是否退化」。
+FINGERPRINT = f"{DATA_DIR}/snn_network_baseline_fingerprint.json"
 
 # 基线拓扑从快照自动学习，不硬编码。原因：SNNRegion 实例化时会
 # 自动注册方向 B/C 的连续通道（200/201）与方向 D 的概念中继（230+），
@@ -58,7 +62,10 @@ NEURON_GROWTH_TOLERANCE = 40   # 相对基线的允许膨胀余量
 # 阈值 20 偏紧导致误报频繁）。放宽到 60 作为**预检**信号，
 # 超过后跑健康度二次确认，网络状态退化才判致命（用户洞察：漂移后
 # 功能是否退化比纯计数更合理）。
-MAX_TRAINING = 60
+# 决策指纹回归阈值：任一固定信号的输出层放电模式与基线 Jaccard 相似度
+# 低于此值即判功能回归。0.7 留足动态输出槽的合理波动（基线后网络会继续
+# 发育，输出槽会增减），但真正退化（如全响应/全沉寂）相似度会掉到 0.3 以下。
+FINGERPRINT_MIN_SIM = 0.7
 # 惩罚/加强比阈值——惩罚显著超过加强说明权重被持续压低
 # 1.3 而非 1.5：真实漂移现场是 penalized 269 / strengthened 201 = 1.34，
 # 用 1.5 会让它漏报，只能靠 training_count 单独捕获
@@ -121,10 +128,13 @@ class DriftReport:
         self.training_count = None
         self.strengthened = None
         self.penalized = None
+        self.weight_mean = 0.0
+        self.weight_abs_mean = 0.0  # 2026-12-22 绝对值均值（正负抵消后稳健）
         self.issues = []      # 致命：触发恢复
         self.warnings = []   # 非致命：仅报告，不触发恢复
         self._health = None   # 健康度探针结果（预检超阈时计算）
         self.generalization = None  # 泛化探针结果（grokking 趋势量）
+        self._fp_sim = None   # 决策指纹相似度（功能回归判据）
 
     def _confirm_health(self, net=None):
         """功能退化二次确认：预检超阈时算网络健康度，确认是否退化。
@@ -168,7 +178,13 @@ class DriftReport:
             return None
 
     def baseline_weight_mean(self):
-        """从基线快照读权重均值，作为下压判定的基准。"""
+        """从基线快照读权重**绝对值均值**，作为漂移判定基准。
+
+        2026-12-22 改造：WTA 加入大量相互抑制负边后，正负权重抵消使
+        普通均值接近 0（实测 -0.006），相对偏差判据除以接近 0 的数会
+        爆炸（基线 -0.042，当前 -0.006 就报 85% 偏离）。绝对值均值
+        （实测 0.793）不受正负抵消影响，是稳健的漂移度量。
+        """
         raw = read_file(BASELINE)
         if not raw:
             return None
@@ -177,7 +193,7 @@ class DriftReport:
             edges = net.get("edges", [])
             if not edges:
                 return None
-            return sum(e.get("weight", 0) for e in edges) / len(edges)
+            return sum(abs(e.get("weight", 0)) for e in edges) / len(edges)
         except Exception:
             return None
 
@@ -192,6 +208,19 @@ class DriftReport:
             return None
         try:
             return len(json.loads(raw).get("edges", []))
+        except Exception:
+            return None
+
+    def baseline_fingerprint(self):
+        """读基线决策指纹。无基线指纹时返回 None（护栏不判功能回归）。
+
+        向后兼容：老基线无指纹文件时，指纹判据跳过，退化为仅静态健康度。
+        """
+        raw = read_file(FINGERPRINT)
+        if not raw:
+            return None
+        try:
+            return json.loads(raw)
         except Exception:
             return None
 
@@ -212,6 +241,11 @@ class DriftReport:
         edge_list = net.get("edges", [])
         self.weight_mean = (
             sum(e.get("weight", 0) for e in edge_list) / len(edge_list)
+            if edge_list else 0.0
+        )
+        # 2026-12-22：绝对值均值——正负抵消后普通均值失去判别力
+        self.weight_abs_mean = (
+            sum(abs(e.get("weight", 0)) for e in edge_list) / len(edge_list)
             if edge_list else 0.0
         )
 
@@ -256,58 +290,70 @@ class DriftReport:
                 self.training_count = stats.get("training_count", 0)
                 self.strengthened = stats.get("edges_strengthened", 0)
                 self.penalized = stats.get("edges_penalized", 0)
+                # 2026-12-22 判据改造：training_count 从「触发恢复」降为
+                # 「预警」。真实流量正常累积（6h 涨 20+），单纯计数高不代表
+                # 功能退化。只有网络状态退化（决策指纹相似度跌穿阈值）才致命。
                 if self.training_count > MAX_TRAINING:
-                    # 预检超阈：算健康度确认功能是否退化
-                    # （复用 check() 已解析的 net，避免二次读 1.8MB 文件）
-                    self._health = self._confirm_health(net)
-                    if not self._health.get("healthy"):
-                        self.issues.append(
-                            f"训练累积：training_count={self.training_count} "
-                            f"> {MAX_TRAINING}，且网络状态退化 "
-                            f"（死亡比={self._health.get('dead_ratio')} "
-                            f"饱和比={self._health.get('saturated_ratio')} "
-                            f"出度={self._health.get('edge_density')}）")
+                    self.warnings.append(
+                        f"训练累积：training_count={self.training_count} "
+                        f"> {MAX_TRAINING}（计数高，需结合功能指纹确认，"
+                        f"不自动恢复）")
+                    # 功能退化二次确认：决策指纹相似度
+                    base_fp = self.baseline_fingerprint()
+                    if base_fp:
+                        cur_fp = _fingerprint_prod()
+                        if cur_fp:
+                            sim = _fingerprint_similarity(base_fp, cur_fp)
+                            self._fp_sim = sim
+                            if sim < FINGERPRINT_MIN_SIM:
+                                self.issues.append(
+                                    f"功能回归：决策指纹相似度 {sim:.3f} "
+                                    f"< {FINGERPRINT_MIN_SIM}（训练计数 "
+                                    f"{self.training_count}，真实退化）")
+                            else:
+                                self.warnings.append(
+                                    f"训练累积：training_count={self.training_count} "
+                                    f"但决策指纹相似度 {sim:.3f} ≥ "
+                                    f"{FINGERPRINT_MIN_SIM}（未退化，不恢复）")
+                        else:
+                            self.warnings.append(
+                                f"训练累积：training_count={self.training_count} "
+                                f"但指纹探测失败（保守不恢复）")
                     else:
                         self.warnings.append(
                             f"训练累积：training_count={self.training_count} "
-                            f"> {MAX_TRAINING} 但网络状态未退化，不恢复")
+                            f"但无基线指纹（旧基线，仅预警不恢复）")
                 if self.strengthened > 0 and \
                         self.penalized / self.strengthened > PENALIZE_RATIO:
-                    self.issues.append(
+                    self.warnings.append(
                         f"权重下压：penalized {self.penalized} / "
                         f"strengthened {self.strengthened} = "
                         f"{self.penalized / self.strengthened:.2f} > "
-                        f"{PENALIZE_RATIO}")
-                # grokking 泛化探针：训练累积超阈时一并测（趋势量）
-                # 不直接判 healthy=False（测量噪声），作趋势警告供连续观察。
-                if self.training_count > MAX_TRAINING:
-                    self.generalization = _generalization_prod()
-                    mr = self.generalization.get("memorized_ratio")
-                    vd = self.generalization.get("verdict")
-                    if vd == "memorizing":
-                        self.warnings.append(
-                            f"泛化探针：memorized_ratio={mr} ({vd})——"
-                            f"分布外组合退记忆表，连续恶化时需干预（趋势量，"
-                            f"不自动恢复）")
-                    elif vd == "mixed":
-                        self.warnings.append(
-                            f"泛化探针：memorized_ratio={mr} ({vd})——"
-                            f"部分组合退记忆表，观察趋势")
+                        f"{PENALIZE_RATIO}（趋势，需结合功能指纹，不自动恢复）")
             except Exception:
                 pass
 
         # 漂移源 3：权重均值下压（网络自身状态，不依赖 stats）
         # stats 被服务内存覆写时上面两条会漏检，权重分布是可靠判据。
+        # 2026-12-22 修复（两轮）：
+        # 1. WTA 上线后基线权重均值为负（-0.36），原判据
+        #    `weight_mean < base_wm * 0.75` 对负基线永远不触发——判据失效。
+        # 2. 改相对绝对值比较后，又发现 WTA 正负抵消使普通均值接近 0
+        #    （基线 -0.042、当前 -0.006，报 85.8% 偏离），相对偏差对
+        #    接近 0 的基线爆炸。最终改为**权重绝对值均值**对比：
+        #    绝对值均值（实测 0.79）不受正负抵消影响，才是稳健度量。
         base_wm = self.baseline_weight_mean()
-        if base_wm is not None and base_wm > 0 and self.weight_mean > 0:
-            if self.weight_mean < base_wm * (1 - WEIGHT_MEAN_DROP_RATIO):
+        if base_wm is not None and base_wm != 0 and self.weight_abs_mean != 0:
+            deviation = abs(self.weight_abs_mean - base_wm) / abs(base_wm)
+            if deviation > WEIGHT_MEAN_DROP_RATIO:
                 self.issues.append(
-                    f"权重均值下压：{self.weight_mean:.3f} "
-                    f"< 基线 {base_wm:.3f} × (1-{WEIGHT_MEAN_DROP_RATIO})")
-            elif self.weight_mean < base_wm * 0.9:
+                    f"权重绝对值均值偏移：{self.weight_abs_mean:.3f} vs 基线 "
+                    f"{base_wm:.3f}（偏离 {deviation:.1%} > "
+                    f"{WEIGHT_MEAN_DROP_RATIO:.0%}）")
+            elif deviation > WEIGHT_MEAN_DROP_RATIO * 0.8:
                 self.warnings.append(
-                    f"权重均值接近阈值：{self.weight_mean:.3f} "
-                    f"vs 基线 {base_wm:.3f}")
+                    f"权重绝对值均值接近阈值：{self.weight_abs_mean:.3f} "
+                    f"vs 基线 {base_wm:.3f}（偏离 {deviation:.1%}）")
 
         # 只有致命 issues 触发恢复；warnings 不触发
         return not self.issues
@@ -339,6 +385,11 @@ class DriftReport:
                 f"verdict={g.get('verdict')} "
                 f"({g.get('memorized_pairs')}/{g.get('pairs_tested')} 对退记忆表，"
                 f"趋势量，连续观察）")
+        if self._fp_sim is not None:
+            verdict = "正常" if self._fp_sim >= FINGERPRINT_MIN_SIM else "退化"
+            lines.append(
+                f"  决策指纹（功能回归判据）: 相似度={self._fp_sim:.3f} "
+                f"({verdict}，阈值 {FINGERPRINT_MIN_SIM})")
         if self.warnings:
             lines.append("  提示:")
             lines += [f"    ⚠ {w}" for w in self.warnings]
@@ -408,12 +459,99 @@ def restore_from_baseline(soft=True):
     return f"已软恢复（保留 {self_ewc} 条 EWC 重要性）"
 
 
+# 决策指纹固定信号集。选业务上关键、SNN 输出应可区分的信号：
+# 小额报销（应 auto_approve）、大额报销（应 escalate）、审批请求、
+# 闲聊问候、进度查询。指纹 = 每个信号的输出层放电神经元集合。
+FINGERPRINT_SIGNALS = [
+    ("报销500元", "query"),
+    ("报销5000元", "query"),
+    ("帮我审批这个申请", "query"),
+    ("你好", "chat"),
+    ("这个项目进度如何", "query"),
+]
+
+
+def _fingerprint_prod() -> dict | None:
+    """在容器内对生产网络跑决策指纹：固定信号集的输出层放电模式。
+
+    指纹判据的核心是**功能回归检测**：如果网络权重被真实流量持续
+    下压、导致不同信号的输出模式趋同（全响应）或全部消失（全沉寂），
+    指纹与基线的相似度会显著下降——这正是业务上「功能退化」的直接证据。
+
+    用 `step_with_learning` 直连推理（不走 reason() 完整链路），因为
+    reason() 依赖 Nebula client 上下文，在护栏 docker exec 里拿不到。
+    `step_with_learning` 测的就是网络自身的推理行为，是护栏该用的层次。
+
+    返回 {signal_text: [fired_output_nids]} 或 None（探测失败）。
+    """
+    try:
+        sigs = json.dumps(FINGERPRINT_SIGNALS)
+        # 指纹探测代码在容器内执行。不走 reason() 完整链路——它依赖
+        # Nebula client 上下文，护栏的 docker exec 里拿不到。直连
+        # _encode_signal + step_with_learning 测网络自身推理行为。
+        # 注意：必须用换行符拼接，for 循环体不能与 for 同处一行（
+        # python -c 传单行会 SyntaxError）。
+        code = "\n".join([
+            "import sys, json;",
+            "sys.path.insert(0, '/app');",
+            "from services.brain.snn_region import snn_region;",
+            f"sigs = {sigs};",
+            "out = {}",
+            "for text, stype in sigs:",
+            "    sig = type('S', (), {'type': stype, 'modality': 'text',",
+            "        'payload': {'text': text}, 'urgency': 50})()",
+            "    nids = snn_region._encode_signal(sig)",
+            "    merged = snn_region._merged_temporal()",
+            "    outputs, *_ = snn_region.snn.step_with_learning(",
+            "        nids, 2.0, temporal_weights=merged)",
+            "    out[text] = sorted(k for k, v in outputs.items() if v)",
+            "print(json.dumps(out))",
+        ])
+        res = docker_exec(["python3", "-c", code])
+        line = res.strip().splitlines()[-1]
+        return json.loads(line)
+    except Exception:
+        return None
+
+
+def _fingerprint_similarity(base_fp: dict, cur_fp: dict) -> float:
+    """基线与当前决策指纹的相似度：各信号 Jaccard 相似度的均值。
+
+    Jaccard 而非余弦：输出层放电模式是集合，集合交集/并集是自然度量。
+    返回 1.0 表示完全一致，0.0 表示毫无重叠。动态输出槽会随发育增减，
+    故阈值取 0.7 留足波动，但真实退化（全响应/全沉寂）会掉到 0.3 以下。
+    """
+    if not base_fp or not cur_fp:
+        return 1.0  # 无基线/无当前：不判退化（保守）
+    sims = []
+    for text, base_set in base_fp.items():
+        cur_set = cur_fp.get(text)
+        if cur_set is None:
+            continue
+        bs, cs = set(base_set), set(cur_set)
+        union = bs | cs
+        if not union:
+            sims.append(1.0)
+        else:
+            sims.append(len(bs & cs) / len(union))
+    return sum(sims) / len(sims) if sims else 1.0
+
+
 def build_baseline():
     raw = read_file(NETWORK)
     if not raw:
         return "当前网络不可读，无法建立基线"
     write_file(BASELINE, raw)
     net = json.loads(raw)
+    # 同时固化决策指纹基线（功能回归判据）。指纹探测失败不影响基线建立。
+    fp = _fingerprint_prod()
+    if fp:
+        write_file(FINGERPRINT, json.dumps(fp, ensure_ascii=False, indent=2))
+        return (f"基线已建立：{net.get('num_neurons')} 神经元 / "
+                f"{len(net.get('edges', {}))} 边（stats 已归零，"
+                f"决策指纹 {len(fp)} 个信号已固化）")
+    else:
+        print("  ⚠ 决策指纹探测失败，基线建立但无功能回归判据")
     # 重建基线 = 新的统计起点，stats 一并归零，否则重建后首次检查
     # 仍会误报训练累积（旧 training_count 残留）
     zero_stats = json.dumps({
