@@ -804,17 +804,50 @@ class DevelopmentDriver:
                 recent = sum(1 for ft in h if ft >= t - window)
             activity[nid] = fc + recent * 2  # 近期放电权重加倍（新鲜度优先）
 
-        # 有活动度信号：按活动度降序（连活跃神经元，真正局部于需求处）
+        # 有活动度信号：按活动度降序（连活跃神经元，真正局部于需求处）。
+        # 多样性：按 ID 距离分桶轮转，避免 854 个死抑制都连同样 3 个目标
+        #（过度抑制热点）。生物学：真实侧抑制有拓扑局部性，但不会
+        # N 个抑制指向同一个兴奋。用轮转代替随机（保证确定性 + 可复现）。
         if activity and any(activity.values()):
             active = [n for n in cands if activity.get(n, 0) > 0]
             inactive = [n for n in cands if activity.get(n, 0) == 0]
             active.sort(key=lambda nid: (-activity[nid], abs(nid - inh_id)))
             inactive.sort(key=lambda nid: abs(nid - inh_id))
-            return active + inactive
+            return self._rotate_targets(active, inactive, inh_id)
 
-        # 无活动度信号：回退 ID 距离（旧行为保底，不改变网络动力学）
+        # 无活动度信号：回退 ID 距离（旧行为保底，不改变网络动力学）。
+        # 不轮转——无活动信号时无多样性依据，保序避免破坏确定性。
         cands.sort(key=lambda nid: abs(nid - inh_id))
         return cands
+
+    def _rotate_targets(self, active: list[int], inactive: list[int],
+                        inh_id: int) -> list[int]:
+        """确定性轮转多样性：不同抑制神经元拿到不同目标，避免过度抑制热点。
+
+        背景（2026-12-22）：854 个死抑制重连时若都选同样 3 个高活动兴奋，
+        会形成过度抑制热点（3 个兴奋被 854 个抑制同时压制）。
+
+        用 inh_id 做轮转偏移（确定性，可复现），**只在同活动度组内**轮转，
+        高活动组整体在前——活动度优先原则不变，组内多样性保证。
+
+        Args:
+            active: 高活动候选（已按活动度排序，高活动在前）
+            inactive: 低活动候选（已按 ID 距离排序）
+            inh_id: 当前抑制 ID（做轮转偏移）
+
+        Returns:
+            合并后的目标列表（活动优先，组内轮转）
+        """
+        if not active and not inactive:
+            return []
+
+        def _rotate_group(group: list[int]) -> list[int]:
+            if len(group) <= 1:
+                return list(group)
+            off = inh_id % len(group)
+            return group[off:] + group[:off]
+
+        return _rotate_group(active) + _rotate_group(inactive)
 
     def _connect_inhibitory_outputs(self, inh_id: int) -> int:
         """给新增抑制神经元接完整侧抑制回路（入边 + 出边，均局部化）。

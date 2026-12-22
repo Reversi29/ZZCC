@@ -44,7 +44,12 @@ class TestPickInhTargetsActivity:
         inh_id = 500
         targets = dev._pick_inh_targets(inh_id, exclude={inh_id})
         assert targets, "无候选"
-        assert targets[0] == 100, f"应首选高活动 100，实际 {targets[:5]}"
+        # 高活动组整体在前（组内轮转多样性），100 应在前 3
+        assert 100 in targets[:3], f"高活动 100 应排前，实际 {targets[:5]}"
+        # 高活动在前于低活动：100/480 都应在非活动候选之前
+        active_set = {100, 480}
+        first_inactive = next((i for i, t in enumerate(targets) if t not in active_set), len(targets))
+        assert first_inactive >= 2, f"高活动组应在前，实际 {targets[:5]}"
 
     def test_fallback_to_id_when_no_activity(self):
         """无活动度信号（全零）时回退 ID 距离（旧行为保底）。"""
@@ -55,8 +60,8 @@ class TestPickInhTargetsActivity:
         _set_fire_count(n, 480, 0)
         inh_id = 500
         targets = dev._pick_inh_targets(inh_id, exclude={inh_id})
-        # ID 480 距 500 更近，应排前
-        assert 480 in targets[:3], f"ID 邻近应优先，实际 {targets[:5]}"
+        # ID 480 距 500 更近，应在结果中较早出现（无活动时回退 ID 距离）
+        assert targets.index(480) < targets.index(100), f"ID 邻近应优先，实际 {targets[:5]}"
 
     def test_recent_fire_boosts(self):
         """近期放电（_fire_history）应加权，新鲜度优先。"""
