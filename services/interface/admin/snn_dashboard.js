@@ -171,6 +171,35 @@ function drawSnn(container, status, graph, decisions) {
       </div>
     </div>
 
+    <!-- 感知流面板（视觉/音频/文字三流可视化，2026-12-22 用户：看板加视觉流/音频波形/文字流） -->
+    <div class="panel">
+      <div class="panel-title">
+        <span>感知流（视觉 / 音频 / 文字）</span>
+        <div style="display:flex;align-items:center;gap:10px">
+          <span id="sensory-status" class="tag tag-yellow">等待数据...</span>
+        </div>
+      </div>
+      <div class="panel-body">
+        <div class="grid" style="grid-template-columns:1fr 1fr 1fr">
+          <div class="card">
+            <div class="card-label">视觉流</div>
+            <canvas id="sensory-visual" width="300" height="120" style="width:100%;height:120px;background:#0d1117;border-radius:4px"></canvas>
+            <div class="card-sub" id="sensory-visual-info">—</div>
+          </div>
+          <div class="card">
+            <div class="card-label">音频波形</div>
+            <canvas id="sensory-audio" width="300" height="120" style="width:100%;height:120px;background:#0d1117;border-radius:4px"></canvas>
+            <div class="card-sub" id="sensory-audio-info">—</div>
+          </div>
+          <div class="card">
+            <div class="card-label">文字流</div>
+            <canvas id="sensory-text" width="300" height="120" style="width:100%;height:120px;background:#0d1117;border-radius:4px"></canvas>
+            <div class="card-sub" id="sensory-text-info">—</div>
+          </div>
+        </div>
+      </div>
+    </div>
+
     <!-- 发育状态面板（增殖→突触探索→自发分簇，用户 2026-11-26） -->
     <div class="panel">
       <div class="panel-title">
@@ -1351,7 +1380,7 @@ function initLiveStream() {
   body.innerHTML = '<div class="loading">正在连接 SSE 流...</div>';
 
   try {
-    const es = new EventSource('/api/v1/brain/snn/stream?interval=1.0');
+    const es = new EventSource('/api/v1/brain/snn/stream?interval=3.0');
     liveStream = es;
     es.onopen = () => {
       if (statusEl) { statusEl.textContent = '已连接'; statusEl.className = 'tag tag-green'; }
@@ -1435,6 +1464,122 @@ function renderLiveStream(body, data) {
       <tbody>${sharedRows}</tbody>
     </table>
   `;
+
+  // 感知流三通道（视觉/音频/文字）
+  renderSensoryStream(data.sensory_stream);
+}
+
+// ── 感知流可视化（视觉/音频/文字，低帧率 1s SSE） ──
+function renderSensoryStream(sensory) {
+  if (!sensory) return;
+  const statusEl = document.getElementById('sensory-status');
+  if (statusEl) {
+    statusEl.textContent = '更新中...';
+    statusEl.className = 'tag tag-green';
+  }
+
+  // 视觉流：逐帧强度直方图
+  const visual = sensory.visual || [];
+  drawSensoryBars('sensory-visual', visual.map(v => v.total_strength || 0), '#58a6ff');
+  const visInfo = document.getElementById('sensory-visual-info');
+  if (visInfo) {
+    const frames = visual.length;
+    const total = visual.reduce((a, b) => a + (b.total_strength || 0), 0);
+    visInfo.textContent = frames ? `${frames} 帧 · 总强度 ${total.toFixed(2)}` : '暂无视觉帧';  
+  }
+
+  // 音频流：逐帧音色槽强度波形（8 槽叠加）
+  const audio = sensory.audio || [];
+  drawSensoryAudio('sensory-audio', audio);
+  const audInfo = document.getElementById('sensory-audio-info');
+  if (audInfo) {
+    const frames = audio.length;
+    const maxT = audio.reduce((m, a) => Math.max(m, ...(a.timbre || [])), 0);
+    audInfo.textContent = frames ? `${frames} 帧 · 峰值音色 ${maxT.toFixed(2)}` : '暂无音频帧';
+  }
+
+  // 文字流：信号类型 + 特征编码
+  const text = sensory.text || {};
+  drawSensoryText('sensory-text', text);
+  const txtInfo = document.getElementById('sensory-text-info');
+  if (txtInfo) {
+    const neurons = text.neurons || [];
+    const typeName = text.signal_type !== null && text.signal_type !== undefined ?
+      `类型${text.signal_type}` : '未知';
+    txtInfo.textContent = neurons.length ? `${neurons.length} 输入神经元 · ${typeName}` : '无文字信号';
+  }
+}
+
+// 通用柱状图（视觉流强度谱）
+function drawSensoryBars(canvasId, values, color) {
+  const canvas = document.getElementById(canvasId);
+  if (!canvas || !values.length) return;
+  const ctx = canvas.getContext('2d');
+  const W = canvas.width, H = canvas.height;
+  ctx.clearRect(0, 0, W, H);
+  const max = Math.max(...values, 0.01);
+  const bw = W / values.length;
+  values.forEach((v, i) => {
+    const bh = (v / max) * (H - 8);
+    ctx.fillStyle = color;
+    ctx.fillRect(i * bw + 1, H - bh, bw - 2, bh);
+  });
+  ctx.strokeStyle = 'rgba(139,148,158,0.4)';
+  ctx.strokeRect(0.5, 0.5, W - 1, H - 1);
+}
+
+// 音频波形：逐帧 8 音色槽叠加成波形（峰值为包络）
+function drawSensoryAudio(canvasId, frames) {
+  const canvas = document.getElementById(canvasId);
+  if (!canvas || !frames.length) return;
+  const ctx = canvas.getContext('2d');
+  const W = canvas.width, H = canvas.height;
+  ctx.clearRect(0, 0, W, H);
+  const maxV = Math.max(...frames.flatMap(f => f.timbre || []), 0.01);
+  const step = W / frames.length;
+  ctx.beginPath();
+  frames.forEach((f, i) => {
+    const total = (f.timbre || []).reduce((a, b) => a + b, 0);
+    const h = (total / maxV / 8) * (H - 8);
+    const x = i * step;
+    const y = (H - h) / 2;
+    if (i === 0) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  });
+  ctx.strokeStyle = '#3fb950';
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+  // 填充
+  ctx.lineTo(W, H);
+  ctx.lineTo(0, H);
+  ctx.closePath();
+  ctx.fillStyle = 'rgba(63,185,80,0.15)';
+  ctx.fill();
+}
+
+// 文字流：信号类型槽 + 特征槽（0-15 编码）
+function drawSensoryText(canvasId, text) {
+  const canvas = document.getElementById(canvasId);
+  if (!canvas) return;
+  const ctx = canvas.getContext('2d');
+  const W = canvas.width, H = canvas.height;
+  ctx.clearRect(0, 0, W, H);
+  const neurons = text.neurons || [];
+  // 16 个编码槽（0-15），按是否在 neurons 中点亮
+  const slots = Array.from({length: 16}, (_, i) => neurons.includes(i));
+  const cellW = W / 16, cellH = H / 2;
+  slots.forEach((on, i) => {
+    ctx.fillStyle = on ? '#d29922' : 'rgba(139,148,158,0.2)';
+    ctx.fillRect(i * cellW + 2, cellH * 0.5, cellW - 4, cellH - 4);
+  });
+  // 标注信号类型
+  if (text.signal_type !== null && text.signal_type !== undefined) {
+    ctx.fillStyle = '#8b949e';
+    ctx.font = '10px sans-serif';
+    ctx.fillText(`类型${text.signal_type}`, 4, cellH - 2);
+  }
+  ctx.strokeStyle = 'rgba(139,148,158,0.4)';
+  ctx.strokeRect(0.5, 0.5, W - 1, H - 1);
 }
 
 // 注册页面

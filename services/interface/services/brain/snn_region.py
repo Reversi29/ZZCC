@@ -1275,7 +1275,10 @@ class SNNRegion:
         except Exception:
             pass
 
-        return neurons or [10]  # 默认 noise
+        _out = neurons or [10]  # 默认 noise
+        # 文字流公开摘要：最近一次编码的输入神经元（供看板可视化）
+        self._last_text_neurons = list(_out)
+        return _out
 
     def _has_etymology(self) -> bool:
         """懒加载字源通道(失败返回 False 并禁用,不阻断推理)。"""
@@ -5793,6 +5796,8 @@ class SNNRegion:
             "readiness": self.readiness_score(),
             # 流输出：最近一次推理/迭代的活动轨迹摘要（逐帧放电序列）
             "activity_stream": self._last_activity_trace_public(),
+            # 感知流：视觉/音频/文字三流摘要（看板低帧率可视化）
+            "sensory_stream": self._sensory_stream_public(),
             # 对外分享：SNN 主动标记的高价值神经元（按 share_priority 排序）
             "shared_neurons": self.snn.get_shared_neurons(top_k=10),
             # 说话计划工作记忆回路
@@ -5875,6 +5880,95 @@ class SNNRegion:
             "frame_count": len(frames),
             "active_union": active_union,
             "window_union": sorted(window_union),
+        }
+
+    def _sensory_stream_public(self) -> dict:
+        """感知流公开摘要：视觉/音频/文字三流，供看板低帧率可视化。
+
+        返回 {"visual": [...], "audio": [...], "text": {...}}：
+        - visual: 最近一次视觉扫视时序的逐帧摘要（帧长/注入强度谱）
+        - audio: 最近一次声学时序的逐帧摘要（音色/F0/停顿槽强度）
+        - text: 最近一次信号编码的输入神经元（文字流）
+
+        低帧率：仅取摘要（每帧注入的神经元数+强度直方图），
+        不推原始全帧，避免大 payload 占用 SSE 带宽。
+        """
+        # 视觉流：_last_visual_temporal 帧序列（每帧 {nid: strength}）
+        visual = getattr(self, "_last_visual_temporal", None) or []
+        vis_summary = []
+        for i, frame in enumerate(visual):
+            if not frame:
+                continue
+            # 强度直方图：分 8 桶（0-1 归一化）
+            hist = [0] * 8
+            total = 0.0
+            for _nid, v in frame.items():
+                try:
+                    fv = float(v)
+                except (TypeError, ValueError):
+                    continue
+                total += fv
+                b = min(7, int(fv * 8)) if fv > 0 else 0
+                if b < 0:
+                    b = 0
+                hist[b] += 1
+            vis_summary.append({
+                "frame": i,
+                "n_neurons": len(frame),
+                "total_strength": round(total, 3),
+                "hist": hist,
+            })
+
+        # 音频流：_last_acoustic_temporal 帧序列（含 1080-1087 音色 / 1088-1091 F0 / 1092-1093 停顿）
+        audio = getattr(self, "_last_acoustic_temporal", None) or []
+        aud_summary = []
+        for i, frame in enumerate(audio):
+            if not frame:
+                continue
+            timbre = [0.0] * 8
+            f0 = [0.0] * 4
+            pause = [0.0] * 2
+            for nid, v in frame.items():
+                try:
+                    fv = float(v)
+                except (TypeError, ValueError):
+                    continue
+                if 1080 <= nid < 1088:
+                    timbre[nid - 1080] = fv
+                elif 1088 <= nid < 1092:
+                    f0[nid - 1088] = fv
+                elif 1092 <= nid < 1094:
+                    pause[nid - 1092] = fv
+            aud_summary.append({
+                "frame": i,
+                "timbre": timbre,
+                "f0": f0,
+                "pause": pause,
+            })
+
+        # 文字流：最近一次信号编码的输入神经元（信号类型 0-10 + 特征 11-15）
+        text_neurons = getattr(self, "_last_text_neurons", None) or []
+        text_map = {
+            "signal_type": None,
+            "urgency": False,
+            "amount": None,
+            "has_detail": False,
+            "neurons": text_neurons[:20],
+        }
+        for nid in text_neurons:
+            if 0 <= nid <= 10:
+                text_map["signal_type"] = nid
+            elif nid == 11:
+                text_map["urgency"] = True
+            elif 12 <= nid <= 14:
+                text_map["amount"] = nid - 12
+            elif nid == 15:
+                text_map["has_detail"] = True
+
+        return {
+            "visual": vis_summary,
+            "audio": aud_summary,
+            "text": text_map,
         }
 
     def connection_graph(self) -> dict:

@@ -1238,6 +1238,7 @@ async def snn_stream(interval: float = Query(2.0, ge=0.5, le=30.0)):
                     "shared_neurons": st.get("shared_neurons", []),
                     "readiness": st.get("readiness", {}),
                     "health": st.get("health", {}),
+                    "sensory_stream": st.get("sensory_stream", {}),
                 }
                 yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
             except Exception as e:
