@@ -1,0 +1,95 @@
+"""ZZCC7 自主归纳测试：语义域从 SNN 自身放电统计（学习总结归纳能力）。
+
+背景：用户明确 SNN 要拥有学习总结归纳能力，业务用例不作验证基准。
+此前语义域（semantic_domain.py）只从字源查表喂结构（observe()），是
+「喂 SNN 查好的结构」。新增 observe_firing()：从 SNN 推理后的放电簇
+自组织语义域——这是自主归纳通路。
+
+覆盖：
+1. observe_firing 从放电簇形成语义域（达阈值即建）
+2. 放电域标记 kind="firing"（区分查表源）
+3. 相同放电簇反复出现 → 同一语义域（可复现归纳）
+4. 不同放电簇 → 不同语义域（有判别）
+5. observe_firing 不破坏 observe（查表路径零回归）
+6. _maybe_form_domains_firing 达阈值才建（未达阈值不建）
+"""
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "interface"))
+
+import pytest  # noqa: E402
+from services.brain.semantic_domain import SemanticDomainLearner, _DOMAIN_FORM_THRESHOLD  # noqa: E402
+
+
+class FakeRegion:
+    """最小 region 桩：提供 snn 和 _etymology_ch。"""
+    def __init__(self):
+        from services.brain.snn import SNN
+        self.snn = SNN.create_default()
+        self._etymology_ch = None
+
+
+@pytest.fixture
+def learner(tmp_path):
+    r = FakeRegion()
+    return SemanticDomainLearner(r, persist_path=str(tmp_path / "sd.json"))
+
+
+class TestObserveFiring:
+    def test_forms_domain_from_firing(self, learner):
+        """放电簇达阈值 → 形成语义域（kind=firing）。"""
+        for _ in range(_DOMAIN_FORM_THRESHOLD):
+            learner.observe_firing([100, 101, 102])
+        assert learner._stats["observed_firing"] >= _DOMAIN_FORM_THRESHOLD
+        assert len(learner._domain_members) >= 1
+
+    def test_firing_domain_kind(self, learner):
+        """放电域标记 kind='firing'（区分查表源）。"""
+        for _ in range(_DOMAIN_FORM_THRESHOLD):
+            learner.observe_firing([100, 101])
+        firing_domains = [n for n, k in learner._domain_kind.items() if k == "firing"]
+        assert firing_domains, "应至少一个 firing 域"
+
+    def test_same_cluster_same_domain(self, learner):
+        """相同放电簇反复出现 → 同一语义域（可复现归纳）。"""
+        for _ in range(_DOMAIN_FORM_THRESHOLD * 3):
+            learner.observe_firing([200, 201, 202])
+        # 200 应有一个域（多次共现不重复建）
+        d = learner._struct_to_domain.get(200)
+        assert d is not None
+        # 再观察一次，仍映射到同一域
+        learner.observe_firing([200, 201, 202])
+        assert learner._struct_to_domain.get(200) == d
+
+    def test_diff_clusters_diff_domains(self, learner):
+        """不同放电簇 → 不同语义域（有判别）。"""
+        for _ in range(_DOMAIN_FORM_THRESHOLD):
+            learner.observe_firing([300, 301])
+        for _ in range(_DOMAIN_FORM_THRESHOLD):
+            learner.observe_firing([400, 401])
+        d300 = learner._struct_to_domain.get(300)
+        d400 = learner._struct_to_domain.get(400)
+        assert d300 is not None and d400 is not None
+        assert d300 != d400
+
+    def test_below_threshold_no_domain(self, learner):
+        """未达阈值不建域。"""
+        for _ in range(_DOMAIN_FORM_THRESHOLD - 1):
+            learner.observe_firing([500, 501])
+        assert learner._struct_to_domain.get(500) is None
+
+    def test_observe_untouched(self, learner):
+        """observe_firing 不破坏 observe（查表路径零回归）。"""
+        # 查表路径仍工作
+        learner.observe([10, 11, 12], text="江")
+        assert learner._stats["observed"] == 1
+        # 放电路径独立计数
+        learner.observe_firing([20, 21])
+        assert learner._stats["observed_firing"] == 1
+        assert learner._stats["observed"] == 1  # 不受放电影响
+
+
+if __name__ == "__main__":
+    import sys as _s
+    _s.exit(pytest.main([__file__, "-v"]))

@@ -3823,6 +3823,18 @@ class SNNRegion:
                 logger.debug("snn_region: representation consistency update failed: %s",
                              _e_rep)
 
+            # ── 自主归纳（ZZCC7）──
+            # 从 SNN 自身放电模式统计语义域——「学习总结归纳能力」的自主通路。
+            # 语义域不再是只从字源查表喂结构，而是从推理后的放电簇自组织。
+            # 相同输入 → 相同放电簇 → 形成可复现的语义域（归纳）。
+            try:
+                if self._has_semantic_domain():
+                    fired_all = [nid for nid, v in outputs.items() if v]
+                    if fired_all:
+                        self._semantic_domain.observe_firing(fired_all)
+            except Exception as _e_firing:
+                logger.debug("snn_region: observe_firing failed: %s", _e_firing)
+
             # ── 开放集识别门（2026-12-09 第四次，安全版）─────────
             # 目标：让未知信号类型（weather_alert 等）也能累积到
             # _out_of_scope，使 _proliferation_pressure 能突破 0.5 触发扩容。

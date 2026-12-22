@@ -104,6 +104,7 @@ class SemanticDomainLearner:
         self._next_relay = _DOMAIN_RELAY_BASE
         self._stats = {
             "observed": 0,
+            "observed_firing": 0,
             "domains_formed": 0,
             "domains_activated": 0,
         }
@@ -268,6 +269,48 @@ class SemanticDomainLearner:
         self._update_rep_chars(struct_set, text)
         self.save()
 
+    def observe_firing(self, fired_nids: List[int], text: Optional[str] = None) -> None:
+        """ZZCC7 自主归纳：从 SNN 推理后的放电模式统计语义域。
+
+        这是「学习总结归纳」的自主通路——不再只从字源查表喂结构，
+        而是观察 SNN **自身放电**的共现规律，从放电簇自组织语义域。
+
+        与 observe() 的区别:
+        - observe(): 输入侧（字源查表 → 结构 nid），是「喂 SNN 查好的结构」
+        - observe_firing(): 输出侧（SNN 实际放电 nid），是「从 SNN 自己的
+          放电统计」——这是真正可复现的归纳：相同输入 → 相同放电簇。
+
+        注意：放电域与查表域共用 _form_domain 机制（动态分配 num_neurons 起，
+        永不撞概念区），但标记 kind="firing" 以区分源头。
+        """
+        if not fired_nids:
+            return
+        fired_set = set(fired_nids)
+        self._stats["observed_firing"] += 1
+        # 累计每个放电神经元的激活次数
+        for nid in fired_set:
+            self._struct_count[nid] = self._struct_count.get(nid, 0) + 1
+        # 滑动窗口共现（复用 _cooccur）
+        for nid in fired_set:
+            window = self._cooccur.setdefault(nid, [])
+            window.append(fired_set)
+            if len(window) > _COOCCUR_WINDOW:
+                window.pop(0)
+        # 创建新语义域（达到阈值即建）——仅从放电簇
+        self._maybe_form_domains_firing(fired_set)
+        # 代表字统计（域已形成时累计）
+        self._update_rep_chars(fired_set, text)
+        self.save()
+
+    def _maybe_form_domains_firing(self, fired_set: Set[int]) -> None:
+        """为达到阈值的放电神经元创建语义域（kind="firing"）。"""
+        for nid in fired_set:
+            if nid in self._struct_to_domain:
+                continue
+            if self._struct_count.get(nid, 0) < _DOMAIN_FORM_THRESHOLD:
+                continue
+            self._form_domain(nid, kind="firing")
+
     def _update_rep_chars(self, struct_set: Set[int], text: Optional[str]) -> None:
         """累计语义域触发字频次，代表字取最常见汉字。
 
@@ -320,7 +363,7 @@ class SemanticDomainLearner:
                 continue  # 未达阈值
             self._form_domain(nid)
 
-    def _form_domain(self, struct_nid: int) -> int:
+    def _form_domain(self, struct_nid: int, kind: str = "") -> int:
         """为一个结构神经元创建语义域神经元。
 
         语义域神经元代表「所有共享该结构的字」。同部首/声符 → 一个域。
@@ -345,14 +388,19 @@ class SemanticDomainLearner:
         # etymology_channel 易失映射（_struct_nid 不持久化，重启即空）。
         if not hasattr(self, "_domain_kind"):
             self._domain_kind = {}
-        _kind = (getattr(self, "_struct_name", lambda n: "")(struct_nid) or "")
-        if not _kind:
-            # 六书类型槽（形声/象形/指事/会意/转注/假借，240-245）：
-            # 字本身就是这个结构，无共享性 → 独体域，比 rad 域更特异。
-            # 例：水 = 象形(241)，应优先于 rad:水(490) 域 → 说「水」而非「江」。
-            if 240 <= struct_nid <= 245:
-                _kind = "independent"
-        self._domain_kind[domain_nid] = _kind or "other"
+        if kind:
+            # 自主归纳源（放电簇）: 标记 firing,区分查表源。
+            # 跳过下方 _kind 推导（六书独体域判断仅适用于字源结构 nid）。
+            self._domain_kind[domain_nid] = kind
+        else:
+            _kind = (getattr(self, "_struct_name", lambda n: "")(struct_nid) or "")
+            if not _kind:
+                # 六书类型槽（形声/象形/指事/会意/转注/假借，240-245）：
+                # 字本身就是这个结构，无共享性 → 独体域，比 rad 域更特异。
+                # 例：水 = 象形(241)，应优先于 rad:水(490) 域 → 说「水」而非「江」。
+                if 240 <= struct_nid <= 245:
+                    _kind = "independent"
+            self._domain_kind[domain_nid] = _kind or "other"
         # 确保神经元存在并建立中继子网（仅当有 region 时）
         if region is not None:
             self._ensure_domain_neurons(domain_nid, relay_nid)
