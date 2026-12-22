@@ -78,7 +78,7 @@ _MAX_OUTPUT_SLOTS = 196
 # 经独立概念中继子网接入，避免污染档位槽 AND 门。
 _CONCEPT_START = 220          # 概念输入神经元起点
 _CONCEPT_RELAY_START = 230    # 概念中继神经元起点
-_MAX_CONCEPT_SLOTS = 320      # 概念槽上限
+_MAX_CONCEPT_SLOTS = 540      # 概念槽上限（2026-12-22 扩容：spatial_bin 高分辨率需要更多槽位，relay 上限 550 远低于 V1 5000，无冲突）
 
 
 class InputRegistry:

@@ -703,7 +703,7 @@ class SNNRegion:
         )
         self._concept_wta_weight: float = float(os.environ.get("BRAIN_CONCEPT_WTA_WEIGHT", "1.8"))
         self._concept_wta_lo: int = 220   # 概念区起点
-        self._concept_wta_hi: int = 272   # 概念区终点（220-271）
+        self._concept_wta_hi: int = int(os.environ.get("BRAIN_CONCEPT_WTA_HI", "272"))  # 概念区终点；272=220-271（零回归默认）。注意：扩到 540 会生成 ~10 万条相互抑制边（320×319），边暴涨 7.5 倍——ZZCC7 实测证明不可取，spatial_bin 应改走 V1/V2 式直连 nid 注入而非概念槽
         self._concept_wta_applied: bool = False
         if self._concept_wta_enable:
             self._apply_concept_wta()
