@@ -293,8 +293,11 @@ class SemanticDomainLearner:
         - observe_firing(): 输出侧（SNN 实际放电 nid），是「从 SNN 自己的
           放电统计」——这是真正可复现的归纳：相同输入 → 相同放电簇。
 
-        注意：放电域与查表域共用 _form_domain 机制（动态分配 num_neurons 起，
-        永不撞概念区），但标记 kind="firing" 以区分源头。
+        【ZZCC7 聚类修正】firing 域按**输入指纹聚类**（一个指纹→一个域），
+        而非按单个放电 nid 建域。原因：一次推理放电簇含 18-43 个神经元，
+        若每个放电 nid 达阈值都建域 → 同输入产生几十个指纹相同的域 →
+        碎片化噪声（生产实测 112 域）。真正的归纳单位是「同一输入指纹的
+        放电簇」，一个指纹 → 一个可复现的域。
 
         input_fingerprint: 触发该放电簇的输入神经元指纹（输入侧编码 nid）。
             关键：firing 域成员是内部放电 nid（隐藏/概念/输出层），永不出现
@@ -305,20 +308,49 @@ class SemanticDomainLearner:
             return
         fired_set = set(fired_nids)
         self._stats["observed_firing"] += 1
-        # 累计每个放电神经元的激活次数
+
+        # ── 聚类修正：优先按输入指纹建/复用域 ──
+        if input_fingerprint:
+            fp = set(input_fingerprint)
+            self._form_firing_domain_for_fingerprint(fp, fired_set)
+            # 更新代表字 + 保存后返回（单指纹单域）
+            self._update_rep_chars(fired_set, text)
+            self.save()
+            return
+
+        # 无输入指纹回退：按放电 nid 共现（老逻辑，碎片化风险低场景）
         for nid in fired_set:
             self._struct_count[nid] = self._struct_count.get(nid, 0) + 1
-        # 滑动窗口共现（复用 _cooccur）
         for nid in fired_set:
             window = self._cooccur.setdefault(nid, [])
             window.append(fired_set)
             if len(window) > _COOCCUR_WINDOW:
                 window.pop(0)
-        # 创建新语义域（达到阈值即建）——仅从放电簇
-        self._maybe_form_domains_firing(fired_set, input_fingerprint)
-        # 代表字统计（域已形成时累计）
+        self._maybe_form_domains_firing(fired_set)
         self._update_rep_chars(fired_set, text)
         self.save()
+
+    def _form_firing_domain_for_fingerprint(self, fp: Set[int],
+                                            fired_set: Set[int]) -> int:
+        """按输入指纹建/复用一个 firing 域（聚类修正）。
+
+        一个输入指纹 → 一个语义域，代表「该输入触发的放电簇」的归纳表征。
+        同一指纹多次出现 → 复用同一域（累加放电 nid 成员）。
+        """
+        # 查已有指纹匹配的域
+        for dnid, existing_fp in self._firing_inputs.items():
+            if existing_fp == fp:
+                # 复用：累加放电成员
+                self._domain_members.setdefault(dnid, set()).update(fired_set)
+                return dnid
+        # 新建域：用第一个放电 nid 作为域的代表成员
+        rep = min(fired_set)
+        dnid = self._form_domain(rep, kind="firing")
+        self._firing_inputs[dnid] = set(fp)
+        self._domain_members.setdefault(dnid, set()).update(fired_set)
+        self._stats["firing_domains_formed"] = self._stats.get(
+            "firing_domains_formed", 0) + 1
+        return dnid
 
     def _maybe_form_domains_firing(self, fired_set: Set[int],
                                    input_fingerprint: Optional[List[int]] = None) -> None:

@@ -124,6 +124,36 @@ class TestFiringClosedLoop:
         assert learner2.active_firing_domains(inp), "持久化后应仍可匹配"
 
 
+class TestFiringClustering:
+    def test_same_fingerprint_single_domain(self, learner):
+        """聚类修正：同一输入指纹多次 → 只形成一个 firing 域。
+
+        此前按单个放电 nid 建域 → 同输入产生几十个指纹相同的域（碎片化）。
+        """
+        inp = [5, 6, 7]
+        for _ in range(3):
+            learner.observe_firing([100, 101, 102, 103], input_fingerprint=inp)
+        # 该指纹只应有一个域
+        match = [d for d, fp in learner._firing_inputs.items() if fp == set(inp)]
+        assert len(match) == 1, f"同指纹应单域，实际 {len(match)}"
+
+    def test_diff_fingerprint_diff_domain(self, learner):
+        """聚类修正：不同输入指纹 → 不同 firing 域（有判别）。"""
+        learner.observe_firing([100, 101], input_fingerprint=[5, 6, 7])
+        learner.observe_firing([200, 201], input_fingerprint=[8, 9, 10])
+        d1 = [d for d, fp in learner._firing_inputs.items() if fp == set([5, 6, 7])]
+        d2 = [d for d, fp in learner._firing_inputs.items() if fp == set([8, 9, 10])]
+        assert len(d1) == 1 and len(d2) == 1
+        assert d1[0] != d2[0]
+
+    def test_fingerprint_match_activates(self, learner):
+        """聚类修正后：同指纹匹配仍能激活（闭环不因聚类退化）。"""
+        inp = [5, 6, 7]
+        for _ in range(3):
+            learner.observe_firing([100, 101, 102], input_fingerprint=inp)
+        assert learner.active_firing_domains(inp), "同指纹应激活 firing 域"
+
+
 if __name__ == "__main__":
     import sys as _s
     _s.exit(pytest.main([__file__, "-v"]))
