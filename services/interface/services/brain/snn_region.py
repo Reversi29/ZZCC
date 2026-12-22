@@ -3513,8 +3513,26 @@ class SNNRegion:
         放电神经元，含隐藏/概念/输出层）才是真实决策表征。
         """
         sig_type = (signal.type or "unknown").lower()
-        # 输入指纹: 输入神经元里强度>0 的集合(编码的是哪个信号特征)
-        input_fp = frozenset(nid for nid in input_neurons if nid is not None)
+        # 输入指纹: 【ZZCC7 稳定化】优先语义键（文本哈希），回退 nid 集。
+        # 问题：input_neurons 含动态注册 nid（40+ 概念/输入槽），同语义文本
+        # 每次编码 nid 不同（概念动态注册漂移）→ 同输入判定失败 →
+        # consistent_n 恒 0，EMA 无真实信号（实测跑 2 次同输入 n=0）。
+        # 用文本哈希：同文本 = 同输入（语义轴稳定），不同文本 = 异输入。
+        text_key = ""
+        try:
+            payload = getattr(signal, "payload", None) or {}
+            if isinstance(payload, dict):
+                text_key = str(payload.get("text") or payload.get("question") or "")
+        except Exception:
+            text_key = ""
+        if text_key:
+            input_fp = frozenset({text_key})
+        else:
+            # 回退：无文本时（结构化事件），用 nid 集
+            input_fp = frozenset(nid for nid in input_neurons
+                                 if nid is not None)
+        if not input_fp:
+            input_fp = frozenset({sig_type})
         # 输出签名: 内部激活集（决策表征，非输出层布尔）
         # 兼容 dict（旧调用）与 list（active）两种形态
         if isinstance(outputs, dict):
