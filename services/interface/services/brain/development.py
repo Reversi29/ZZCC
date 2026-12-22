@@ -60,6 +60,15 @@ _EXPR_MODE_BASE = 2940                     # 表达模式槽起点（紧邻生�
 _EXPR_MODE_END = _EXPR_MODE_BASE + 3       # 表达模式槽终点（2940-2943）
 
 
+def _type_val(x) -> str:
+    """取神经元类型值（兼容枚举与字符串存储）。
+
+    NeuronType 枚举的 .value 是 'exc'/'inh'；部分路径用字符串存储。
+    """
+    t = getattr(x, "neuron_type", None)
+    return t.value if hasattr(t, "value") else t
+
+
 def _is_expression_mode_zone(nid: int) -> bool:
     """表达模式专属区（3000-3003），非概念区、非发育区。"""
     return _EXPR_MODE_BASE <= nid <= _EXPR_MODE_END
@@ -443,15 +452,20 @@ class DevelopmentDriver:
             self.stage_history = ["embryo"]
 
     def _repair_dormant_inhibitory(self) -> int:
-        """给已有无入边的抑制神经元接侧抑制入边（幂等）。
+        """给已有无入边/零放电的抑制神经元接侧抑制回路（幂等）。
 
         根因五：新抑制只接出边无入边 → 永不放电 → 零抑制。
         生产实测 331 个动态区/扩展区抑制中 327 个无入边。
         此方法在加载/初始化时修复历史遗留的死抑制。
 
-        策略：每个无入边抑制，从其局部窗口内最近兴奋接入边
-        （w=_INH_IN_WEIGHT，能激活），并补出边（若出边也缺）。
-        幂等：已有入边的不动。
+        方案 A（2026-12-22）扩展：不只修无入边的抑制，还重连
+        **零放电死抑制**（fire_count==0 且入边源无活动）到高活动兴奋。
+        诊断证明 854/858 抑制扎堆尾部且 100% 零放电——入边来自尾部
+        无活动兴奋，形成自我封闭孤岛。重连到高活动兴奋才能激活。
+
+        策略：每个无入边/零放电抑制，从高活动兴奋接侧抑制回路
+        （入边 w=_INH_IN_WEIGHT 能激活，出边抑制下游）。
+        幂等：已有入边且源有活动的不动；fire_count>0 的保留。
 
         Returns:
             修复的抑制神经元数
@@ -464,9 +478,17 @@ class DevelopmentDriver:
                 continue
             if x.id < 40:
                 continue  # 核心区抑制已由 _ensure_inhibitory_connected 处理
-            if self.snn.in_edges.get(x.id):
-                continue  # 已有入边，非死抑制
-            # 修复：接侧抑制回路（含入边+出边）
+            # 方案 A：零放电死抑制（fire_count==0）即使有入边也重连
+            is_dead = getattr(x, "fire_count", 0) == 0
+            if self.snn.in_edges.get(x.id) and not is_dead:
+                continue  # 已有入边且历史放过电，非死抑制，保留
+            # 先断开旧连接（若死抑制且已有入边，重连到高活动兴奋）
+            if is_dead and self.snn.in_edges.get(x.id):
+                for src in list(self.snn.in_edges[x.id].keys()):
+                    self.snn.disconnect(src, x.id)
+                for tgt in list(self.snn.out_edges.get(x.id, {}).keys()):
+                    self.snn.disconnect(x.id, tgt)
+            # 修复：接侧抑制回路（含入边+出边），A2 活动度加权
             self._connect_inhibitory_outputs(x.id)
             if self.snn.in_edges.get(x.id):
                 repaired += 1
@@ -736,6 +758,64 @@ class DevelopmentDriver:
                 return sub
         return _INH_SUBTYPE_PROPORTION[-1][0]
 
+    def _pick_inh_targets(self, inh_id: int, exclude: set = None,
+                          inh_only: bool = False) -> list:
+        """按活动度加权挑选抑制目标神经元（方案 A，2026-12-22）。
+
+        问题（诊断 2026-12-22）：旧逻辑用 ID 距离窗口选目标，但
+        生产 854/858 抑制扎堆尾部且 100% 零放电——ID 距离 ≠ 拓扑需求，
+        抑制连的全是尾部无活动兴奋，形成自我封闭孤岛，与业务网络零交互。
+
+        方案 A 核心：**连高活动的神经元**（有业务驱动的活神经元），而非
+        ID 邻近的兴奋。活动度用 _fire_history 近窗计数，无活动信号时
+        回退到 ID 距离（保底，不改变旧行为）。
+
+        Args:
+            inh_id: 新抑制神经元 ID
+            exclude: 排除的 ID 集合（默认 {inh_id}）
+            inh_only: True 时只选抑制类型（VIP 去抑制目标）
+
+        Returns:
+            候选 ID 列表（已按活动度降序，无活动时按 ID 距离升序）
+        """
+        exclude = exclude if exclude is not None else {inh_id}
+        want = ("inh", "INHIBITORY") if inh_only else ("exc", "EXCITATORY", "inh_exc")
+        cands = [
+            x.id for x in self.snn.neurons
+            if x.id not in exclude and _type_val(x) in want
+        ]
+        if not cands:
+            return []
+
+        snn = self.snn
+        window = getattr(snn, "homeostatic_activity_window", None) or 20
+        t = getattr(snn, "time", 0)
+        hist = getattr(snn, "_fire_history", None)
+
+        # 持久活动度信号：优先用 fire_count（重启后保留，生产 1409/8692 神经元有历史放电），
+            # _fire_history 只在运行时窗口内有值——加载后为空则回退 ID 距离等于没改。
+        activity = {}
+        for nid in cands:
+            fc = getattr(self.snn.neurons[nid], "fire_count", 0) if nid < len(self.snn.neurons) else 0
+            # 补充运行时近窗信号（若有），避免只看历史累计（可能陈旧）
+            recent = 0
+            if hist:
+                h = hist.get(nid, [])
+                recent = sum(1 for ft in h if ft >= t - window)
+            activity[nid] = fc + recent * 2  # 近期放电权重加倍（新鲜度优先）
+
+        # 有活动度信号：按活动度降序（连活跃神经元，真正局部于需求处）
+        if activity and any(activity.values()):
+            active = [n for n in cands if activity.get(n, 0) > 0]
+            inactive = [n for n in cands if activity.get(n, 0) == 0]
+            active.sort(key=lambda nid: (-activity[nid], abs(nid - inh_id)))
+            inactive.sort(key=lambda nid: abs(nid - inh_id))
+            return active + inactive
+
+        # 无活动度信号：回退 ID 距离（旧行为保底，不改变网络动力学）
+        cands.sort(key=lambda nid: abs(nid - inh_id))
+        return cands
+
     def _connect_inhibitory_outputs(self, inh_id: int) -> int:
         """给新增抑制神经元接完整侧抑制回路（入边 + 出边，均局部化）。
 
@@ -746,9 +826,9 @@ class DevelopmentDriver:
         为什么必须有入边：抑制神经元无入边则永不放电，出边再负也无意义
         （生产实测 331 个动态区抑制中 327 个无入边 → 零抑制）。
 
-        为什么局部化：新抑制 ID 是网络最大值+1，「同簇」就是 ID 最接近的
-        兴奋（最近增殖的）。旧实现随机撒网→跨 4500 距离连核心 16-27，
-        不是局部抑制而是全局抑制（无竞争收敛结构）。
+        方案 A（2026-12-22）连接目标改造：从 ID 距离窗口改为
+        活动度加权（_pick_inh_targets），连高活动兴奋而非 ID 邻近。
+        诊断证明旧逻辑致 854/858 抑制零放电孤岛。
 
         Args:
             inh_id: 新抑制神经元 ID
@@ -756,29 +836,10 @@ class DevelopmentDriver:
         Returns:
             接的边数（入边 + 出边）
         """
-        # 局部兴奋簇：ID 距离在 _INH_LOCAL_WINDOW 内的兴奋神经元
-        # （新抑制 ID 最大，窗口内即最近增殖的兴奋）
-        def _type_val(x):
-            t = getattr(x, "neuron_type", None)
-            return t.value if hasattr(t, "value") else t
-
-        local_exc = [
-            x.id for x in self.snn.neurons
-            if x.id != inh_id
-            and _type_val(x) in ("exc", "EXCITATORY", "inh_exc")
-            and abs(x.id - inh_id) <= _INH_LOCAL_WINDOW
-        ]
-        if not local_exc:
-            # 窗口内无兴奋：回退到全动态区/扩展区兴奋（保底，仍优于连核心）
-            local_exc = [
-                x.id for x in self.snn.neurons
-                if x.id >= _DEV_START and x.id != inh_id
-                and _type_val(x) in ("exc", "EXCITATORY", "inh_exc")
-            ]
+        # 候选兴奋：活动度加权（有活动连活跃，无活动回退 ID 距离）
+        local_exc = self._pick_inh_targets(inh_id, exclude={inh_id})
         if not local_exc:
             return 0
-        # 按 ID 距离升序：最近的优先（真正的局部）
-        local_exc.sort(key=lambda nid: abs(nid - inh_id))
         connected = 0
         # 入边：同簇兴奋 → 抑制（使抑制能被激活）——所有亚型共用
         for src in local_exc[:_INH_IN_CONNECT]:
@@ -789,14 +850,9 @@ class DevelopmentDriver:
         params = _INH_SUBTYPE_PARAMS.get(sub, _INH_SUBTYPE_PARAMS["pv"])
         # VIP 去抑制：目标选其他抑制神经元（抑制抑制 = 释放兴奋）
         if sub == "vip":
-            local_inh = [
-                x.id for x in self.snn.neurons
-                if x.id != inh_id
-                and _type_val(x) in ("inh", "INHIBITORY")
-                and abs(x.id - inh_id) <= _INH_LOCAL_WINDOW
-            ]
+            local_inh = self._pick_inh_targets(inh_id, exclude={inh_id},
+                                               inh_only=True)
             if local_inh:
-                local_inh.sort(key=lambda nid: abs(nid - inh_id))
                 for tgt in local_inh[:_INH_OUT_CONNECT]:
                     if self.snn.connect(inh_id, tgt, weight=params["weight"],
                                         step=params["step"]):
