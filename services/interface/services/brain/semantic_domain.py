@@ -563,7 +563,7 @@ class SemanticDomainLearner:
         except Exception as e:
             logger.warning(f"semantic_domain: 域 {domain_nid} 位编码训练失败({e})")
 
-    def active_firing_domains(self, input_nids: List[int]) -> List[int]:
+    def active_firing_domains(self, input_nids: List[int], top_k: int = 1) -> List[int]:
         """ZZCC7 自主归纳闭环：按输入指纹激活 firing 域。
 
         firing 域成员是内部放电 nid（隐藏/概念/输出层），永不出现于输入侧，
@@ -572,10 +572,13 @@ class SemanticDomainLearner:
         重叠 → 激活该域。相同输入 → 相同放电簇 → firing 域再次激活，形成
         真闭环（归纳 → 参与决策）。
 
-        【指纹净化】输入中的 firing 域 nid（如 9309）剔除——防域间自指交叉
-        （域 9311 指纹含 9309，输入含 9309 → 全匹配 → 无判别力）。
+        【指纹净化】输入中的 firing 域 nid（如 9309）剔除——防域间自指交叉。
 
-        返回激活的 firing 域 nid 列表。
+        【最大交集优先】指纹间共享编码 nid（如 520/15 是 query 类共有），
+        任意交集匹配会全激活 → 无判别力。改为按交集大小排序取 top_k：
+        最相似的指纹胜出，保留判别力。
+
+        返回激活的 firing 域 nid 列表（按交集大小降序）。
         """
         if not input_nids:
             return []
@@ -584,11 +587,14 @@ class SemanticDomainLearner:
         inp_set = {n for n in input_nids if n not in domain_nids}
         if not inp_set:
             return []
-        active: List[int] = []
+        # 按交集大小排序（最大交集优先）
+        scored: List[Tuple[int, List[int]]] = []
         for dnid, fp in self._firing_inputs.items():
-            if fp & inp_set:
-                active.append(dnid)
-        return active
+            overlap = fp & inp_set
+            if overlap:
+                scored.append((len(overlap), dnid))
+        scored.sort(key=lambda x: -x[0])
+        return [dnid for _, dnid in scored[:top_k]]
 
     def _sanitize_firing_fingerprints(self) -> None:
         """净化 firing 指纹：剔除指纹中的 firing 域 nid（防自指交叉）。

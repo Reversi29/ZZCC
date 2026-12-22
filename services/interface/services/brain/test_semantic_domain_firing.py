@@ -214,6 +214,22 @@ class TestFingerprintSanitize:
         # 输入 [5,6,7] 不含 d1 → 正常激活
         assert learner.active_firing_domains([5, 6, 7]) == [d1]
 
+    def test_max_overlap_wins(self, learner):
+        """最大交集优先：共享 nid 导致的任意交集匹配被打破。
+
+        指纹间共享编码 nid（如 520/15 是 query 类共有）时，任意交集匹配
+        会全激活 → 无判别力。按交集大小排序后最相似指纹胜出。
+        """
+        d1 = learner._form_domain(930, kind="firing")
+        learner._firing_inputs[d1] = set([5, 6, 7])       # 共享 5
+        d2 = learner._form_domain(931, kind="firing")
+        learner._firing_inputs[d2] = set([5, 8, 9, 10])    # 共享 5，但更多
+        learner._sanitize_firing_fingerprints()
+        # 输入含 5,8,9 → d2 交集更大（3）胜出
+        assert learner.active_firing_domains([5, 8, 9, 10]) == [d2]
+        # 输入含 5,6,7 → d1 交集更大（3）胜出
+        assert learner.active_firing_domains([5, 6, 7]) == [d1]
+
 
 if __name__ == "__main__":
     import sys as _s
