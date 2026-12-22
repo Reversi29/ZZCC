@@ -3507,14 +3507,20 @@ class SNNRegion:
 
         存储: _sig_rep_signatures[sig_type] = [(input_fp, output_set), ...]
         每类型最近 _sig_rep_max 条。
+
+        【ZZCC7 修正】outputs 实为内部激活集（active）而非输出层布尔：
+        输出层放电恒 0（单次脉冲+不应期+膜电位清零），active（最近 10 步
+        放电神经元，含隐藏/概念/输出层）才是真实决策表征。
         """
         sig_type = (signal.type or "unknown").lower()
         # 输入指纹: 输入神经元里强度>0 的集合(编码的是哪个信号特征)
         input_fp = frozenset(nid for nid in input_neurons if nid is not None)
-        # 输出签名: 输出层放电集合(决策表征)
-        out_sig = frozenset(
-            nid for nid, v in outputs.items() if v
-        )
+        # 输出签名: 内部激活集（决策表征，非输出层布尔）
+        # 兼容 dict（旧调用）与 list（active）两种形态
+        if isinstance(outputs, dict):
+            out_sig = frozenset(nid for nid, v in outputs.items() if v)
+        else:
+            out_sig = frozenset(outputs)
         if not input_fp or not out_sig:
             return  # 无输入或无输出,不参与统计
 
@@ -3831,10 +3837,12 @@ class SNNRegion:
 
             # ── 表征一致性记录（ZZCC7 重构 readiness self_consistent）──
             # 记录本次 (信号类型, 输入指纹, 输出签名)，供同类型多次推理比对。
-            # 输出签名 = 输出层放电的 nid 集合。同输入→同输出=表征稳定一致。
+            # 输出签名 = 内部激活集（active，含隐藏/概念/输出层真放电）。
+            # 输出层放电恒 0（单次脉冲+不应期），active 才是真实决策表征。
+            # 同输入→同激活=表征稳定一致（归纳可复现）。
             try:
                 self._update_representation_consistency(
-                    signal, input_neurons, outputs)
+                    signal, input_neurons, active)
             except Exception as _e_rep:
                 logger.debug("snn_region: representation consistency update failed: %s",
                              _e_rep)
