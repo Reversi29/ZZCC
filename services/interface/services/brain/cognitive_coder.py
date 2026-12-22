@@ -2422,7 +2422,9 @@ class SaccadePerceiver:
         return fused
 
     def scan_dvs_events(self, events: Any, n_frames: int = 16,
-                     frame_dir: Optional[str] = None) -> Dict[str, Any]:
+                     frame_dir: Optional[str] = None,
+                     spatial_route: str = "auto",
+                     spatial_grid: Optional[int] = None) -> Dict[str, Any]:
         """主动感知扫视 DVS 事件流（事件相机数据）。
 
         与 scan_image 的区别：图像是静止的，扫视窗口在空间上移动；
@@ -2438,6 +2440,17 @@ class SaccadePerceiver:
                 x/y 为传感器坐标，p∈{0,1} 为极性，t 为时间戳（单调非递减）。
             n_frames: 重建帧数（同时即扫视窗口数）
             frame_dir: 重建帧 PNG 落盘目录；None 时用临时目录（自动清理）
+            spatial_route: spatial_bin 空间表征的路由方式。
+                - "concept"：空间分箱注册为 spatial_bin_N 概念名，走概念通道
+                  （经概念槽，受概念槽上限与 WTA 边数限制）
+                - "v1"：空间分箱直接注入 V1 层 nid（int 键），绕开概念槽与
+                  规则教师，走 V1→V2 空间表征通路（2026-12-22 ZZCC7）
+                - "auto"：BRAIN_V1_LAYER=1 时用 "v1"，否则 "concept"
+                为什么需要 v1：概念槽 320 上限在高分辨率下被 99 个概念占满，
+                剩余 bin 回退哈希碰撞；而把 WTA 扩到概念区全量会生成 10 万条
+                相互抑制边（边暴涨 7.5 倍）。V1 直连两者都绕开。
+            spatial_grid: 空间分箱分辨率（默认 8，可配 16）。仅 v1 路由生效；
+                concept 路由保持 8×8（避免撑爆概念槽）。
 
         Returns:
             与 scan_image 同构：
@@ -2447,6 +2460,21 @@ class SaccadePerceiver:
         from PIL import Image
         import tempfile
         import shutil
+        # ── 空间路由决定（ZZCC7 概念槽阻塞修复）──
+        if spatial_route == "auto":
+            spatial_route = "v1" if os.environ.get("BRAIN_V1_LAYER") == "1" else "concept"
+        grid = spatial_grid if spatial_route == "v1" else 8
+        grid = int(os.environ.get("BRAIN_SPATIAL_GRID") or grid or 8)
+        # V1 直连需要 V1 nid 基址；延迟导入避免与 snn_region 循环依赖
+        v1_base: Optional[int] = None
+        v1_grid: int = 28
+        v1_strength: float = 0.5
+        if spatial_route == "v1":
+            from services.brain import snn_region as _sr
+            v1_base = _sr._V1_BASE
+            v1_grid = _sr._V1_GRID
+            v1_strength = _sr._V1_STRENGTH
+            spatial_grid_eff = min(grid, v1_grid)  # 分箱不超 V1 位置粒度
 
         events = np.asarray(events)
         # 空/None/维度错误/列数不足 → 统一 error 兜底（与 scan_image 一致）
@@ -2492,10 +2520,13 @@ class SaccadePerceiver:
                 if len(sel) > 0:
                     cx = float(sel[:, 0].mean()) / sensor
                     cy = float(sel[:, 1].mean()) / sensor
-                    # 空间分布直方图（8×8 分箱）——绕过规则教师直连的原始空间信息
-                    gx = np.clip((sel[:, 0] / sensor * 8).astype(int), 0, 7)
-                    gy = np.clip((sel[:, 1] / sensor * 8).astype(int), 0, 7)
-                    sp_hist = np.bincount(gy * 8 + gx, minlength=64).astype(float)
+                    # 空间分布直方图（grid×grid 分箱）——绕过规则教师直连的原始空间信息。
+                    # concept 路由固定 8×8（概念槽容量）；v1 路由可提至 16×16
+                    # （V1 直连不吃概念槽，但分箱过细则单帧事件密度稀释、
+                    # spatial_bin 强度低于阈值 0.05 被丢弃，16×16 为探针实测上限）。
+                    gx = np.clip((sel[:, 0] / sensor * grid).astype(int), 0, grid - 1)
+                    gy = np.clip((sel[:, 1] / sensor * grid).astype(int), 0, grid - 1)
+                    sp_hist = np.bincount(gy * grid + gx, minlength=grid * grid).astype(float)
                     sp_hist = sp_hist / (sp_hist.sum() + 1e-9)
                     # 极性比例（on/off 不对称——运动方向/速度的弱线索）
                     pol = float(np.mean(sel[:, 2] >= 0.5))
@@ -2525,9 +2556,29 @@ class SaccadePerceiver:
                 if not isinstance(c, dict):
                     c = {}
                 hist = spatial.get("hist") or []
-                for idx, density in enumerate(hist):
-                    if density > 0.02:  # 非空分箱（>2% 事件密度）才注册
-                        c[f"spatial_bin_{idx}"] = min(1.0, float(density) * 1.5)
+                if spatial_route == "v1":
+                    # V1 直连路由：spatial_bin 直接注入 V1 层 nid（int 键），
+                    # 不走概念槽（320 上限已满）、不经规则教师（DVS 灰度帧
+                    # 全判 danger 抹平空间信息）。
+                    # 强度亚阈值（v1_strength=0.5），保证 V1 不广泛放电；
+                    # 非空分箱 >2% 密度才注入，保持稀疏（区分度关键）。
+                    for idx, density in enumerate(hist):
+                        if density > 0.02:
+                            # 强度统一为 v1_strength（达 V1 阈值 0.5）：DVS 每帧事件
+                            # 天然稀疏（非空分箱 3-6 个），稀疏度即区分度来源；
+                            # 强度按 density 缩放会低于阈值（density≤0.2 → 0.15），
+                            # V1 永不放电（实测 V2 激活 0）。ZZCC6 结论：稀疏度是关键，
+                            # 强度 0.4-1.0 对区分度无影响。
+                            c[int(v1_base + idx)] = float(v1_strength)
+                    # DVS 灰度帧（red=green=blue、saturation≈0）不携带业务
+                    # 语义，规则教师会把每帧判成 danger——移除该污染，
+                    # 让 V1 空间表征独占空间通道，不被 danger 噪声掩盖。
+                    c.pop("danger", None)
+                    c.pop("novelty", None)
+                else:
+                    for idx, density in enumerate(hist):
+                        if density > 0.02:  # 非空分箱（>2% 事件密度）才注册
+                            c[f"spatial_bin_{idx}"] = min(1.0, float(density) * 1.5)
                 pr["concepts"] = c
                 path_results.append(pr)
                 self._saliency_memory[self._window_key(win)] = max(

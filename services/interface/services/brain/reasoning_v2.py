@@ -96,12 +96,17 @@ def _scan_temporal_from_path(path: Optional[List[Dict[str, Any]]]) -> List[Dict[
         weight = max(0.5, saliency)
         frame: Dict[str, float] = {}
         for name, strength in concepts.items():
-            if not name:
+            # int 键原样保留（V1 层直连注入 nid，如 5123）——snn_region
+            # _encode_signal 对 int 键走直连分支（cname >= _V1_BASE），
+            # str() 强转会破坏直连。spatial_bin 可借 V1 承载高分辨率
+            # 空间表征（绕开概念槽 320 上限与 WTA 边暴涨）。
+            key = name if isinstance(name, int) else str(name)
+            if not key:
                 continue
             v = float(strength or 0.0)
             if v <= 0.05:
                 continue
-            frame[str(name)] = v * weight
+            frame[key] = v * weight
         frames.append(frame)
     return frames
 

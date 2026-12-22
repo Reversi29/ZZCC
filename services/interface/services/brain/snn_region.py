@@ -1737,14 +1737,25 @@ class SNNRegion:
         if not self._v1_enable:
             return False
         snn = self.snn
+        # V1/V2 神经元可能已存在于生产网络（num_neurons 已超 nid，如 9212）
+        # ——必须强制设置阈值/类型，不能只新建（否则保留默认 threshold=1.0/
+        # type=None，V1 层是死代码，注入不放电）。ZZCC7 2026-12-22 实测修复。
         for pos in range(_V1_GRID * _V1_GRID):
             nid = _V1_BASE + pos
             if nid >= snn.num_neurons:
                 snn.add_neuron(nid, NeuronType.EXCITATORY, threshold=_V1_THRESHOLD)
+            else:
+                n = snn.neurons[nid]
+                n.threshold = _V1_THRESHOLD
+                n.neuron_type = NeuronType.EXCITATORY
         for v2 in range(_V2_N):
             nid = _V2_BASE + v2
             if nid >= snn.num_neurons:
                 snn.add_neuron(nid, NeuronType.EXCITATORY, threshold=_V1_THRESHOLD)
+            else:
+                n = snn.neurons[nid]
+                n.threshold = _V1_THRESHOLD
+                n.neuron_type = NeuronType.EXCITATORY
         for pos in range(_V1_GRID * _V1_GRID):
             v1 = _V1_BASE + pos
             v2_main = (pos // _V1_V2_STRIDE) % _V2_N
