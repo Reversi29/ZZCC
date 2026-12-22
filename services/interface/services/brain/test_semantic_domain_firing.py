@@ -287,6 +287,57 @@ class TestFiringNewDomainNotShortCircuited:
         assert d in act, f"新域 {d} 应被同指纹激活，实际 {act}"
 
 
+class TestFiringGeneralization:
+    """L2 泛化：相似指纹迁移到已有语义簇（复用而非新建）。
+
+    ZZCC7 归纳能力验证：L1 记忆（完全相等复用）+ L3 归纳（全新簇新建）
+    已工作，但 L2 泛化（不同措辞同语义簇）因复用判定用完全相等而失败——
+    每次相似输入都新建域。本类验证 Jaccard 泛化：相似指纹 → 复用已有域。
+    """
+
+    def test_similar_fingerprint_reuses_domain(self, learner):
+        """Jaccard 高（同语义簇）→ 复用已有域（不新建）。"""
+        d1 = learner._form_domain(900, kind="firing")
+        learner._firing_inputs.clear()
+        # 初始指纹（语义簇 A）
+        fp_a = set([5, 6, 7, 8, 9])
+        d1 = learner._form_firing_domain_for_fingerprint(fp_a, set([900, 901]))
+        # 相似指纹（同簇新措辞，共享 4/5）
+        fp_b = set([5, 6, 7, 8, 100])
+        n_before = len(learner._firing_inputs)
+        d2 = learner._form_firing_domain_for_fingerprint(fp_b, set([902, 903]))
+        assert len(learner._firing_inputs) == n_before, \
+            "相似指纹应复用已有域（不新建）"
+        assert d2 == d1, f"泛化应复用域 {d1}，实际 {d2}"
+        assert learner._stats.get("firing_generalized", 0) >= 1
+
+    def test_dissimilar_fingerprint_creates_new(self, learner):
+        """Jaccard 低（不同语义簇）→ 新建域（不误迁移）。"""
+        learner._form_domain(900, kind="firing")
+        learner._firing_inputs.clear()
+        learner._form_firing_domain_for_fingerprint(
+            set([5, 6, 7]), set([900]))
+        n_before = len(learner._firing_inputs)
+        # 完全不同的指纹（不同簇）
+        learner._form_firing_domain_for_fingerprint(
+            set([20, 21, 22]), set([901]))
+        assert len(learner._firing_inputs) == n_before + 1, "异指纹应新建"
+
+    def test_generalize_disabled_by_default(self, learner, monkeypatch):
+        """BRAIN_FIRING_GENERALIZE_JACCARD=0 时关闭泛化（退化为 L1）。"""
+        import services.brain.semantic_domain as sdmod
+        monkeypatch.setattr(sdmod, "_FIRING_GENERALIZE_JACCARD", 0.0)
+        learner._form_domain(900, kind="firing")
+        learner._firing_inputs.clear()
+        learner._form_firing_domain_for_fingerprint(
+            set([5, 6, 7]), set([900]))
+        n_before = len(learner._firing_inputs)
+        learner._form_firing_domain_for_fingerprint(
+            set([5, 6, 8]), set([901]))
+        # 泛化关闭 → 相似输入也新建（L1 记忆行为）
+        assert len(learner._firing_inputs) == n_before + 1
+
+
 if __name__ == "__main__":
     import sys as _s
     _s.exit(pytest.main([__file__, "-v"]))

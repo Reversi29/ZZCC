@@ -64,6 +64,12 @@ _DOMAIN_RELAY_OUT_WEIGHT = 0.25  # 中继 → 既有隐藏层（亚阈值调制�
 # ── 统计参数 ──────────────────────────────────────────────
 # 语义域创建阈值：结构神经元累计出现次数 ≥ 此值才建域
 _DOMAIN_FORM_THRESHOLD = 3
+
+# L2 泛化：相似指纹 Jaccard 阈值（可配）。同语义簇不同措辞的指纹
+# 完全不等（L1 判不了）但 Jaccard 高 → 迁移到已有域而非新建。
+# 0=关闭泛化（仅完全相等复用，退化为 L1 记忆）。
+_FIRING_GENERALIZE_JACCARD = float(
+    __import__("os").environ.get("BRAIN_FIRING_GENERALIZE_JACCARD", "0.5"))
 # 共现窗口：只统计最近 N 次共现（滑动窗口，避免永久积累）
 _COOCCUR_WINDOW = 50
 # 语义域激活阈值：结构神经元激活强度 × 贡献权重 ≥ 此值
@@ -353,12 +359,34 @@ class SemanticDomainLearner:
         fp = {n for n in fp if n not in existing_domain_nids}
         if not fp:
             return -1  # 净化后为空，无法作为指纹（用回退路径）
-        # 查已有指纹匹配的域
+        # 查已有指纹匹配的域：先完全相等（L1 记忆），再 Jaccard 泛化（L2）。
+        # L1：同指纹 → 复用（可复现归纳）。
         for dnid, existing_fp in self._firing_inputs.items():
             if existing_fp == fp:
                 # 复用：累加放电成员
                 self._domain_members.setdefault(dnid, set()).update(fired_set)
                 return dnid
+        # L2 泛化：相似指纹（Jaccard ≥ 阈值）→ 迁移到已有语义簇（复用而非新建）。
+        # 不同措辞输入指纹必然不完全相等（L1 判不了），但同语义簇共享大部分
+        # 语义 nid → Jaccard 高 → 应复用而非新建（这才是真归纳：相似迁移）。
+        if _FIRING_GENERALIZE_JACCARD > 0:
+            best_dnid, best_jac = None, 0.0
+            for dnid, existing_fp in self._firing_inputs.items():
+                union = existing_fp | fp
+                if not union:
+                    continue
+                jac = len(existing_fp & fp) / len(union)
+                if jac >= _FIRING_GENERALIZE_JACCARD and jac > best_jac:
+                    best_dnid, best_jac = dnid, jac
+            if best_dnid is not None:
+                # 泛化复用：只累加放电成员，**不融合指纹**——否则同 query
+                # 输入会不断合并成一个巨域（判别力归零，ZZCC7 实测域 9990
+                # 膨胀到 26 nid 捕获所有 query）。新措辞靠
+                # active_firing_domains 的交集匹配激活，无需融合指纹。
+                self._domain_members.setdefault(best_dnid, set()).update(fired_set)
+                self._stats["firing_generalized"] = self._stats.get(
+                    "firing_generalized", 0) + 1
+                return best_dnid
         # 新建域：代表放电 nid 必须未被查表域占用，否则 _form_domain
         # 短路返回已有域（ZZCC7 实测：min(fired_set) 恒=7 被查表域捕获 →
         # 新建永远失败成复用 9990）。选未被 _struct_to_domain 占用的放电 nid；
