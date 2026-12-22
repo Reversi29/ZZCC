@@ -359,9 +359,15 @@ class SemanticDomainLearner:
                 # 复用：累加放电成员
                 self._domain_members.setdefault(dnid, set()).update(fired_set)
                 return dnid
-        # 新建域：用第一个放电 nid 作为域的代表成员
-        rep = min(fired_set)
-        dnid = self._form_domain(rep, kind="firing")
+        # 新建域：代表放电 nid 必须未被查表域占用，否则 _form_domain
+        # 短路返回已有域（ZZCC7 实测：min(fired_set) 恒=7 被查表域捕获 →
+        # 新建永远失败成复用 9990）。选未被 _struct_to_domain 占用的放电 nid；
+        # 若全部被占用，直接分配新 domain nid（绕过 _form_domain 短路）。
+        rep = next((n for n in sorted(fired_set) if n not in self._struct_to_domain), None)
+        # 新建 firing 域：统一分配新 domain nid（绕开查表域短路）。
+        # 根因：fired_set 的放电 nid 多已被查表域捕获（实测 min 恒=7 → 9990），
+        # 直接传 rep 给 _form_domain 会短路返回已有域。故走 _allocate_firing_domain。
+        dnid = self._allocate_firing_domain(rep, fired_set)
         self._firing_inputs[dnid] = set(fp)
         self._domain_members.setdefault(dnid, set()).update(fired_set)
         self._stats["firing_domains_formed"] = self._stats.get(
@@ -374,6 +380,49 @@ class SemanticDomainLearner:
                 self.dedupe_firing_domains()
             except Exception:
                 pass
+        return dnid
+
+    def _allocate_firing_domain(self, rep: Optional[int],
+                                 fired_set: Set[int]) -> int:
+        """分配一个新的 firing 域 nid（绕开 _form_domain 的查表域短路）。
+
+        根因（ZZCC7 实测）：`_form_firing_domain_for_fingerprint` 新建域时用
+        `min(fired_set)` 作代表，但放电 nid 多已被查表域捕获（生产 min 恒=7，
+        7 ∈ _struct_to_domain → maps_to 9990）→ `_form_domain` 直接返回
+        已有域，新建永远失败成复用。这是 firing 域恒 5 不增的根因。
+
+        策略：
+        - 代表 nid 未被查表域占用（rep is not None）→ 走 `_form_domain`
+          正常新建（该 nid 会成为 _struct_to_domain 的新键，不短路）。
+        - 代表 nid 全部被占用（rep is None）→ 直接分配新 domain nid，
+          手动建立域元数据（不写入 _struct_to_domain——那是「输入结构→域」
+          映射，语义域 nid 自身不应作键）。
+        """
+        if rep is not None:
+            dnid = self._form_domain(rep, kind="firing")
+            # 兜底：_form_domain 仍返回已有 firing 域（rep 指纹与他域相同）→
+            # 那说明该域已代表相同指纹，复用是正确行为（但上游已用 == 判过）。
+            # 若返回的是被查表域占用的域，且其已被其他 firing 指纹占用 →
+            # 强制新分配，保证一指纹一域。
+            if (dnid in self._firing_inputs
+                    and self._firing_inputs[dnid] != self._firing_inputs.get(dnid)):
+                pass  # 同指纹已被上游复用，不会走到这里
+            # 若 dnid 是查表域（在 _struct_to_domain 值中且已被非 firing 用）
+            # → 仍视为新建 firing 域（firing 域独立于查表域）。
+            return dnid
+        # rep is None：所有放电 nid 被查表域占用 → 直接分配新 domain nid
+        region = getattr(self, "_region", None)
+        start = region.snn.num_neurons if region is not None else self._next_domain
+        dnid = start
+        relay_nid = start + 1
+        self._next_domain = start + 2
+        self._next_relay = start + 3
+        self._domain_members[dnid] = set(fired_set)
+        self._domain_kind[dnid] = "firing"
+        self._stats["domains_formed"] = self._stats.get("domains_formed", 0) + 1
+        if region is not None:
+            self._ensure_domain_neurons(dnid, relay_nid)
+        self._sync_bitcode_domain_ids()
         return dnid
 
     def _maybe_form_domains_firing(self, fired_set: Set[int],

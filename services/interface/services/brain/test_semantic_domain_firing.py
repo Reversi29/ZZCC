@@ -231,6 +231,62 @@ class TestFingerprintSanitize:
         assert learner.active_firing_domains([5, 6, 7]) == [d1]
 
 
+class TestFiringNewDomainNotShortCircuited:
+    """ZZCC7 根因修复：firing 域新建不被查表域短路。
+
+    根因：_form_firing_domain_for_fingerprint 用 min(fired_set) 作代表，
+    生产实测 min 恒=7 且 7 ∈ _struct_to_domain → _form_domain 短路返回
+    已有域（9990），新建永远失败成复用 → firing 域恒5不增。修复后：
+    代表选未被 _struct_to_domain 占用的放电 nid；若全部被占用则直接
+    分配新 domain nid。
+    """
+
+    def test_new_domain_when_min_rep_occupied(self, learner):
+        """min(fired_set) 被查表域占用时仍能新建 firing 域。
+
+        模拟生产：fired_set 含 nid 7，且 7 已被查表域捕获（9990）。老逻辑
+        min()=7 → _form_domain 短路返回 9990 → 无新域。修复后应新建。
+        """
+        # 先建一个查表域占住 nid 7（模拟生产 9990）
+        existing = learner._form_domain(7, kind="")
+        learner._firing_inputs.clear()
+        # 异指纹 + fired_set 含 7（被查表域占用）
+        n_before = len(learner._firing_inputs)
+        d = learner._form_firing_domain_for_fingerprint(
+            set([5, 6, 7]), set([7, 100, 101, 102]))
+        n_after = len(learner._firing_inputs)
+        assert n_after == n_before + 1, \
+            f"应新建 firing 域（n {n_before}→{n_after}）"
+        assert d != existing, \
+            f"新域 {d} 不应是查表域 {existing}（短路未发生）"
+
+    def test_new_domain_when_all_fired_occupied(self, learner):
+        """全部放电 nid 被查表域占用时，直接分配新 domain nid。
+
+        极端情况：fired_set 全部 ∈ _struct_to_domain（无空闲代表）。
+        老逻辑全短路。修复后绕过 _form_domain 直接分配新域。
+        """
+        learner._form_domain(7, kind="")
+        learner._form_domain(8, kind="")
+        learner._firing_inputs.clear()
+        n_before = len(learner._firing_inputs)
+        d = learner._form_firing_domain_for_fingerprint(
+            set([20, 21]), set([7, 8]))
+        assert len(learner._firing_inputs) == n_before + 1, "应新建 firing 域"
+        assert d not in (7, 8), f"新域 {d} 不应复用被查表域占用的放电 nid"
+        assert learner._domain_kind.get(d) == "firing"
+
+    def test_new_domain_activates_on_same_fingerprint(self, learner):
+        """新建的 firing 域能被同指纹激活（闭环不丢）。"""
+        learner._form_domain(7, kind="")
+        learner._firing_inputs.clear()
+        d = learner._form_firing_domain_for_fingerprint(
+            set([5, 6, 7]), set([7, 100, 101]))
+        # 同指纹输入 → 激活该新域
+        act = learner.active_firing_domains([5, 6, 7], top_k=1)
+        assert d in act, f"新域 {d} 应被同指纹激活，实际 {act}"
+
+
 if __name__ == "__main__":
     import sys as _s
     _s.exit(pytest.main([__file__, "-v"]))
