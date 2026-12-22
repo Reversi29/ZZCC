@@ -151,6 +151,45 @@ def _inject_active_vision_temporal(
         return {}
 
 
+def _inject_active_dvs(
+    perceiver: Any,
+    dvs_path: Optional[str],
+    n_frames: Optional[int] = None,
+) -> Dict[str, Any]:
+    """主动感知扫视 DVS 事件流（事件相机数据）。
+
+    与 _inject_active_vision_temporal 的区别：输入是 DVS 事件数组
+    （.npy，N×4 [x,y,p,t]），而非静态图像。扫视窗口跟随每帧事件
+    质心（眼睛跟随运动焦点），对应 MT/V5 运动感知的底层输入。
+
+    Returns:
+        {fused_concepts, dominant_concept, temporal, motion}；未触发/失败 → {}
+    """
+    if not dvs_path:
+        return {}
+    try:
+        import os
+        import numpy as np
+        if not os.path.exists(dvs_path):
+            return {}
+        events = np.load(dvs_path, allow_pickle=True)
+        events = np.asarray(events, dtype=float)
+        if events.ndim != 2 or events.shape[0] == 0 or events.shape[1] < 4:
+            return {}
+        result = perceiver.scan_dvs_events(events, n_frames=n_frames or 16)
+        temporal = _scan_temporal_from_path(result.get("path") or [])
+        from services.brain.motion_features import motion_from_scan_path
+        motion = motion_from_scan_path(result.get("path") or [])
+        return {
+            "fused_concepts": result.get("fused_concepts") or {},
+            "dominant_concept": result.get("dominant_concept"),
+            "temporal": temporal,
+            "motion": motion,
+        }
+    except Exception:
+        return {}
+
+
 class ReasoningEngineV2:
     """认知主流程：感知 → 感受 → 认知 → 决策。
 
@@ -257,7 +296,28 @@ class ReasoningEngineV2:
         # 时序化（2026-12-18）：保留扫视路径逐窗口时序，注入 payload
         # 供主 SNN 感知扫视顺序（时空认知第一层：视觉时序化）。
         image_path = payload.get("image_path") or payload.get("image") or payload.get("visual_path")
-        if isinstance(image_path, str) and image_path:
+        # DVS 事件流（2026-12-23）：payload 带 dvs_path（.npy 事件文件）时走
+        # scan_dvs_events（事件相机数据），扫视窗口跟随运动焦点（MT/V5 感知）。
+        dvs_path = payload.get("dvs_path")
+        if isinstance(dvs_path, str) and dvs_path:
+            active_vis = _inject_active_dvs(
+                self.cognitive_coder.perceiver, dvs_path)
+            if active_vis:
+                for c, v in active_vis.get("fused_concepts", {}).items():
+                    if c not in concept_vector.concepts or concept_vector.concepts[c] < v:
+                        concept_vector.concepts[c] = v
+                    concept_vector.modality_sources.setdefault(c, []).append("active_dvs")
+                self._stats["active_dvs_calls"] = self._stats.get("active_dvs_calls", 0) + 1
+                temporal = active_vis.get("temporal") or []
+                if temporal:
+                    signal.payload = dict(signal.payload or {})
+                    signal.payload["_visual_scan_temporal"] = temporal
+                    self._stats["visual_temporal_calls"] = self._stats.get("visual_temporal_calls", 0) + 1
+                motion = active_vis.get("motion") or {}
+                if motion:
+                    signal.payload = dict(signal.payload or {})
+                    signal.payload["_visual_motion"] = motion
+        elif isinstance(image_path, str) and image_path:
             active_vis = _inject_active_vision_temporal(
                 visual_feat, self.cognitive_coder.perceiver, image_path)
             if active_vis:
