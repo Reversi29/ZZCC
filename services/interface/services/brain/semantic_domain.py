@@ -98,6 +98,11 @@ class SemanticDomainLearner:
         # 语义域 → 类型（sheng/rad/other），用于特异性排序
         # 不依赖 etymology_channel 易失映射（_struct_nid 不持久化）
         self._domain_kind: Dict[int, str] = {}
+        # 【ZZCC7 自主归纳闭环】firing 域成员是内部放电 nid（隐藏/概念/输出层），
+        # 永不出现于输入侧 → active_domains 用输入 nid 匹配时 firing 域永远不激活。
+        # 存「触发该放电簇的输入神经元指纹」，下一次同输入时按指纹匹配即可激活。
+        # domain_nid → 输入指纹 nid 集（firing 域专用）。
+        self._firing_inputs: Dict[int, Set[int]] = {}
         # 结构神经元 → 最近共现窗口（滑动窗口）
         self._cooccur: Dict[int, List[Set[int]]] = {}
         self._next_domain = _DOMAIN_NEURON_BASE
@@ -154,6 +159,9 @@ class SemanticDomainLearner:
             }
             self._domain_kind = {
                 int(k): str(v) for k, v in data.get("domain_kind", {}).items()
+            }
+            self._firing_inputs = {
+                int(k): set(v) for k, v in data.get("firing_inputs", {}).items()
             }
             self._struct_count = {
                 int(k): int(v) for k, v in data.get("struct_count", {}).items()
@@ -229,6 +237,10 @@ class SemanticDomainLearner:
                              (getattr(self, "_domain_trained", {}) or {}).items()},
                 "domain_kind": {str(k): v for k, v in
                              (getattr(self, "_domain_kind", {}) or {}).items()},
+                "firing_inputs": {
+                    str(k): list(v) for k, v in
+                    (getattr(self, "_firing_inputs", {}) or {}).items()
+                },
                 "domain_char_count": {
                     str(k): {str(c): n for c, n in v.items()}
                     for k, v in (getattr(self, "_domain_char_count", {}) or {}).items()
@@ -269,7 +281,8 @@ class SemanticDomainLearner:
         self._update_rep_chars(struct_set, text)
         self.save()
 
-    def observe_firing(self, fired_nids: List[int], text: Optional[str] = None) -> None:
+    def observe_firing(self, fired_nids: List[int], text: Optional[str] = None,
+                       input_fingerprint: Optional[List[int]] = None) -> None:
         """ZZCC7 自主归纳：从 SNN 推理后的放电模式统计语义域。
 
         这是「学习总结归纳」的自主通路——不再只从字源查表喂结构，
@@ -282,6 +295,11 @@ class SemanticDomainLearner:
 
         注意：放电域与查表域共用 _form_domain 机制（动态分配 num_neurons 起，
         永不撞概念区），但标记 kind="firing" 以区分源头。
+
+        input_fingerprint: 触发该放电簇的输入神经元指纹（输入侧编码 nid）。
+            关键：firing 域成员是内部放电 nid（隐藏/概念/输出层），永不出现
+            于输入侧 → active_domains 用输入 nid 匹配时永远不激活。存指纹后
+            下一次同输入可匹配激活，形成真闭环（归纳 → 参与决策）。
         """
         if not fired_nids:
             return
@@ -297,12 +315,13 @@ class SemanticDomainLearner:
             if len(window) > _COOCCUR_WINDOW:
                 window.pop(0)
         # 创建新语义域（达到阈值即建）——仅从放电簇
-        self._maybe_form_domains_firing(fired_set)
+        self._maybe_form_domains_firing(fired_set, input_fingerprint)
         # 代表字统计（域已形成时累计）
         self._update_rep_chars(fired_set, text)
         self.save()
 
-    def _maybe_form_domains_firing(self, fired_set: Set[int]) -> None:
+    def _maybe_form_domains_firing(self, fired_set: Set[int],
+                                   input_fingerprint: Optional[List[int]] = None) -> None:
         """为达到阈值的放电神经元创建语义域（kind="firing"）。"""
         for nid in fired_set:
             if nid in self._struct_to_domain:
@@ -310,6 +329,10 @@ class SemanticDomainLearner:
             if self._struct_count.get(nid, 0) < _DOMAIN_FORM_THRESHOLD:
                 continue
             self._form_domain(nid, kind="firing")
+            # 记录触发指纹（供下一次同输入激活）
+            dnid = self._struct_to_domain[nid]
+            if input_fingerprint:
+                self._firing_inputs.setdefault(dnid, set()).update(input_fingerprint)
 
     def _update_rep_chars(self, struct_set: Set[int], text: Optional[str]) -> None:
         """累计语义域触发字频次，代表字取最常见汉字。
@@ -483,6 +506,26 @@ class SemanticDomainLearner:
                             f"(matched={result.get('matched')})")
         except Exception as e:
             logger.warning(f"semantic_domain: 域 {domain_nid} 位编码训练失败({e})")
+
+    def active_firing_domains(self, input_nids: List[int]) -> List[int]:
+        """ZZCC7 自主归纳闭环：按输入指纹激活 firing 域。
+
+        firing 域成员是内部放电 nid（隐藏/概念/输出层），永不出现于输入侧，
+        active_domains() 用输入 nid 匹配永远无法激活它们。本方法用 firing 域
+        记录的「触发放电簇的输入指纹」匹配：本次输入与某 firing 域指纹有
+        重叠 → 激活该域。相同输入 → 相同放电簇 → firing 域再次激活，形成
+        真闭环（归纳 → 参与决策）。
+
+        返回激活的 firing 域 nid 列表。
+        """
+        if not input_nids:
+            return []
+        inp_set = set(input_nids)
+        active: List[int] = []
+        for dnid, fp in self._firing_inputs.items():
+            if fp & inp_set:
+                active.append(dnid)
+        return active
 
     def active_domains(self, struct_nids: List[int]) -> List[int]:
         """返回当前激活的语义域神经元列表（按特异性排序）。

@@ -1168,6 +1168,20 @@ class SNNRegion:
                                 neurons.append(dnid)
                     except Exception:
                         pass
+
+                # ── 自主归纳闭环（ZZCC7）：按输入指纹激活 firing 域 ──
+                # firing 域成员是内部放电 nid（隐藏/概念/输出层），永不出现于
+                # 输入侧，active_domains() 无法匹配。用 firing 域记录的输入指纹
+                # 匹配：本次输入与某 firing 域指纹重叠 → 激活该域。
+                # 相同输入 → 相同放电簇 → firing 域再次激活 → 参与推理决策。
+                # 这是「归纳 → 参与决策」的真闭环（不是只记录不回流）。
+                try:
+                    fdom = self._semantic_domain.active_firing_domains(neurons)
+                    for fdnid in fdom[:1]:
+                        if fdnid not in neurons:
+                            neurons.append(fdnid)
+                except Exception:
+                    pass
             except Exception:
                 pass
 
@@ -3823,17 +3837,20 @@ class SNNRegion:
                 logger.debug("snn_region: representation consistency update failed: %s",
                              _e_rep)
 
-            # ── 自主归纳（ZZCC7）──
+            # ── 自主归纳闭环（ZZCC7）──
             # 从 SNN 自身放电模式统计语义域——「学习总结归纳能力」的自主通路。
             # 语义域不再是只从字源查表喂结构，而是从推理后的放电簇自组织。
             # 相同输入 → 相同放电簇 → 形成可复现的语义域（归纳）。
             # 数据源用 active（最近 10 步放电的神经元，含隐藏/概念/输出层）——
-            # SNN 决策来自内部激活竞争，不是 outputs 布尔（实测输出层放电恒 0，
-            # 但 active 有 18-43 个神经元真放电，这才是归纳的放电簇）。
+            # SNN 决策来自内部激活竞争，输出层放电恒 0（实测 outputs 布尔恒空，
+            # 但 active 有 18-43 个神经元真放电，这才是可归纳的放电簇）。
+            # input_fingerprint=input_neurons：记录触发该放电簇的输入，
+            # 下一次同输入时 active_firing_domains 按指纹匹配激活 → 真闭环。
             try:
                 if self._has_semantic_domain():
                     if active:
-                        self._semantic_domain.observe_firing(active)
+                        self._semantic_domain.observe_firing(
+                            active, input_fingerprint=input_neurons)
             except Exception as _e_firing:
                 logger.debug("snn_region: observe_firing failed: %s", _e_firing)
 

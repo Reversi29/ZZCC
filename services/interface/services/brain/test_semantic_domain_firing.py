@@ -90,6 +90,40 @@ class TestObserveFiring:
         assert learner._stats["observed"] == 1  # 不受放电影响
 
 
+class TestFiringClosedLoop:
+    def test_firing_domain_activates_on_same_input(self, learner):
+        """闭环：firing 域形成后，同输入指纹再推理 → 该域激活。
+
+        firing 域成员是放电 nid（内部），但 active_firing_domains 用
+        _firing_inputs（输入指纹）匹配——相同输入 → 相同放电簇 → 域激活。
+        """
+        inp = [5, 6, 7]
+        for _ in range(_DOMAIN_FORM_THRESHOLD):
+            learner.observe_firing([100, 101], input_fingerprint=inp)
+        # 同输入再推理 → firing 域激活
+        active = learner.active_firing_domains(inp)
+        assert active, "同输入应激活 firing 域"
+
+    def test_diff_input_does_not_activate(self, learner):
+        """不同输入指纹 → 不激活该 firing 域（有判别）。"""
+        for _ in range(_DOMAIN_FORM_THRESHOLD):
+            learner.observe_firing([200, 201], input_fingerprint=[5, 6, 7])
+        # 不同输入
+        assert learner.active_firing_domains([99, 98]) == []
+
+    def test_firing_inputs_persisted(self, learner):
+        """_firing_inputs 持久化后仍可匹配（save/load 闭环）。"""
+        inp = [8, 9]
+        for _ in range(_DOMAIN_FORM_THRESHOLD):
+            learner.observe_firing([300, 301], input_fingerprint=inp)
+        learner.save()
+        # 重新加载
+        from services.brain.semantic_domain import SemanticDomainLearner
+        r2 = FakeRegion()
+        learner2 = SemanticDomainLearner(r2, persist_path=learner._persist_path)
+        assert learner2.active_firing_domains(inp), "持久化后应仍可匹配"
+
+
 if __name__ == "__main__":
     import sys as _s
     _s.exit(pytest.main([__file__, "-v"]))
