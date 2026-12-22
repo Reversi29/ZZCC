@@ -1175,11 +1175,13 @@ class SNNRegion:
                 # 匹配：本次输入与某 firing 域指纹重叠 → 激活该域。
                 # 相同输入 → 相同放电簇 → firing 域再次激活 → 参与推理决策。
                 # 这是「归纳 → 参与决策」的真闭环（不是只记录不回流）。
+                # BRAIN_DISABLE_FIRING_INJECT=1：对照实验关闭注入（量化贡献）。
                 try:
-                    fdom = self._semantic_domain.active_firing_domains(neurons)
-                    for fdnid in fdom[:1]:
-                        if fdnid not in neurons:
-                            neurons.append(fdnid)
+                    if os.environ.get("BRAIN_DISABLE_FIRING_INJECT") != "1":
+                        fdom = self._semantic_domain.active_firing_domains(neurons)
+                        for fdnid in fdom[:1]:
+                            if fdnid not in neurons:
+                                neurons.append(fdnid)
                 except Exception:
                     pass
             except Exception:

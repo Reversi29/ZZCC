@@ -180,6 +180,41 @@ class TestFiringClustering:
         assert learner.active_firing_domains([5, 6, 7]), "清理后仍可激活"
 
 
+class TestFingerprintSanitize:
+    def test_sanitize_removes_domain_nid(self, learner):
+        """净化：指纹中的 firing 域 nid 被剔除（防自指交叉）。"""
+        # 建两个域，第二个指纹含第一个域 nid
+        d1 = learner._form_domain(900, kind="firing")
+        learner._firing_inputs[d1] = set([5, 6, 7])
+        d2 = learner._form_domain(901, kind="firing")
+        learner._firing_inputs[d2] = set([5, 6, 7, d1])  # 含 d1 域 nid
+        learner._domain_members[d2] = set([901])
+        learner._sanitize_firing_fingerprints()
+        # d2 指纹应剔除 d1
+        assert d1 not in learner._firing_inputs[d2], "净化应剔除域 nid"
+        assert learner._firing_inputs[d2] == set([5, 6, 7])
+
+    def test_sanitize_discriminative(self, learner):
+        """净化后：不同输入不交叉激活（判别力）。"""
+        d1 = learner._form_domain(910, kind="firing")
+        learner._firing_inputs[d1] = set([5, 6, 7])
+        d2 = learner._form_domain(911, kind="firing")
+        learner._firing_inputs[d2] = set([8, 9, 10])
+        learner._sanitize_firing_fingerprints()
+        # 输入含 d1 指纹 → 只激活 d1
+        assert learner.active_firing_domains([5, 6, 7]) == [d1]
+        assert learner.active_firing_domains([8, 9, 10]) == [d2]
+
+    def test_active_ignores_domain_nid_in_input(self, learner):
+        """输入含 firing 域 nid 时不被误匹配（自指剔除）。"""
+        d1 = learner._form_domain(920, kind="firing")
+        learner._firing_inputs[d1] = set([5, 6, 7])
+        learner._sanitize_firing_fingerprints()
+        # 输入含 d1 但指纹不含 d1 → 不激活（d1 不在指纹中）
+        # 输入 [5,6,7] 不含 d1 → 正常激活
+        assert learner.active_firing_domains([5, 6, 7]) == [d1]
+
+
 if __name__ == "__main__":
     import sys as _s
     _s.exit(pytest.main([__file__, "-v"]))

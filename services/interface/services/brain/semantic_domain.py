@@ -120,6 +120,7 @@ class SemanticDomainLearner:
         try:
             if self._firing_inputs:
                 self.dedupe_firing_domains()
+                self._sanitize_firing_fingerprints()
         except Exception:
             pass
 
@@ -342,7 +343,16 @@ class SemanticDomainLearner:
 
         一个输入指纹 → 一个语义域，代表「该输入触发的放电簇」的归纳表征。
         同一指纹多次出现 → 复用同一域（累加放电 nid 成员）。
+
+        【指纹净化】firing 域 nid（如 9309）不应作为其他域指纹的匹配特征——
+        否则指纹间自指交叉（域 9311 指纹含 9309，输入含 9309 → 全匹配）。
+        净化：剔除已存在 firing 域 nid，只保留语义输入 nid。
         """
+        # 净化：剔除已存在的 firing 域 nid（防域间自指交叉）
+        existing_domain_nids = set(self._firing_inputs.keys())
+        fp = {n for n in fp if n not in existing_domain_nids}
+        if not fp:
+            return -1  # 净化后为空，无法作为指纹（用回退路径）
         # 查已有指纹匹配的域
         for dnid, existing_fp in self._firing_inputs.items():
             if existing_fp == fp:
@@ -562,16 +572,45 @@ class SemanticDomainLearner:
         重叠 → 激活该域。相同输入 → 相同放电簇 → firing 域再次激活，形成
         真闭环（归纳 → 参与决策）。
 
+        【指纹净化】输入中的 firing 域 nid（如 9309）剔除——防域间自指交叉
+        （域 9311 指纹含 9309，输入含 9309 → 全匹配 → 无判别力）。
+
         返回激活的 firing 域 nid 列表。
         """
         if not input_nids:
             return []
-        inp_set = set(input_nids)
+        # 净化输入：剔除 firing 域 nid（防自指交叉）
+        domain_nids = set(self._firing_inputs.keys())
+        inp_set = {n for n in input_nids if n not in domain_nids}
+        if not inp_set:
+            return []
         active: List[int] = []
         for dnid, fp in self._firing_inputs.items():
             if fp & inp_set:
                 active.append(dnid)
         return active
+
+    def _sanitize_firing_fingerprints(self) -> None:
+        """净化 firing 指纹：剔除指纹中的 firing 域 nid（防自指交叉）。
+
+        生产实测：域 9311 指纹含 9309（另一 firing 域 nid），输入含 9309
+        → active_firing_domains 全匹配 → 无判别力。净化后指纹只含语义输入 nid。
+        """
+        if not self._firing_inputs:
+            return
+        domain_nids = set(self._firing_inputs.keys())
+        changed = False
+        for dnid in list(self._firing_inputs.keys()):
+            fp = self._firing_inputs[dnid]
+            cleaned = {n for n in fp if n not in domain_nids}
+            if cleaned != fp:
+                if cleaned:
+                    self._firing_inputs[dnid] = cleaned
+                else:
+                    self._firing_inputs.pop(dnid, None)
+                changed = True
+        if changed:
+            self.save()
 
     def dedupe_firing_domains(self) -> int:
         """ZZCC7 聚类清理：合并同指纹的重复 firing 域。
