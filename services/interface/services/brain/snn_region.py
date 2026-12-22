@@ -4760,6 +4760,7 @@ class SNNRegion:
         wrong_decision: Optional[str] = None,
         eta: float = 0.02,
         inject_strength: float = 2.0,
+        consolidate_level: float = 0.9,
     ) -> dict:
         """从反馈标注中学习。
 
@@ -4768,6 +4769,10 @@ class SNNRegion:
             correct_decision: 正确决策(如 "auto_approve")
             was_correct: 原始推理是否正确
             wrong_decision: 错误决策(was_correct=False 时用于惩罚;默认读 last_decision)
+            consolidate_level: 快通道固化强度(0~1)。正确决策确认后把因果链
+                一次性升到该水平。默认 0.9 → 记忆梯度升 cLTP(stage2, 永久记忆)。
+                这是「经反馈确认的正确通路立即固化」的关键——否则快通道只到
+                stage1(0.6), 强记忆永远停短期档。
 
         Returns:
             学习结果摘要
@@ -4922,6 +4927,7 @@ class SNNRegion:
                         auto_create_weight=0.15,
                         restrict_to_hidden=is_dynamic_output,
                         cap_weight=1.5 if is_dynamic_output else None,
+                        consolidate_level=consolidate_level,
                     )
                     after = sum(
                         1 for src in self.snn.out_edges
