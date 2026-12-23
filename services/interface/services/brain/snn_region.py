@@ -328,6 +328,15 @@ _V1_THRESHOLD = 0.5         # V1/V2 神经元阈值
 _V2_2D_TOPO: bool = os.environ.get("BRAIN_V2_2D_TOPO", "0") == "1"
 _V2_ROWS = 7                # V2 网格行数（7×8=56 > 52，末 4 个 v2 索引跳过）
 _V2_COLS = 8                # V2 网格列数
+# ── V2→隐藏层连接（ZZCC8 方向2：空间概念参与决策归纳）──────
+# V2 是纯接收端（只被 V1 连入），未系统连到决策链路（实测 2/52 有出边、
+# 20 条中 5 条到核心区）。本开关让 V2 激活调制隐藏层 16-27（输出层的
+# 直接驱动源），使 V2 空间表征参与 SNN 归纳计算。默认关闭（
+# BRAIN_V2_TO_HIDDEN=1 启用），零回归。
+_V2_TO_HIDDEN: bool = os.environ.get("BRAIN_V2_TO_HIDDEN", "0") == "1"
+_V2_HIDDEN_W = 0.8          # V2→隐藏层连接权重（隐藏层阈值 0.8-1.8）
+_V2_HIDDEN_BASE = 16        # 隐藏层驱动源起点（输出层 32-37 的直接驱动）
+_V2_HIDDEN_N = 12           # 隐藏层数（16-27）
 
 _CONCEPT_NEURON_BASE = 220    # 概念输入神经元起点
 _CONCEPT_RELAY_BASE = 230     # 概念中继神经元起点
@@ -1852,6 +1861,19 @@ class SNNRegion:
                     if tgt < snn.num_neurons:
                         w = _V2_CENTER_W if dv == 0 else _V2_NEIGHBOR_W
                         snn.connect(v1, tgt, weight=w, step=1)
+        # ── V2→隐藏层连接（ZZCC8 方向2）──────
+        # V2 激活调制隐藏层 16-27（输出层直接驱动源），让空间概念参与
+        # 决策归纳。V2 v2 → 隐藏层 h = 16 + (v2 % 12)，权重 0.8（亚阈值，
+        # 低阈值隐藏层 22-25 被 V2 激活推动，高阈值 19/27 需多 V2 汇聚）。
+        # 默认关闭（BRAIN_V2_TO_HIDDEN=1 启用），零回归。
+        if _V2_TO_HIDDEN:
+            for v2 in range(_V2_N):
+                src = _V2_BASE + v2
+                if src >= snn.num_neurons:
+                    continue
+                h = _V2_HIDDEN_BASE + (v2 % _V2_HIDDEN_N)
+                if h < snn.num_neurons:
+                    snn.connect(src, h, weight=_V2_HIDDEN_W, step=1)
         return True
 
     def _v1_dog_response(self, img, sigma: float = _V1_DOG_SIGMA):
