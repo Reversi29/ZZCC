@@ -2626,14 +2626,21 @@ class SaccadePerceiver:
                     # 全判 danger 抹平空间信息）。
                     # 强度亚阈值（v1_strength=0.5），保证 V1 不广泛放电；
                     # 非空分箱 >2% 密度才注入，保持稀疏（区分度关键）。
-                    for idx, density in enumerate(hist):
-                        if density > 0.02:
-                            # 强度统一为 v1_strength（达 V1 阈值 0.5）：DVS 每帧事件
-                            # 天然稀疏（非空分箱 3-6 个），稀疏度即区分度来源；
-                            # 强度按 density 缩放会低于阈值（density≤0.2 → 0.15），
-                            # V1 永不放电（实测 V2 激活 0）。ZZCC6 结论：稀疏度是关键，
-                            # 强度 0.4-1.0 对区分度无影响。
+                    # ZZCC8 候选4（BRAIN_V1_TOP_K>0）：只注入 top-k 最强密度
+                    # 分箱（稀疏化，聚焦最显著空间区域）。V2 泛激活（每类
+                    # 19-39/52，KNN 仅 27.3%）限制判别——稀疏化让 V2 聚焦，
+                    # 提升手势判别力。默认 0=关闭（保持全部 >2% 注入，零回归）。
+                    top_k = int(os.environ.get("BRAIN_V1_TOP_K", "0") or 0)
+                    if top_k > 0:
+                        # 按密度降序取 top-k（保留 >2% 的最强分箱）
+                        idxs = sorted(range(len(hist)), key=lambda i: hist[i], reverse=True)
+                        picked = [i for i in idxs if hist[i] > 0.02][:top_k]
+                        for idx in picked:
                             c[int(v1_base + idx)] = float(v1_strength)
+                    else:
+                        for idx, density in enumerate(hist):
+                            if density > 0.02:
+                                c[int(v1_base + idx)] = float(v1_strength)
                     # ZZCC8 方向A：bin→V1 均匀铺满（BRAIN_V1_SPREAD=1 启用）。
                     # 现状：bin 索引 0-255 直接注入 V1 位置 0-255，只覆盖 V1 28×28
                     # 网格的左上 16×16 子区（行 0-15×列 0-15），空间信息部分丢失
