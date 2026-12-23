@@ -5993,7 +5993,22 @@ class SNNRegion:
             # 纯覆盖不够(边被锁定但重要性低时仍要打折),
             # 但以 ewc_importance_decay 稳态值~1 为饱和点而非过时的 2.0。
             strength = min(1.0, ewc_mean / 1.0)
-            ewc_score = min(1.0, (ewc_count / total_edges) * (0.5 + strength * 0.5))
+            # 【ZZCC8 修复】EWC 覆盖率分母改活跃边(而非全部边)。
+            # 全网 25823 边中大量从未放电的死边(从未被 EWC 触碰、fire_rate_ema=0
+            # 且 theta_ref=0)把覆盖率稀释:核心区活跃边 123 条已锁 78 条(63.4%),
+            # 但除以全部边(含 305 条死边)后仅 25.8% → 固化度恒低。
+            # 活跃边 = 有过放电史(fire_rate_ema>0)或已固化(theta_ref>0)的边,
+            # 它们才是「可能承载知识」的边;死边不是知识,不该算进分母。
+            # 语义修正后:核心区 63.4%、全网 37.8%(真实固化度)。
+            active_edges = 0
+            for _src, _tgts in snn.out_edges.items():
+                for _c in _tgts.values():
+                    if (getattr(_c, "fire_rate_ema", 0.0) > 0
+                            or getattr(_c, "theta_ref", 0.0) > 0):
+                        active_edges += 1
+            denom = active_edges if active_edges > 0 else total_edges
+            coverage = min(1.0, ewc_count / denom)
+            ewc_score = min(1.0, coverage * (0.5 + strength * 0.5))
         else:
             ewc_score = 0.0
 
