@@ -22,7 +22,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "interface"))
 
 import pytest  # noqa: E402
-from services.brain.snn_region import SNNRegion  # noqa: E402
+from services.brain.snn_region import SNNRegion, _REPRESENTATION_MATURE_MIN_W  # noqa: E402
 from models.brain import NeuralSignal  # noqa: E402
 
 
@@ -38,23 +38,27 @@ def _make_signal(sig_type="query", **payload):
 
 class TestRepresentationStable:
     def test_positive_edges_only(self, region):
-        """representation_stable 只统计可学习正边,不被设计性负边压到 0。
+        """representation_stable 只统计可学习成熟边,不被设计性负边或未成熟
+        探索边压到 0。
 
         旧公式: 全网络 std(含 WTA -1.8/抑制 -0.3)→ std>0.8→ 0
-        新公式: 正边 std 通常 0.3-0.6 → 给正值
+        正边公式: 正边 std 通常 0.3-0.6 → 给正值
+        成熟边公式(ZZCC8): weight>=0.3 的边才参与。未成熟探索边(weight<0.3,
+        权重刚起步、CV 高、未定型)不在其内——表征稳定的语义是「承载表征的
+        成熟突触是否稳定」。
         """
         r = region.readiness_score()
         comps = r.get("components", r) if isinstance(r, dict) else {}
         rep = comps.get("representation_stable")
-        # 只统计正边的标准差,不依赖网络规模
+        # 只统计成熟边的标准差,不依赖网络规模
         ws = []
         for src, edges in region.snn.out_edges.items():
             for c in edges.values():
-                if c.weight > 0:
+                if c.weight >= _REPRESENTATION_MATURE_MIN_W:
                     ws.append(c.weight)
         if ws:
             import statistics
-            std = statistics.stdev(ws)
+            std = statistics.pstdev(ws)
             expected = max(0.0, min(1.0, 1.0 - std / 0.6))
             assert rep == pytest.approx(expected, abs=0.01), \
                 f"rep={rep} 应=1-std/0.6={expected:.4f}"

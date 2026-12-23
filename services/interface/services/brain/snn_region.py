@@ -235,6 +235,11 @@ _CONCEPT_LEARNED_DRIVE_BONUS = 1.6
 _NEED_INFO_PENALTY = 0.4
 # 决策窗口速率编码加成系数：fires>=2 时每个额外放电 +0.5 倍竞争分
 _WINDOW_FIRE_BOOST = 0.5
+# 表征稳定判据的成熟边下限（ZZCC8）：低于此权重的边是未成熟探索边
+# （权重刚起步、CV 高、未定型），不纳入表征稳定评估。
+# 生产实测权重 U 型分布：<0.3 共 3740 条（mean=0.097）探索边、
+# >=0.3 共 14954 条（mean=0.680）主干边。
+_REPRESENTATION_MATURE_MIN_W = 0.3
 
 # ── 语块生成层（阶段A：意图→语块→字符）────────────────────
 # 语块 ID 前缀：注册为 SNN 动态输出动作（与业务决策名不冲突）
@@ -5924,9 +5929,15 @@ class SNNRegion:
         # 正权重边才是 STDP 实际更新的可学习突触(抑制源被 _hebbian_update 跳过,
         # 只处理兴奋源)。
         w = []
+        # 【ZZCC8 修复】只评估成熟边(weight>=0.3)。生产实测权重分布 U 型:
+        # <0.3 共 3740 条(mean=0.097,CV=1.098)是未成熟探索边(权重刚起步、
+        # 天生高度分散),>=0.3 共 14954 条(mean=0.680)是承载表征的主干。
+        # 探索边的权重本身未定型,把它混进表征判据会惩罚「还在发育」,
+        # 且其 CV 高达 1.1 让指标无法反映主干的真实稳定性。
+        # 表征稳定的语义是「承载表征的成熟突触是否稳定」,未成熟边不在其内。
         for src in snn.out_edges:
             for c in snn.out_edges[src].values():
-                if c.weight > 0:
+                if c.weight >= _REPRESENTATION_MATURE_MIN_W:
                     w.append(c.weight)
         if w:
             mean_w = sum(w) / len(w)
