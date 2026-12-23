@@ -338,7 +338,7 @@ _V2_COLS = 8                # V2 网格列数
 # 直接驱动源），使 V2 空间表征参与 SNN 归纳计算。默认关闭（
 # BRAIN_V2_TO_HIDDEN=1 启用），零回归。
 _V2_TO_HIDDEN: bool = os.environ.get("BRAIN_V2_TO_HIDDEN", "0") == "1"
-_V2_HIDDEN_W = 0.8          # V2→隐藏层连接权重（隐藏层阈值 0.8-1.8）
+_V2_HIDDEN_W = 0.9          # V2→隐藏层连接权重（隐藏层阈值 0.8-1.8）
 _V2_HIDDEN_BASE = 16        # 隐藏层驱动源起点（输出层 32-37 的直接驱动）
 _V2_HIDDEN_N = 12           # 隐藏层数（16-27）
 
