@@ -6194,6 +6194,8 @@ class SNNRegion:
             "health": self.health(),
             "homeostatic": homeostatic_info,
             "readiness": self.readiness_score(),
+            # 涌现指标（EI + 临界性）：节流缓存（60s），失败不阻断
+            "emergence": self._emergence_cached(),
             # 流输出：最近一次推理/迭代的活动轨迹摘要（逐帧放电序列）
             "activity_stream": self._last_activity_trace_public(),
             # 感知流：视觉/音频/文字三流摘要（看板低帧率可视化）
@@ -6203,6 +6205,25 @@ class SNNRegion:
             # 说话计划工作记忆回路
             "plan_attractor": plan_status,
         }
+
+    def _emergence_cached(self) -> dict:
+        """涌现指标（EI + 临界性）带 60s 节流缓存。
+
+        纯只读，不污染生产推理路径。失败返回降级值不阻断 status。
+        """
+        import time as _t
+        now = _t.time()
+        cache = getattr(self, "_emergence_cache", None)
+        if cache and now - cache.get("_ts", 0) < 60.0:
+            return cache["data"]
+        try:
+            from services.brain.emergence_probe import emergence_health
+            data = emergence_health(self)
+        except Exception as e:
+            data = {"error": str(e), "emergence_score": 0.0,
+                    "healthy": False, "verdict": "unknown"}
+        self._emergence_cache = {"_ts": now, "data": data}
+        return data
 
     def plan_op(self, op: str, slot: int = 0, strength: float = 1.5) -> dict:
         """操作说话计划工作记忆回路（SNN 内在回路，非 Python 对象）。

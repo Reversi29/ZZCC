@@ -1157,6 +1157,22 @@ async def snn_generalization():
         return {"error": str(e), "healthy": True, "verdict": "unknown"}
 
 
+@router.get("/snn/emergence")
+async def snn_emergence():
+    """涌现指标探针（EI + 临界性）。
+
+    用户（2026-12-23）：有没有参数评判 SNN 涌现智能的概率。
+    组合评分 emergence_score = 0.5·EI_norm + 0.5·criticality_score。
+    纯只读，不污染生产推理路径。
+    """
+    from services.brain.emergence_probe import emergence_health
+    try:
+        return emergence_health(snn_mod.snn_region)
+    except Exception as e:
+        return {"error": str(e), "emergence_score": 0.0,
+                "healthy": False, "verdict": "unknown"}
+
+
 @router.post("/snn/plan")
 async def snn_plan(op: str = Query(...), slot: int = Query(0, ge=0, le=7),
                     strength: float = Query(1.5, ge=0.1, le=10.0)):

@@ -125,6 +125,11 @@ function drawSnn(container, status, graph, decisions) {
         <div class="card-sub" id="gen-detail">memorized_ratio —</div>
       </div>
       <div class="card">
+        <div class="card-label">涌现评分</div>
+        <div class="card-value sm" id="emergence-score">${((status.emergence?.emergence_score ?? 0) * 100).toFixed(0)}%</div>
+        <div class="card-sub" id="emergence-detail">${status.emergence?.verdict ?? '—'}</div>
+      </div>
+      <div class="card">
         <div class="card-label">readiness</div>
         <div class="card-value sm">${(status.readiness?.score ?? 0).toFixed(3)}</div>
         <div class="card-sub" id="readiness-comp">分量...</div>
@@ -197,6 +202,22 @@ function drawSnn(container, status, graph, decisions) {
             <div class="card-sub" id="sensory-text-info">—</div>
           </div>
         </div>
+      </div>
+    </div>
+
+    <!-- 涌现趋势面板（EI + 临界性曲线，用户 2026-12-23：看板显示涌现指标趋势） -->
+    <div class="panel">
+      <div class="panel-title">
+        <span>涌现指标趋势（EI + 临界性）</span>
+        <div style="display:flex;align-items:center;gap:10px">
+          <span id="emergence-sig" class="tag tag-yellow">检测中...</span>
+          <button class="btn btn-sm" onclick="clearEmergenceHistory()">清空</button>
+        </div>
+      </div>
+      <div class="panel-body">
+        <div id="emergence-ei-chart" style="width:100%;height:180px"></div>
+        <div id="emergence-crit-chart" style="width:100%;height:180px;margin-top:8px"></div>
+        <div class="card-sub" id="emergence-note">每 60s 采样一次，曲线存 localStorage。EI：宏观信息传递；临界性：幂律指数+分支比。</div>
       </div>
     </div>
 
@@ -323,6 +344,10 @@ function drawSnn(container, status, graph, decisions) {
 
   // 填充 readiness 分量（drawSnn 里未展示的 5 个分量）
   fillReadinessComponents(status);
+
+  // 采样涌现指标（EI + 临界性），画趋势曲线（60s 节流）
+  sampleEmergence(status.emergence);
+  drawEmergenceCharts();
 
   // 首次加载后自动定位到拓扑面板（按钮/明细表可见）
   // scrollIntoView 比手动计算 scrollTo 更可靠（浏览器自行处理滚动容器）
@@ -1308,6 +1333,101 @@ function drawDecisionChart(decs) {
       lineStyle: { color: '#58a6ff', width: 2 },
       itemStyle: { color: '#58a6ff' },
       areaStyle: { color: 'rgba(88, 166, 255, 0.1)' },
+    }],
+  });
+}
+
+// ── 涌现指标趋势（EI + 临界性，2026-12-23 用户：看板显示两条曲线）──
+const EMERGENCE_HIST_KEY = 'snn_emergence_history_v1';
+const EMERGENCE_MAX_POINTS = 60; // 最多 60 个采样点（60s × 60 = 1h）
+
+function getEmergenceHistory() {
+  try {
+    return JSON.parse(localStorage.getItem(EMERGENCE_HIST_KEY)) || [];
+  } catch (e) { return []; }
+}
+
+function saveEmergenceHistory(h) {
+  try { localStorage.setItem(EMERGENCE_HIST_KEY, JSON.stringify(h)); } catch (e) { /* 配额满忽略 */ }
+}
+
+function clearEmergenceHistory() {
+  localStorage.removeItem(EMERGENCE_HIST_KEY);
+  drawEmergenceCharts();
+}
+
+// 采样当前 emergence 并追加历史（节流：同一值 60s 内不重复采样）
+function sampleEmergence(emergence) {
+  if (!emergence) return;
+  const h = getEmergenceHistory();
+  const now = Date.now();
+  const last = h[h.length - 1];
+  if (last && now - last.ts < 60000) return; // 60s 节流
+  h.push({
+    ts: now,
+    ei: emergence.ei?.ei_norm ?? 0,
+    crit: emergence.criticality?.criticality_score ?? 0,
+    score: emergence.emergence_score ?? 0,
+    verdict: emergence.verdict ?? 'unknown',
+  });
+  if (h.length > EMERGENCE_MAX_POINTS) h.splice(0, h.length - EMERGENCE_MAX_POINTS);
+  saveEmergenceHistory(h);
+  drawEmergenceCharts();
+}
+
+function drawEmergenceCharts() {
+  const h = getEmergenceHistory();
+  const sigEl = document.getElementById('emergence-sig');
+  if (sigEl) {
+    const last = h[h.length - 1];
+    if (last) {
+      sigEl.textContent = `score ${(last.score * 100).toFixed(0)}% · ${last.verdict}`;
+      sigEl.className = 'tag ' + (last.verdict === 'emerging' ? 'tag-green' : 'tag-yellow');
+    } else {
+      sigEl.textContent = '等待采样...';
+    }
+  }
+  drawEmergenceLine('emergence-ei-chart', h.map(x => x.ei), '#58a6ff', 'EI（有效信息）');
+  drawEmergenceLine('emergence-crit-chart', h.map(x => x.crit), '#3fb950', '临界性');
+}
+
+function drawEmergenceLine(elId, values, color, name) {
+  const el = document.getElementById(elId);
+  if (!el || !window.echarts) return;
+  if (el._echart) { el._echart.dispose(); }
+  const chart = echarts.init(el);
+  el._echart = chart;
+  const times = getEmergenceHistory().map(x => {
+    const d = new Date(x.ts);
+    return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`;
+  });
+  chart.setOption({
+    backgroundColor: 'transparent',
+    grid: { left: 40, right: 20, top: 20, bottom: 30 },
+    tooltip: { trigger: 'axis', backgroundColor: '#1c2128', borderColor: '#30363d', textStyle: { color: '#e6edf3' } },
+    title: { text: name, textStyle: { color: '#8b949e', fontSize: 11 }, left: 4, top: 0 },
+    xAxis: {
+      type: 'category',
+      data: times,
+      axisLine: { lineStyle: { color: '#30363d' } },
+      axisLabel: { color: '#8b949e', fontSize: 9 },
+    },
+    yAxis: {
+      type: 'value',
+      max: 1,
+      axisLine: { lineStyle: { color: '#30363d' } },
+      splitLine: { lineStyle: { color: '#21262d' } },
+      axisLabel: { color: '#8b949e', fontSize: 10 },
+    },
+    series: [{
+      type: 'line',
+      data: values,
+      smooth: true,
+      symbol: 'circle',
+      symbolSize: 4,
+      lineStyle: { color, width: 2 },
+      itemStyle: { color },
+      areaStyle: { color: color.replace(')', ', 0.1)').replace('rgb', 'rgba') },
     }],
   });
 }
