@@ -2471,6 +2471,91 @@ class SaccadePerceiver:
             return [0.0] * (grid * grid)
         return [b / total for b in bins]
 
+    def _v1_dog_filter(self, img: Any, sigma: float = 1.5) -> Any:
+        """numpy DoG（高斯差分）——生物 V1 样边缘检测，无 scipy 依赖。
+
+        ZZCC8 候选4：生产容器无 scipy，`SNNRegion._v1_dog_response` 原实现回退零矩阵，
+        导致 DoG 稀疏注入在生产完全失效（方法B 唯一模式 1）。此处纯 numpy 实现，
+        scipy 可用时走 scipy（更快），否则 numpy 高斯核 + reflect 卷积。
+
+        Returns:
+            与 img 同形状的边缘响应（0-1 归一化）。
+        """
+        import numpy as _np
+        img = _np.asarray(img, dtype=float)
+        try:
+            from scipy import ndimage as _ndi
+            r = (_ndi.gaussian_filter(img, sigma)
+                 - _ndi.gaussian_filter(img, sigma * 1.6))
+        except ImportError:
+            def gauss_1d(s: float) -> Any:
+                half = 2
+                cs = (_np.arange(half * 2 + 1) - half).astype(float)
+                g = _np.exp(-(cs ** 2) / (2 * s * s))
+                return g / g.sum()
+
+            def conv(a: Any, k: Any) -> Any:
+                kh = k.shape[0] // 2
+                p = _np.pad(a, kh, mode="reflect")
+                out = _np.zeros_like(a)
+                for i in range(k.shape[0]):
+                    for j in range(k.shape[1]):
+                        out += k[i, j] * p[i:i + a.shape[0], j:j + a.shape[1]]
+                return out
+
+            g_s = gauss_1d(sigma)
+            g_b = gauss_1d(sigma * 1.6)
+            r = conv(img, _np.outer(g_s, g_s)) - conv(img, _np.outer(g_b, g_b))
+        r = _np.abs(r)
+        mx = float(r.max())
+        return r / mx if mx > 1e-9 else r
+
+    def _v1_dog_sparse_frame(self, img: Any, grid: int = 28,
+                             strength: float = 0.6, k: int = 2) -> Dict[int, float]:
+        """ZZCC8 候选4：图像 → 下采样 grid×grid → DoG 边缘 → top-k% 稀疏 V1 注入。
+
+        与现状 >2% 密度直连的差异：密度直连注入「事件分布」，DoG 稀疏注入
+        「边缘响应」——后者是生物 V1 的核心功能（中心-环绕感受野），且稀疏度
+        （top-k%）让 V2 聚焦最显著边缘，不泛激活。
+
+        Args:
+            img: 灰度数组（任意尺寸，内部下采样到 grid×grid）。
+            grid: V1 网格边长（默认 28，与 _V1_GRID 一致）。
+            strength: 注入强度（默认 _V1_STRENGTH=0.6，>阈值/decay=0.526 保证放电）。
+            k: top-k%（默认 2，生物 V1 稀疏激活 2-5%）。
+
+        Returns:
+            {V1_nid: strength}。
+        """
+        import numpy as _np
+        if img is None:
+            return {}
+        img = _np.asarray(img, dtype=float)
+        if img.size == 0 or img.ndim != 2:
+            return {}
+        h, w = img.shape
+        if h != grid or w != grid:
+            small = _np.zeros((grid, grid))
+            for i in range(grid):
+                for j in range(grid):
+                    y0, y1 = int(i * h / grid), max(int((i + 1) * h / grid), int(i * h / grid) + 1)
+                    x0, x1 = int(j * w / grid), max(int((j + 1) * w / grid), int(j * w / grid) + 1)
+                    small[i, j] = img[y0:y1, x0:x1].mean()
+            img = small
+        resp = self._v1_dog_filter(img)
+        flat = resp.flatten()
+        if flat.size == 0:
+            return {}
+        thr = float(_np.percentile(flat, 100 - k))
+        # 固定强度（不用 DoG 值缩放）：稀疏度由 top-k% 保证，强度统一 strength
+        # 保证全部放电。实测缩放（val×0.6）有 <0.526 阈值不放电的（top-2% 的 DoG
+        # 响应并非都近 1，实测 0.4444-0.6000），固定强度避免失效。
+        frame: Dict[int, float] = {}
+        for pos, val in enumerate(flat):
+            if val > thr and val > 0.1:
+                frame[int(pos)] = float(strength)
+        return frame
+
     def _fuse(self, path_results: List[Dict[str, Any]]) -> Dict[str, float]:
         """路径融合：多窗口概念加权 → 全局概念。
 
@@ -2631,7 +2716,16 @@ class SaccadePerceiver:
                     # 19-39/52，KNN 仅 27.3%）限制判别——稀疏化让 V2 聚焦，
                     # 提升手势判别力。默认 0=关闭（保持全部 >2% 注入，零回归）。
                     top_k = int(os.environ.get("BRAIN_V1_TOP_K", "0") or 0)
-                    if top_k > 0:
+                    if os.environ.get("BRAIN_V1_DOG", "0") == "1":
+                        # ZZCC8 候选4：DoG top-k% 稀疏注入替代 >2% 密度直连。
+                        # 生物 V1 核心功能（中心-环绕边缘检测）+ 稀疏激活，
+                        # 让 V2 聚焦最显著边缘不泛激活。numpy 化（容器无 scipy）。
+                        _frame = self._v1_dog_sparse_frame(
+                            img_arr.astype(float) / 255.0 if img_arr.max() > 0 else img_arr,
+                            grid=v1_grid, strength=v1_strength)
+                        for _nid, _s in _frame.items():
+                            c[int(v1_base + _nid)] = _s
+                    elif top_k > 0:
                         # 按密度降序取 top-k（保留 >2% 的最强分箱）
                         idxs = sorted(range(len(hist)), key=lambda i: hist[i], reverse=True)
                         picked = [i for i in idxs if hist[i] > 0.02][:top_k]
@@ -2765,18 +2859,50 @@ class SaccadePerceiver:
                 # 固定位置与内容无关（实测 4 类图标全同）——V1 是空间表征层，
                 # 不是轨迹记忆层。
                 v1_grid_eff = v1_grid  # 28
-                bins = self._window_edge_bins(path, win, v1_grid_eff)
-                # 非空分箱 >2% 密度 → 注入 V1 nid，强度亚阈值（v1_strength=0.5）。
                 _c = pr.get("concepts") or {}
                 if not isinstance(_c, dict):
                     _c = {}
                 _c_int = {k: v for k, v in _c.items() if isinstance(k, int)}
-                for idx, density in enumerate(bins):
-                    if density > 0.02:
-                        _c_int[v1_base + idx] = v1_strength
+                if os.environ.get("BRAIN_V1_DOG", "0") == "1":
+                    # ZZCC8 候选4：DoG top-k% 稀疏注入替代 >2% 密度直连。
+                    # 图像窗口 → 灰度 → DoG 边缘 → top-k% 位置 V1 注入。
+                    try:
+                        from services.brain.multimodal_features import MultimodalExtractor as _me
+                        _px, _w, _h = _me._load_rgba(path)
+                        # 窗口灰度下采样（_window_edge_bins 同款窗口裁剪）
+                        ccx = int(max(0, min(1, cx)) * _w)
+                        ccy = int(max(0, min(1, cy)) * _h)
+                        rr = max(1, int(max(0, min(1, win.get("radius", 0.35))) * min(_w, _h)))
+                        x0, x1 = max(0, ccx - rr), min(_w, ccx + rr)
+                        y0, y1 = max(0, ccy - rr), min(_h, ccy + rr)
+                        if x1 > x0 and y1 > y0:
+                            import numpy as _np
+                            gray = _np.zeros((y1 - y0, x1 - x0))
+                            for _y in range(y0, y1):
+                                for _x in range(x0, x1):
+                                    _p = _px[_y * _w + _x]
+                                    gray[_y - y0, _x - x0] = (0.299 * _p[0] + 0.587 * _p[1] + 0.114 * _p[2]) / 255.0
+                            _frame = self._v1_dog_sparse_frame(gray, grid=v1_grid_eff, strength=v1_strength)
+                            for _nid, _s in _frame.items():
+                                _c_int[v1_base + _nid] = _s
+                            bins = [float(_s) for _s in _frame.values()]
+                            pr["spatial"] = {"hist": bins, "cx": cx, "cy": cy, "n": len(bins)}
+                    except Exception as _e:
+                        # DoG 失败回退 >2% 密度直连（保底）
+                        bins = self._window_edge_bins(path, win, v1_grid_eff)
+                        for idx, density in enumerate(bins):
+                            if density > 0.02:
+                                _c_int[v1_base + idx] = v1_strength
+                        pr["spatial"] = {"hist": bins, "cx": cx, "cy": cy, "n": int(sum(b > 0.02 for b in bins))}
+                else:
+                    bins = self._window_edge_bins(path, win, v1_grid_eff)
+                    # 非空分箱 >2% 密度 → 注入 V1 nid，强度亚阈值（v1_strength=0.5）。
+                    for idx, density in enumerate(bins):
+                        if density > 0.02:
+                            _c_int[v1_base + idx] = v1_strength
+                    pr["spatial"] = {"hist": bins, "cx": cx, "cy": cy, "n": int(sum(b > 0.02 for b in bins))}
                 pr["concepts"] = _c_int
                 pr["spatial_route"] = "v1"
-                pr["spatial"] = {"hist": bins, "cx": cx, "cy": cy, "n": int(sum(b > 0.02 for b in bins))}
             path_results.append(pr)
             # 更新显著性记忆（内在动机：高响应值得回访）
             self._saliency_memory[key] = max(

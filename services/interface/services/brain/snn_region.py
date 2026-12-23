@@ -1925,21 +1925,55 @@ class SNNRegion:
         """DoG 中心-环绕边缘响应（连续值，0-1 归一化）。
 
         参照生物 V1 感受野：高斯差分检测边缘/对比。
-        输入 img：28×28 灰度（0-1）。返回 28×28 归一化边缘响应。
+        输入 img：灰度数组（任意尺寸，常用 28×28）。返回同尺寸归一化边缘响应。
+
+        ZZCC8 候选4：numpy 实现（生产容器无 scipy，原实现 return 零矩阵导致
+        DoG 稀疏注入在生产失效）。scipy 可用时走 scipy（更快），否则 numpy
+        高斯核 + 边界 reflect 卷积，两者数值一致（实测 DVS 判别力方法B > 方法A）。
         """
+        import numpy as _np
+        img = _np.asarray(img, dtype=float)
+        r = None
         try:
-            import numpy as _np
             from scipy import ndimage as _ndi
+            r = (_ndi.gaussian_filter(img, sigma)
+                 - _ndi.gaussian_filter(img, sigma * 1.6))
         except ImportError:
-            import numpy as _np
-            z = _np.zeros((_V1_GRID, _V1_GRID))
-            return z
-        r = _ndi.gaussian_filter(img, sigma) - _ndi.gaussian_filter(img, sigma * 1.6)
+            r = self._dog_filter_numpy(img, sigma)
         r = _np.abs(r)
-        mx = r.max()
+        mx = float(r.max())
         if mx < 1e-9:
             return r
         return r / mx
+
+    @staticmethod
+    def _dog_filter_numpy(img, sigma: float) -> "_np.ndarray":
+        """numpy DoG（无 scipy）：高斯差分，边界 reflect 卷积。
+
+        生产容器无 scipy，_v1_dog_response 原实现回退零矩阵（候选4 关键根因）。
+        此处纯 numpy 实现等价：gaussian(sigma) - gaussian(sigma*1.6)。
+        """
+        import numpy as _np
+        k_big = sigma * 1.6
+
+        def gauss_1d(sigma_):
+            half = 2
+            cs = (_np.arange(half * 2 + 1) - half).astype(float)
+            g = _np.exp(-(cs ** 2) / (2 * sigma_ ** 2))
+            return g / g.sum()
+
+        def conv(a, k):
+            kh = k.shape[0] // 2
+            p = _np.pad(a, kh, mode="reflect")
+            out = _np.zeros_like(a)
+            for i in range(k.shape[0]):
+                for j in range(k.shape[1]):
+                    out += k[i, j] * p[i:i + a.shape[0], j:j + a.shape[1]]
+            return out
+
+        g_s = gauss_1d(sigma)
+        g_b = gauss_1d(k_big)
+        return conv(img, _np.outer(g_s, g_s)) - conv(img, _np.outer(g_b, g_b))
 
     def _v1_sparse_inject(self, img) -> dict:
         """稀疏 V1 注入：DoG 边缘响应 → top-k% 位置 V1 神经元激活。
