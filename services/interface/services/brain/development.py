@@ -578,6 +578,135 @@ class DevelopmentDriver:
                 f"(independent of proliferation quota)")
         return created
 
+    def _fill_inhibition_gaps(self, target_ratio: Optional[int] = None) -> dict:
+        """按分区补齐抑制缺口（ZZCC8 抑制补齐，2026-12-23）。
+
+        生产实测（17280 神经元）：全网 exc=15918/inh=1362（11.7:1），
+        目标 8:1，缺 627 抑制。分区分布严重失衡：
+        - 核心+概念(0-199): exc=196/inh=4（49:1）——业务决策区几乎无抑制
+        - 兴奋体(200-4999): exc=4800/inh=0（无穷大）——完全裸奔
+        - V1(5000-9999): exc=4090/inh=910（4.5:1）——已达标
+        - 输出/动态(10000+): exc=6832/inh=448（15.2:1）——欠抑制
+
+        与 _refill_inhibitory 的区别：后者受活动度门控 + 每次只补 1 个
+        （budget 循环内 break），且只按全局 ratio 不分区；本方法是
+        一次性按分区补齐（结构安全优先，不受活动门控），并重连死抑制
+        （从未放电的抑制重新接入活跃兴奋，修复 72% 死抑制）。
+
+        Args:
+            target_ratio: 目标兴奋:抑制比例（默认当前 _inh_ratio()）
+
+        Returns:
+            {"created": n, "repaired": m, "zones": {...}, "ratio": r}
+        """
+        ratio = target_ratio or self._inh_ratio()
+        # 分区定义（lo, hi, 名称）
+        # 注意：概念区(40-199)/兴奋体(200-4999) ID 槽已完全占满（无空闲槽），
+        # 新抑制只能放尾部；但功能归属由连接拓扑决定，不靠 ID。
+        # 因此缺口按「出边目标落在本区」的抑制来计数（拓扑归属），
+        # 而非抑制神经元自身 ID。
+        zones = [
+            (40, 199, "concept"),     # 概念区（业务概念，0 抑制）
+            (200, 4999, "body"),      # 兴奋体（4800 兴奋 0 抑制）
+            # 输出区(10000+) 不含在补齐范围：输出神经元需自由放电报告决策，
+            # 加新抑制会压制决策输出。输出区抑制仅通过死抑制重连修复。
+        ]
+        # 输出/动态区：只重连死抑制，不加新抑制
+        _OUTPUT_ZONE = (10000, 999999)
+        result = {"created": 0, "repaired": 0, "zones": {}, "ratio": ratio}
+
+        # ── 0. 拓扑归属的抑制计数：抑制神经元按「入边源主区」归类 ──
+        # 入边是兴奋→抑制（由 _pick_inh_targets zone 选），全部落在缺口区；
+        # 出边对 VIP（去抑制）连其他抑制，不反映功能区归属。
+        def _inh_zone_of(nid: int, in_edge_srcs: dict) -> Optional[str]:
+            """抑制神经元的功能归属区（按入边源的主区）。"""
+            srcs = in_edge_srcs.get(nid, [])
+            if not srcs:
+                return None
+            for lo, hi, zname in zones:
+                cnt = sum(1 for s in srcs if lo <= s <= hi)
+                if cnt >= max(1, len(srcs) // 2):
+                    return zname
+            return None
+
+        # 按拓扑归属统计各区抑制数
+        # 构建入边索引（避免每神经元扫全部 out_edges，O(N×E) 太慢）
+        in_edge_srcs = defaultdict(list)
+        for s in self.snn.out_edges:
+            for t in self.snn.out_edges[s]:
+                in_edge_srcs[t].append(s)
+        inh_by_zone = defaultdict(int)
+        for n in self.snn.neurons:
+            if getattr(n.neuron_type, "value", None) == "inh":
+                z = _inh_zone_of(n.id, in_edge_srcs)
+                if z:
+                    inh_by_zone[z] += 1
+
+        # ── 1. 重连死抑制（从未放电的抑制重新接入活跃兴奋）──
+        # 生产输出区 448 抑制中 321 个零放电（72%）——从未放电的死抑制。
+        # 它们不是没价值，是没入边驱动（或入边连的是死兴奋）。
+        # 重新用 _pick_inh_targets 连到高活动兴奋，使其真正参与调控。
+        dead_repaired = 0
+        for n in self.snn.neurons:
+            if (getattr(n.neuron_type, "value", None) == "inh"
+                    and n.fire_count == 0):
+                # 断开旧出边（若有），重连
+                old = list(self.snn.out_edges.get(n.id, {}).keys())
+                for tgt in old:
+                    self.snn.out_edges[n.id].pop(tgt, None)
+                self._connect_inhibitory_outputs(n.id)
+                dead_repaired += 1
+        result["repaired"] = dead_repaired
+        if dead_repaired:
+            logger.info(
+                f"development: repaired {dead_repaired} dead inhibitory "
+                f"neurons (reconnected to active excitatory)")
+
+        # ── 2. 分区补齐抑制 ──
+        created_total = 0
+        for lo, hi, zname in zones:
+            exc_z = sum(1 for n in self.snn.neurons
+                        if lo <= n.id <= hi
+                        and getattr(n.neuron_type, "value", None) != "inh")
+            inh_z = inh_by_zone.get(zname, 0)
+            target_inh = exc_z // max(1, ratio)
+            deficit = max(0, target_inh - inh_z)
+            if deficit <= 0:
+                result["zones"][zname] = {"exc": exc_z, "inh": inh_z,
+                                          "deficit": 0}
+                continue
+            # 本区补齐（新抑制分配在尾部，但连接限定到本区兴奋，
+            # 保证抑制真正参与本区调控而非连到全局活动度最高处）
+            max_id = max((x.id for x in self.snn.neurons), default=0)
+            zone_created = 0
+            for _ in range(deficit):
+                nid = max_id + 1 + zone_created
+                self.snn.add_neuron(nid, NeuronType.INHIBITORY, threshold=1.0,
+                                    inh_subtype=self._pick_inh_subtype())
+                self.snn._recycled.discard(nid)
+                self._proliferated_ids.add(nid)
+                self._connect_inhibitory_outputs(nid, zone=(lo, hi))
+                zone_created += 1
+            created_total += zone_created
+            result["zones"][zname] = {"exc": exc_z, "inh": inh_z,
+                                      "deficit": deficit,
+                                      "created": zone_created}
+        result["created"] = created_total
+
+        # 重算全局 ratio（不改 _inh_debt——那是 _refill_inhibitory 的判据）
+        exc_all = sum(1 for n in self.snn.neurons
+                      if getattr(n.neuron_type, "value", None) != "inh")
+        inh_all = sum(1 for n in self.snn.neurons
+                      if getattr(n.neuron_type, "value", None) == "inh")
+        result["ratio"] = round(exc_all / max(1, inh_all), 2)
+
+        if created_total or dead_repaired:
+            self._set_stage("differentiated")
+        logger.info(
+            f"development: fill_inhibition_gaps created={created_total} "
+            f"repaired={dead_repaired} ratio={result['ratio']}")
+        return result
+
     def _inh_ratio(self) -> int:
         """当前发育阶段的目标兴奋:抑制比例（动态化）。
 
@@ -759,7 +888,8 @@ class DevelopmentDriver:
         return _INH_SUBTYPE_PROPORTION[-1][0]
 
     def _pick_inh_targets(self, inh_id: int, exclude: set = None,
-                          inh_only: bool = False) -> list:
+                          inh_only: bool = False,
+                          zone: Optional[tuple] = None) -> list:
         """按活动度加权挑选抑制目标神经元（方案 A，2026-12-22）。
 
         问题（诊断 2026-12-22）：旧逻辑用 ID 距离窗口选目标，但
@@ -774,6 +904,8 @@ class DevelopmentDriver:
             inh_id: 新抑制神经元 ID
             exclude: 排除的 ID 集合（默认 {inh_id}）
             inh_only: True 时只选抑制类型（VIP 去抑制目标）
+            zone: (lo, hi) 可选——只选此 ID 区间的候选（抑制补齐用，
+                让新抑制连接到缺口区的兴奋，而非全局活动度最高的）
 
         Returns:
             候选 ID 列表（已按活动度降序，无活动时按 ID 距离升序）
@@ -783,6 +915,7 @@ class DevelopmentDriver:
         cands = [
             x.id for x in self.snn.neurons
             if x.id not in exclude and _type_val(x) in want
+            and (zone is None or (zone[0] <= x.id <= zone[1]))
         ]
         if not cands:
             return []
@@ -849,7 +982,8 @@ class DevelopmentDriver:
 
         return _rotate_group(active) + _rotate_group(inactive)
 
-    def _connect_inhibitory_outputs(self, inh_id: int) -> int:
+    def _connect_inhibitory_outputs(self, inh_id: int,
+                                    zone: Optional[tuple] = None) -> int:
         """给新增抑制神经元接完整侧抑制回路（入边 + 出边，均局部化）。
 
         设计（生物脑侧抑制 / lateral inhibition）：
@@ -865,12 +999,14 @@ class DevelopmentDriver:
 
         Args:
             inh_id: 新抑制神经元 ID
+            zone: (lo, hi) 可选——连接目标限定在此区（抑制补齐用，
+                让新抑制真正参与缺口区兴奋的调控）
 
         Returns:
             接的边数（入边 + 出边）
         """
         # 候选兴奋：活动度加权（有活动连活跃，无活动回退 ID 距离）
-        local_exc = self._pick_inh_targets(inh_id, exclude={inh_id})
+        local_exc = self._pick_inh_targets(inh_id, exclude={inh_id}, zone=zone)
         if not local_exc:
             return 0
         connected = 0
@@ -1809,6 +1945,11 @@ class DevelopmentDriver:
         """
         # 硬件算力绑定（方案 B）：增殖前同步算力上限（护栏，防无度膨胀）
         self._sync_hw_cap(force=not bool(self._hw_cap))
+        # 抑制补齐（ZZCC8）：分区欠抑制一次性补齐。生产分区失衡
+        # （兴奋体 4800 兴奋 0 抑制、概念区 160 兴奋 0 抑制）是 _refill_inhibitory
+        # 只按全局 ratio 且每次只补 1 个导致的。分区补齐 + 死抑制重连
+        # 在发育循环里显式执行（幂等：无缺口则 no-op）。
+        self._fill_inhibition_gaps()
         # 增殖（若动态区未满；压力感知：SNN 觉得神经元不够时自主突破上限）
         effective_max = self._effective_max_proliferate(pressure)
         # 丰度轴减侧：零度神经元回收（双向闭环）
