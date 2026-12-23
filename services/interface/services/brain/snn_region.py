@@ -38,6 +38,7 @@ from typing import Any, Dict, List, Optional
 
 from models.brain import Action, CognitionResult, NeuralSignal, _now_iso
 from services.brain.snn import SNN, NeuronType
+from services.brain.snn_vectorized import load_snn, create_default_snn
 from services.brain.neuro_registry import (
 
     InputRegistry, OutputRegistry, ConceptRegistry,
@@ -598,10 +599,10 @@ class SNNRegion:
         self._sig_rep_inconsistent_n: int = 0
 
         # 加载或创建默认网络
-        self.snn = SNN.load(self.save_path)
+        self.snn = load_snn(self.save_path)
         if self.snn is None:
             logger.info("snn: creating default topology")
-            self.snn = SNN.create_default()
+            self.snn = create_default_snn()
             # 仅当目标文件不存在时才落盘（全新初始化）；若文件存在但解析失败
             # （损坏/并发半写），绝不覆盖——保留原文件供人工恢复，否则一次
             # 并发读损坏就把生产 16830 网络覆盖成 6052 空网（2026-12-23 事故）。
@@ -5346,7 +5347,7 @@ class SNNRegion:
 
     def reset_network(self):
         """重置为默认网络(清除所有学习)。"""
-        self.snn = SNN.create_default()
+        self.snn = create_default_snn()
         self._stats = {
             "reason_calls": 0, "reason_hits": 0,
             "total_fires": 0, "last_decision": "",
