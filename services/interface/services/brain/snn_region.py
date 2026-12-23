@@ -794,9 +794,13 @@ class SNNRegion:
             # 落盘：注册表 + 网络都要保存，否则进程重启后语块输出槽丢失。
             # 生产网络可能是 lexeme 启用前生成的（无 lexeme 槽），
             # _seed_lexeme_outputs 建神经元后必须持久化，否则加载时全丢。
+            # ZZCC8（2026-12-23）：探针只读模式拦截。此前此处直接 snn.save()
+            # 绕过 probe_readonly，探针（DVS/KNN 诊断）加载生产网络即改写存档
+            # 边数（21959→22488），污染生产网络。
             try:
-                self.output_registry._save()
-                self.snn.save(self.save_path)
+                if not self.probe_readonly:
+                    self.output_registry._save()
+                    self.snn.save(self.save_path)
             except Exception as _e:
                 logger.warning(f"snn_region: lexeme persist failed: {_e}")
 
@@ -5334,7 +5338,6 @@ class SNNRegion:
         except Exception as e:
             logger.warning(f"snn_region: consolidate before save failed: {e}")
         return self.snn.save(self.save_path)
-
     # ── 管理接口 ────────────────────────────────────────────
 
     def reset(self):
