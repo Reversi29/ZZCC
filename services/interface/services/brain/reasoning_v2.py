@@ -106,7 +106,14 @@ def _scan_temporal_from_path(path: Optional[List[Dict[str, Any]]]) -> List[Dict[
             v = float(strength or 0.0)
             if v <= 0.05:
                 continue
-            frame[key] = v * weight
+            if isinstance(name, int):
+                # V1 直连（int 键）不做 saliency 加权：强度已定
+                # （v1_strength=0.5 达 V1 阈值），加权会拉到 0.25 亚阈值
+                # 导致 V1 不放电（scan_image v1 实测 V1=0 的根因）。
+                # 与 scan_dvs_events 的 v1 直连强度语义一致（保持原始）。
+                frame[key] = v
+            else:
+                frame[key] = v * weight
         frames.append(frame)
     return frames
 

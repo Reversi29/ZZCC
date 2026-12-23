@@ -2407,6 +2407,70 @@ class SaccadePerceiver:
                     saliency = 0.0
         return {"features": feats, "concepts": concepts, "saliency": saliency}
 
+    def _window_edge_bins(self, path: str, win: Dict[str, Any], grid: int) -> List[float]:
+        """窗口内边缘的空间分布 → grid×grid 分箱（V1 内容相关激活）。
+
+        与 DVS 逐帧事件质心的差异：图像窗口是空间采样的静态内容，
+        注入「窗口内边缘梯度分布」（DoG 式响应）而非固定扫视位置。
+        固定位置与内容无关（实测 4 类图标全同）；边缘分布是内容相关的。
+
+        Returns:
+            grid×grid 归一化密度列表（非空分箱 >2% 注入 V1）。
+        """
+        try:
+            from PIL import Image
+        except Exception:
+            return [0.0] * (grid * grid)
+        try:
+            from services.brain.multimodal_features import MultimodalExtractor
+            px, w, h = MultimodalExtractor._load_rgba(path)
+        except Exception:
+            return [0.0] * (grid * grid)
+        # 窗口边界（与 image_window 一致）
+        cx, cy = win.get("center_x", 0.5), win.get("center_y", 0.5)
+        radius = win.get("radius", 0.35)
+        ccx = int(max(0, min(1, cx)) * w)
+        ccy = int(max(0, min(1, cy)) * h)
+        rr = max(1, int(max(0, min(1, radius)) * min(w, h)))
+        x0, x1 = max(0, ccx - rr), min(w, ccx + rr)
+        y0, y1 = max(0, ccy - rr), min(h, ccy + rr)
+        if x1 <= x0 or y1 <= y0:
+            return [0.0] * (grid * grid)
+        # 窗口灰度网格（行优先）
+        gw, gh = x1 - x0, y1 - y0
+        gray = []
+        for y in range(y0, y1):
+            row = []
+            for x in range(x0, x1):
+                p = px[y * w + x]
+                lum = 0.299 * p[0] + 0.587 * p[1] + 0.114 * p[2]
+                row.append(lum / 255.0)
+            gray.append(row)
+        # 边缘梯度（|dx|+|dy|，简单梯度）——DoG 边缘响应近似
+        edge = [[0.0] * gw for _ in range(gh)]
+        for y in range(gh):
+            for x in range(gw):
+                gx_ = gray[y][x] - gray[y][x - 1] if x > 0 else 0.0
+                gy_ = gray[y][x] - gray[y - 1][x] if y > 0 else 0.0
+                edge[y][x] = abs(gx_) + abs(gy_)
+        mx = max(max(row) for row in edge) if edge else 0.0
+        if mx < 1e-9:
+            return [0.0] * (grid * grid)
+        # 量化到 grid×grid 分箱（归一化边缘密度）
+        bins = [0.0] * (grid * grid)
+        for y in range(gh):
+            for x in range(gw):
+                b = edge[y][x] / mx
+                if b <= 0.02:
+                    continue
+                by = min(int(y / gh * grid), grid - 1)
+                bx = min(int(x / gw * grid), grid - 1)
+                bins[by * grid + bx] += b
+        total = sum(bins)
+        if total < 1e-9:
+            return [0.0] * (grid * grid)
+        return [b / total for b in bins]
+
     def _fuse(self, path_results: List[Dict[str, Any]]) -> Dict[str, float]:
         """路径融合：多窗口概念加权 → 全局概念。
 
@@ -2623,7 +2687,8 @@ class SaccadePerceiver:
             if own_tmp and tmp and os.path.isdir(tmp):
                 shutil.rmtree(tmp, ignore_errors=True)
 
-    def scan_image(self, path: str, n_windows: Optional[int] = None) -> Dict[str, Any]:
+    def scan_image(self, path: str, n_windows: Optional[int] = None,
+                   spatial_route: str = "auto") -> Dict[str, Any]:
         """主动感知扫视一张图。
 
         流程：候选窗口 → 探索-利用选窗口 → 逐窗口编码 → 路径融合。
@@ -2632,6 +2697,9 @@ class SaccadePerceiver:
         Args:
             path: 图像路径
             n_windows: 扫视窗口数（默认用 max_windows，上限 4）
+            spatial_route: 空间表征路由。auto=跟随 BRAIN_V1_LAYER（v1 直连
+                或 concept）；v1=窗口中心位置直连 V1 层（空间扫视轨迹）；
+                concept=空间分箱概念（默认，兼容旧行为）
 
         Returns:
             {
@@ -2649,6 +2717,19 @@ class SaccadePerceiver:
                         "error": "image not found"}
         except Exception:
             pass
+
+        if spatial_route == "auto":
+            spatial_route = "v1" if os.environ.get("BRAIN_V1_LAYER") == "1" else "concept"
+        grid = int(os.environ.get("BRAIN_SPATIAL_GRID") or 8)
+        v1_base: Optional[int] = None
+        v1_grid: int = 28
+        v1_strength: float = 0.5
+        if spatial_route == "v1":
+            from services.brain import snn_region as _sr
+            v1_base = _sr._V1_BASE
+            v1_grid = _sr._V1_GRID
+            v1_strength = _sr._V1_STRENGTH
+            grid = min(grid, v1_grid)
 
         n = min(n_windows or self.max_windows, self.max_windows, self.max_steps)
         candidates = self._candidate_windows(path)
@@ -2668,6 +2749,27 @@ class SaccadePerceiver:
             visited.add(key)
             pr = self._run_window(path, win)
             pr["window"] = win
+            # 空间扫视轨迹：窗口中心 → grid×grid 分箱（空间位置直连 V1）。
+            # 与 DVS 逐帧事件质心同构：DVS 是时间轴，scan_image 是空间轴。
+            if spatial_route == "v1" and v1_base is not None:
+                cx, cy = win.get("center_x", 0.5), win.get("center_y", 0.5)
+                # 关键：V1 是样视网膜，激活必须内容相关。注入「窗口内边缘的
+                # 空间分布」（DoG 式梯度 → grid 分箱），不是固定扫视位置。
+                # 固定位置与内容无关（实测 4 类图标全同）——V1 是空间表征层，
+                # 不是轨迹记忆层。
+                v1_grid_eff = v1_grid  # 28
+                bins = self._window_edge_bins(path, win, v1_grid_eff)
+                # 非空分箱 >2% 密度 → 注入 V1 nid，强度亚阈值（v1_strength=0.5）。
+                _c = pr.get("concepts") or {}
+                if not isinstance(_c, dict):
+                    _c = {}
+                _c_int = {k: v for k, v in _c.items() if isinstance(k, int)}
+                for idx, density in enumerate(bins):
+                    if density > 0.02:
+                        _c_int[v1_base + idx] = v1_strength
+                pr["concepts"] = _c_int
+                pr["spatial_route"] = "v1"
+                pr["spatial"] = {"hist": bins, "cx": cx, "cy": cy, "n": int(sum(b > 0.02 for b in bins))}
             path_results.append(pr)
             # 更新显著性记忆（内在动机：高响应值得回访）
             self._saliency_memory[key] = max(
@@ -2679,6 +2781,7 @@ class SaccadePerceiver:
             "fused_concepts": fused,
             "path": path_results,
             "dominant_concept": dominant,
+            "spatial_route": spatial_route,
         }
 
     def scan_multi(self, image_path: Optional[str] = None,
