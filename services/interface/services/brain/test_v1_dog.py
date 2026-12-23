@@ -61,7 +61,11 @@ def test_v1_dog_sparse_frame_downsample():
 
 
 def test_v1_dog_scan_dvs_events_fires(tmp_path, monkeypatch):
-    """BRAIN_V1_DOG=1 时 scan_dvs_events 走 DoG 注入，V1 放电。"""
+    """DVS 路径走空间直方图注入（非 DoG），V1 放电。
+
+    ZZCC8 判别力提升：DVS 事件流天然稀疏，16×16 空间直方图比 DoG
+    （图像边缘检测）更可分。BRAIN_V1_DOG 只作用于 scan_image。
+    """
     monkeypatch.setenv("BRAIN_V1_DOG", "1")
     monkeypatch.setenv("BRAIN_PROBE_READONLY", "1")
     from services.brain.snn_region import SNNRegion
@@ -73,14 +77,19 @@ def test_v1_dog_scan_dvs_events_fires(tmp_path, monkeypatch):
     r.probe_readonly = True
     perc = SaccadePerceiver()
 
-    # 构造 DVS 事件（简单点阵运动）
+    # 构造 DVS 事件（空间聚集运动——模拟手势，有 >2% 密度分箱）
     rng = np.random.RandomState(0)
     n = 2000
     events = np.zeros((n, 4))
-    events[:, 0] = rng.randint(0, 128, n)
-    events[:, 1] = rng.randint(0, 128, n)
-    events[:, 2] = rng.randint(0, 2, n)
-    events[:, 3] = np.sort(rng.randint(0, 1000, n))
+    # 事件聚在 4 个运动热点（模拟手势轨迹）
+    hotspots = [(30, 30), (80, 40), (50, 90), (100, 100)]
+    for i in range(n):
+        hx, hy = hotspots[i % 4]
+        events[i, 0] = np.clip(rng.normal(hx, 8), 0, 127)
+        events[i, 1] = np.clip(rng.normal(hy, 8), 0, 127)
+        events[i, 2] = rng.randint(0, 2)
+        events[i, 3] = rng.randint(0, 1000)
+    events[:, 3] = np.sort(events[:, 3])
 
     res = perc.scan_dvs_events(events, n_frames=4, spatial_route="v1")
     assert "error" not in res

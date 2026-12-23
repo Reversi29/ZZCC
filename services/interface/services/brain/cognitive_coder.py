@@ -2612,7 +2612,13 @@ class SaccadePerceiver:
         # ── 空间路由决定（ZZCC7 概念槽阻塞修复）──
         if spatial_route == "auto":
             spatial_route = "v1" if os.environ.get("BRAIN_V1_LAYER") == "1" else "concept"
+        # DVS 事件流：v1 路由默认 16×16 空间直方图（ZZCC8 判别力对比：
+        # 16×16 类间 Jaccard 0.165 vs DoG 0.300 vs 8×8 0.742，16×16 最可分，
+        # 与 KNN 69.7% 跨用户一致）。DoG 是图像边缘检测（scan_image 有意义），
+        # DVS 事件流天然稀疏，空间直方图更合适。
         grid = spatial_grid if spatial_route == "v1" else 8
+        if spatial_route == "v1" and spatial_grid is None and not os.environ.get("BRAIN_SPATIAL_GRID"):
+            grid = 16
         grid = int(os.environ.get("BRAIN_SPATIAL_GRID") or grid or 8)
         # V1 直连需要 V1 nid 基址；延迟导入避免与 snn_region 循环依赖
         v1_base: Optional[int] = None
@@ -2716,10 +2722,9 @@ class SaccadePerceiver:
                     # 19-39/52，KNN 仅 27.3%）限制判别——稀疏化让 V2 聚焦，
                     # 提升手势判别力。默认 0=关闭（保持全部 >2% 注入，零回归）。
                     top_k = int(os.environ.get("BRAIN_V1_TOP_K", "0") or 0)
-                    if os.environ.get("BRAIN_V1_DOG", "0") == "1":
-                        # ZZCC8 候选4：DoG top-k% 稀疏注入替代 >2% 密度直连。
-                        # 生物 V1 核心功能（中心-环绕边缘检测）+ 稀疏激活，
-                        # 让 V2 聚焦最显著边缘不泛激活。numpy 化（容器无 scipy）。
+                    if False:  # DVS 事件流不走 DoG（ZZCC8：DoG 是图像边缘检测，
+                        # DVS 稀疏事件直方图更合适，16×16 类间 Jaccard 0.165
+                        # vs DoG 0.300。DoG 仅保留给 scan_image。)
                         _frame = self._v1_dog_sparse_frame(
                             img_arr.astype(float) / 255.0 if img_arr.max() > 0 else img_arr,
                             grid=v1_grid, strength=v1_strength)
