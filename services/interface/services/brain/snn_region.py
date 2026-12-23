@@ -342,6 +342,19 @@ _V2_TO_HIDDEN: bool = os.environ.get("BRAIN_V2_TO_HIDDEN", "0") == "1"
 _V2_HIDDEN_W = 0.9          # V2→隐藏层连接权重（隐藏层阈值 0.8-1.8）
 _V2_HIDDEN_BASE = 16        # 隐藏层驱动源起点（输出层 32-37 的直接驱动）
 _V2_HIDDEN_N = 12           # 隐藏层数（16-27）
+# ── V2→输出层空间分块直连（ZZCC8 候选1：修复输出层空间坍缩）──────
+# 诊断（2026-12-23 生产探针）：V2 放电有空间特异性（3 样本 V2 集合明显不同），
+# 但 V2→隐藏层 `v2 % 12` 折叠把 52 个 V2 压到 12 个隐藏层 → 隐藏层饱和
+# 12/12 全放电 → 输出层 11 类手势全部同一模式 [32,34,35,36,37]（o=33 孤岛，
+# 净输入 -0.3，0 条隐藏层入边，永不放电）。即 V2 空间信息在隐藏层折叠后丢失。
+# 修复：V2→输出层空间分块直连——V2 按网格行块切 6 组分别连 6 个输出层神经元，
+# 每个输出神经元只接收自己空间块的 V2 激活，空间差异直达决策层不被折叠。
+# 顺带补 o=33 孤岛（第 3 块 V2→33 入边），使 6 个输出层均有 V2 空间驱动。
+# 默认关闭（BRAIN_V2_TO_OUTPUT=1 启用），零回归。
+_V2_TO_OUTPUT: bool = os.environ.get("BRAIN_V2_TO_OUTPUT", "0") == "1"
+_V2_OUTPUT_W = 0.6          # V2→输出层权重（输出层阈值 1.0，需多 V2 汇聚）
+_V2_OUT_BASE = 32           # 输出层起点
+_V2_OUT_N = 6              # 输出层数（32-37）
 
 _CONCEPT_NEURON_BASE = 220    # 概念输入神经元起点
 _CONCEPT_RELAY_BASE = 230     # 概念中继神经元起点
@@ -1883,6 +1896,29 @@ class SNNRegion:
                 h = _V2_HIDDEN_BASE + (v2 % _V2_HIDDEN_N)
                 if h < snn.num_neurons:
                     snn.connect(src, h, weight=_V2_HIDDEN_W, step=1)
+        # ── V2→输出层空间分块直连（ZZCC8 候选1：修复输出层空间撞缩）──────
+        # 隐藏层 `v2 % 12` 折叠使 V2 空间信息丢失（隐藏层饱和 12/12 全放电，
+        # 输出层 11 类同一模式）。V2 按网格行块切 _V2_OUT_N 组分别连输出层，
+        # 每个输出神经元只接收自己空间块的 V2 激活——空间差异直达决策层。
+        # 同时补 o=33 孤岛（生产实测 o=33 净输入 -0.3，无隐藏层入边永不放电）。
+        if _V2_TO_OUTPUT:
+            # 二维网格（7×8=56，末 4 个 v2 索引不存在）按行块分组
+            v2_row = {}
+            for r2 in range(_V2_ROWS):
+                for c2 in range(_V2_COLS):
+                    idx = r2 * _V2_COLS + c2
+                    if idx < _V2_N:
+                        # 7 行均分到 6 组：0-1→行块0，2-3→1，4-5→2，6→3，7→4，8→5
+                        # 用均分保证每组权重均衡
+                        blk = min(r2 * _V2_OUT_N // _V2_ROWS, _V2_OUT_N - 1)
+                        v2_row[idx] = blk
+            for v2 in range(_V2_N):
+                src = _V2_BASE + v2
+                if src >= snn.num_neurons:
+                    continue
+                out_nid = _V2_OUT_BASE + v2_row.get(v2, 0)
+                if out_nid < snn.num_neurons:
+                    snn.connect(src, out_nid, weight=_V2_OUTPUT_W, step=1)
         return True
 
     def _v1_dog_response(self, img, sigma: float = _V1_DOG_SIGMA):
