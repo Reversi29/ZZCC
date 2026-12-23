@@ -589,7 +589,17 @@ class SNNRegion:
         if self.snn is None:
             logger.info("snn: creating default topology")
             self.snn = SNN.create_default()
-            self._auto_save()
+            # 仅当目标文件不存在时才落盘（全新初始化）；若文件存在但解析失败
+            # （损坏/并发半写），绝不覆盖——保留原文件供人工恢复，否则一次
+            # 并发读损坏就把生产 16830 网络覆盖成 6052 空网（2026-12-23 事故）。
+            if not os.path.exists(self.save_path):
+                self._auto_save()
+            else:
+                logger.warning(
+                    "snn: load failed but save_path exists, NOT overwriting "
+                    "(%s) — preserving corrupt archive for recovery",
+                    self.save_path,
+                )
         # 概念区冻结对齐: 概念预训练种子(220+)不参与结构可塑性演化
         self.snn.concept_freeze_start = _CONCEPT_NEURON_BASE
 
@@ -5254,12 +5264,32 @@ class SNNRegion:
         测试隔离：self.auto_save = False 时跳过（避免单测频繁写盘拖慢）。
         探针只读：self.probe_readonly = True 时拦截写盘（2026-12-21，防探针
         回写生产网络造成并发写冲突损坏）。生产默认写盘，零回归。
+
+        2026-12-23 加神经元数骤降保护：若当前神经元数 < 已落盘存档的 50% 且
+        存档存在，判定异常（并发读损坏后的空网/重写），拒绝覆盖，保留原存档。
         """
         if self.probe_readonly:
             return
         if not getattr(self, "auto_save", True):
             return
         try:
+            import json as _json
+            import os as _os
+            _cur = getattr(self.snn, "num_neurons", 0) or len(getattr(self.snn, "neurons", []))
+            if _os.path.exists(self.save_path) and _cur > 0:
+                try:
+                    with open(self.save_path, "r", encoding="utf-8") as _f:
+                        _prev = _json.load(_f).get("num_neurons", 0) or 0
+                    if _prev > 0 and _cur < _prev * 0.5:
+                        logger.warning(
+                            "snn: auto_save blocked — neuron drop %d -> %d "
+                            "(<50%% of on-disk %d), preserving archive",
+                            _prev, _cur, _prev,
+                        )
+                        return
+                except Exception:
+                    # 存档损坏/不可读时不阻断保存
+                    pass
             self.snn.save(self.save_path)
             if hasattr(self, "_stats"):
                 self._save_stats()
