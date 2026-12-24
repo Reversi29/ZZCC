@@ -2285,6 +2285,12 @@ class SNN:
                 continue
             self.neurons[nid].membrane += strength
             self.neurons[nid].gain = 1.0
+        # 向量化同步：input_neurons 直写对象膜电位，需置脏标记让 step 开头
+        # 同步对象→数组（否则 SNNVectorized.step() 读 _mem 数组看不到注入）。
+        # 生产 reason() 主要走 weights/sustain/temporal（inject_weighted 已置），
+        # 但任何用 input_neurons 的调用方都会因此丢注入——这是真 bug。
+        if hasattr(self, "_needs_sync"):
+            self._needs_sync = True
         if weights:
             self.inject_weighted(weights)
 
