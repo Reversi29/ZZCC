@@ -40,8 +40,19 @@ _ZONES = {
     "core": (0, 199),        # 核心+概念
     "body": (200, 4999),     # 兴奋体
     "v1": (5000, 5999),      # V1 视觉层
-    "v2": (6000, 6999),      # V2 空间概念层
+    "v2": (6000, 6999),      # V2 空间概念层+游离增殖区
     "output": (7000, 10**9), # 输出/动态区
+}
+# 细粒度：区分 V2 概念层（6000-6051）与游离增殖区（6052-6999）
+# 生产诊断（2026-12-24）：6052-6999 是发育增殖游离区（fan-in 仅 3.6），
+# 非 V2 概念层（fan-in 64.4）。游离区无 V1→V2 链路，是超临界大雪崩来源候选。
+_ZONES_FINE = {
+    "core": (0, 199),
+    "body": (200, 4999),
+    "v1": (5000, 5999),
+    "v2_concept": (6000, 6051),
+    "v2_free": (6052, 6999),
+    "output": (7000, 10**9),
 }
 # EI 归一化上限（log2(N) 理论最大值，实际网络远低）
 _EI_MAX = 8.0
@@ -183,6 +194,22 @@ def compute_criticality(region: Any, max_steps: int = 200) -> Dict[str, Any]:
     else:
         criticality_score = 0.5  # 中性：数据不足不宣称偏离
 
+    # 雪崩主区分布（细粒度）：每个雪崩的神经元区分布，定位大雪崩来源
+    def _zone_of_fine(nid: int) -> str:
+        for z, (lo, hi) in _ZONES_FINE.items():
+            if lo <= nid <= hi:
+                return z
+        return "other"
+
+    zone_profile: Dict[str, int] = {}
+    for av in avalanches:
+        all_n = set()
+        for step_set in av:
+            all_n |= step_set
+        for nid in all_n:
+            z = _zone_of_fine(nid)
+            zone_profile[z] = zone_profile.get(z, 0) + 1
+
     return {
         "alpha": float(alpha),
         "branch_ratio": float(branch_ratio),
@@ -190,6 +217,7 @@ def compute_criticality(region: Any, max_steps: int = 200) -> Dict[str, Any]:
         "avalanche_sizes": sizes[:50],  # 截断，避免超大 payload
         "criticality_score": criticality_score,
         "reliable": reliable,
+        "zone_profile": zone_profile,
     }
 
 

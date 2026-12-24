@@ -35,6 +35,8 @@ def driver(tmp_path, monkeypatch):
         snn.add_neuron(nid, NeuronType.EXCITATORY)
     for nid in range(200, 260):     # 兴奋体兴奋（60 个）
         snn.add_neuron(nid, NeuronType.EXCITATORY)
+    for nid in range(6000, 6052):   # V2 空间概念层兴奋（52 个，ZZCC9）
+        snn.add_neuron(nid, NeuronType.EXCITATORY)
     for nid in range(10000, 10080):  # 输出区兴奋（80 个）
         snn.add_neuron(nid, NeuronType.EXCITATORY)
     dev = DevelopmentDriver(snn)
@@ -119,6 +121,29 @@ class TestFillInhibitionGaps:
         subs = {getattr(n, "inh_subtype", None) for n in new_inh}
         assert subs <= {"pv", "sst", "vip", None}, f"异常亚型: {subs}"
         assert any(s in {"pv", "sst", "vip"} for s in subs), "无有效亚型"
+
+
+    def test_v2_zone_filled(self, driver):
+        """V2 空间概念层补齐抑制（ZZCC9：V2 抑制覆盖仅 53.3%，需侧抑制锐化）。"""
+        dev, snn = driver
+        res = dev._fill_inhibition_gaps()
+        z = res["zones"].get("v2")
+        assert z is not None, f"缺少 v2 分区: {list(res['zones'].keys())}"
+        assert z["created"] > 0, f"V2 未补齐: {z}"
+
+    def test_v2_inhibition_targets_v2_zone(self, driver):
+        """V2 区新抑制出边目标落在 V2 区（6000-6999，zone 偏好）。"""
+        dev, snn = driver
+        dev._fill_inhibition_gaps()
+        max_orig = 10079
+        new_inh = [n for n in snn.neurons
+                   if _type_val(n) == "inh" and n.id > max_orig]
+        v2_hits = 0
+        for n in new_inh:
+            tgts = list(snn.out_edges.get(n.id, {}).keys())
+            if any(6000 <= t <= 6999 for t in tgts):
+                v2_hits += 1
+        assert v2_hits > 0, "无 V2 抑制连到 V2 区兴奋（zone 偏好失效）"
 
 
 class TestPickInhTargetsZone:
