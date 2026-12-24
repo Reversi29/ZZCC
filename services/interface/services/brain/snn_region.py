@@ -4025,9 +4025,7 @@ class SNNRegion:
                 _snn_obj = self.snn
                 _exc_now = [nid for nid in active
                             if nid < len(_snn_obj.neurons)
-                            and getattr(_snn_obj.neurons[nid], "neuron_type", None)
-                            and str(_snn_obj.neurons[nid].neuron_type) in
-                            ("EXCITATORY", "exc", "NeuronType.EXCITATORY")]
+                            and _snn_obj.neurons[nid].neuron_type == NeuronType.EXCITATORY]
                 if _exc_now:
                     _af = getattr(_snn_obj, "_actual_firing_exc", None)
                     if _af is None:
@@ -4035,10 +4033,10 @@ class SNNRegion:
                         _af = _snn_obj._actual_firing_exc
                     _af.update(_exc_now)
                     if len(_af) > 2000:
-                        # 超限：保留后一半（最近积累，假设 update 顺序稳定）
-                        _keep = set(list(_af)[-1000:])
-                        _af.clear()
-                        _af.update(_keep)
+                        # 超限：保留任意 1000 个（set 无序，只防无限增长，
+                        # 不依赖具体保留哪部分）。
+                        _af = set(list(_af)[:1000])
+                        _snn_obj._actual_firing_exc = _af
             except Exception:
                 pass
 
