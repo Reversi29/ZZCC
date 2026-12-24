@@ -2757,11 +2757,28 @@ class SNNRegion:
         2. 确保神经元存在于 SNN(类型 OUTPUT)
         3. 建立探索连接(兴奋性隐藏神经元 → 新输出,弱权重)
         4. 立即持久化(reason 不调 _auto_save)
+
+        2026-12-25 修复：OutputRegistry 槽满时 register() fallback 到
+        32+stable_hash（业务决策区 32-37），会污染 auto_approve 等业务
+        神经元（改类型为 OUTPUT）。检测 nid < 100（业务区）时改分配
+        num_neurons 起的新 ID（生产 18498 起，无神经元），覆盖 registry
+        映射，避开业务决策冲突。
         """
         try:
             nid = self.output_registry.get(action)
             if nid is None:
                 nid = self.output_registry.register(action)
+                # 槽满 fallback 到业务区（32-37）：改分配新 ID（num_neurons 起）
+                if nid < 100:
+                    new_nid = self.snn.num_neurons
+                    # 确保不与已存神经元冲突（防御：跳过已存 ID）
+                    while new_nid < len(self.snn.neurons) and self.snn.neurons[new_nid].id == new_nid:
+                        new_nid += 1
+                    # 覆盖 registry 映射（业务区旧 nid 废弃）
+                    self.output_registry._action_to_neuron[action] = new_nid
+                    self.output_registry._neuron_to_action.pop(nid, None)
+                    self.output_registry._neuron_to_action[new_nid] = action
+                    nid = new_nid
                 # 确保输出神经元存在
                 self._ensure_dynamic_output_neuron(nid)
                 # 建立探索连接(隐藏层 → 新输出)
