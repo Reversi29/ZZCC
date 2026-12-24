@@ -943,6 +943,20 @@ class DevelopmentDriver:
                 recent = sum(1 for ft in h if ft >= t - window)
             activity[nid] = fc + recent * 2  # 近期放电权重加倍（新鲜度优先）
 
+        # 方案E（2026-12-24）：实际放电路径优先。
+        # snn._actual_firing_exc 由 snn_region.reason 主路径写入（本次推理
+        # 实际放电的兴奋集）。抑制应接**真实推理路径**的兴奋，而非
+        # fire_count 排序的业务路径——诊断证明业务路径 chitchat 不放电，
+        # 导致抑制永远沉默（抑制系统被结构性旁路）。加巨权重置顶，
+        # 轮转多样性仍生效（组内轮转，不过度集中）。
+        # 边界：加载后 _actual_firing_exc 为空（内存属性），回退 fire_count；
+        # 生产推理积累后才生效（渐进）。
+        _actual = getattr(snn, "_actual_firing_exc", None) or set()
+        if _actual:
+            for nid in cands:
+                if nid in _actual:
+                    activity[nid] += 100000
+
         # 有活动度信号：按活动度降序（连活跃神经元，真正局部于需求处）。
         # 多样性：按 ID 距离分桶轮转，避免 854 个死抑制都连同样 3 个目标
         #（过度抑制热点）。生物学：真实侧抑制有拓扑局部性，但不会

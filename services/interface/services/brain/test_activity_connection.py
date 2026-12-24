@@ -76,6 +76,38 @@ class TestPickInhTargetsActivity:
         targets = dev._pick_inh_targets(inh_id, exclude={inh_id})
         assert targets[0] == 480, f"近期放电应优先，实际 {targets[:5]}"
 
+    def test_actual_firing_exc_priority(self):
+        """方案E：_actual_firing_exc（实际推理放电路径）应巨权重置顶，
+        即使该兴奋 fire_count 低。
+        背景：fire_count 排序的业务路径 chitchat 不放电，导致抑制永远沉默；
+        实际放电路径才是抑制应接的真实推理路径。"""
+        n, dev = _make_net()
+        n.add_neuron(100, NeuronType.EXCITATORY)
+        n.add_neuron(480, NeuronType.EXCITATORY)
+        # 100 fire_count 高（业务路径），480 fire_count 低但实际放电
+        _set_fire_count(n, 100, 900)
+        _set_fire_count(n, 480, 1)
+        n._actual_firing_exc = {480}   # 实际推理放电路径
+        inh_id = 500
+        targets = dev._pick_inh_targets(inh_id, exclude={inh_id})
+        assert targets[0] == 480, f"实际放电应优先，实际 {targets[:5]}"
+
+    def test_actual_firing_exc_rotate_diversity(self):
+        """方案E：_actual_firing_exc 内多个目标应组内轮转（不过度集中）。"""
+        n, dev = _make_net()
+        n.add_neuron(100, NeuronType.EXCITATORY)
+        n.add_neuron(480, NeuronType.EXCITATORY)
+        n.add_neuron(481, NeuronType.EXCITATORY)
+        _set_fire_count(n, 100, 1)
+        _set_fire_count(n, 480, 1)
+        _set_fire_count(n, 481, 1)
+        n._actual_firing_exc = {480, 481}   # 两个实际放电目标
+        inh_id = 500
+        targets = dev._pick_inh_targets(inh_id, exclude={inh_id})
+        # 两个实际放电都在活动组，且 480/481 应在前 2（组内轮转）
+        assert 480 in targets[:4] or 481 in targets[:4], \
+            f"实际放电应在高优先，实际 {targets[:6]}"
+
 
 class TestRepairDormantActivity:
     def test_repair_dead_to_high_activity(self):

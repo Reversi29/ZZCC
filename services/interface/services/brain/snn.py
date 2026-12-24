@@ -378,6 +378,12 @@ class SNN:
         # 上限 50000 事件，防内存无限增长。
         self._sustained_fire_log: list[tuple[int, int]] = []
 
+        # 实际放电路径（方案E，2026-12-24）：本次/最近推理实际放电的兴奋神经元集。
+        # 供 _repair_dormant_inhibitory/_pick_inh_targets 把抑制接入**实际推理
+        # 放电的兴奋**（而非 fire_count 排序的业务路径——业务路径 chitchat 不放电，
+        # 导致抑制永远沉默）。由 snn_region.reason 主路径写入（active 里的 EXC）。
+        self._actual_firing_exc: set[int] = set()
+
         self.time: int = 0
         self._inhibitory_inputs: defaultdict[int, float] = defaultdict(float)
 
@@ -1713,6 +1719,12 @@ class SNN:
         # 供 emergence_probe 临界性分析（雪崩统计需要跨多次推理的样本量）。
         # 上限 50000 事件，防内存无限增长。
         self._sustained_fire_log: list[tuple[int, int]] = []
+
+        # 实际放电路径（方案E，2026-12-24）：本次/最近推理实际放电的兴奋神经元集。
+        # 供 _repair_dormant_inhibitory/_pick_inh_targets 把抑制接入**实际推理
+        # 放电的兴奋**（而非 fire_count 排序的业务路径——业务路径 chitchat 不放电，
+        # 导致抑制永远沉默）。由 snn_region.reason 主路径写入（active 里的 EXC）。
+        self._actual_firing_exc: set[int] = set()
 
         self.time: int = 0
         self._inhibitory_inputs: defaultdict[int, float] = defaultdict(float)

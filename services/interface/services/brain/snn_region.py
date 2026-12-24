@@ -4016,6 +4016,32 @@ class SNNRegion:
                       if n.last_fire_time >= 0 and (self.snn.time - n.last_fire_time) <= 10]
             result = self._decode_output(outputs, active, window_fires=window_fires)
 
+            # ── 实际放电路径（方案E，2026-12-24）──
+            # 把本次推理实际放电的兴奋神经元记入 snn._actual_firing_exc，
+            # 供抑制重连（_pick_inh_targets）接入**真实推理路径**——而非
+            # fire_count 排序的业务路径（业务路径 chitchat 不放电，
+            # 导致抑制永远沉默）。累积保留，上限 2000 防无限增长。
+            try:
+                _snn_obj = self.snn
+                _exc_now = [nid for nid in active
+                            if nid < len(_snn_obj.neurons)
+                            and getattr(_snn_obj.neurons[nid], "neuron_type", None)
+                            and str(_snn_obj.neurons[nid].neuron_type) in
+                            ("EXCITATORY", "exc", "NeuronType.EXCITATORY")]
+                if _exc_now:
+                    _af = getattr(_snn_obj, "_actual_firing_exc", None)
+                    if _af is None:
+                        _snn_obj._actual_firing_exc = set()
+                        _af = _snn_obj._actual_firing_exc
+                    _af.update(_exc_now)
+                    if len(_af) > 2000:
+                        # 超限：保留后一半（最近积累，假设 update 顺序稳定）
+                        _keep = set(list(_af)[-1000:])
+                        _af.clear()
+                        _af.update(_keep)
+            except Exception:
+                pass
+
             # ── 表征一致性记录（ZZCC7 重构 readiness self_consistent）──
             # 记录本次 (信号类型, 输入指纹, 输出签名)，供同类型多次推理比对。
             # 输出签名 = 内部激活集（active，含隐藏/概念/输出层真放电）。
