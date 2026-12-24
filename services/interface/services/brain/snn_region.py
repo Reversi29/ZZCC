@@ -324,6 +324,11 @@ _V2_N = 52                  # V2 概念神经元数
 _V1_V2_STRIDE = 15           # 每 15 个 V1 位置 → 1 个 V2
 _V2_CENTER_W = 0.5           # V1→V2 中心连接权重（增强：V1 放电需驱动 V2）
 _V2_NEIGHBOR_W = 0.3        # V1→V2 邻域连接权重（V2 阈值 0.5，需汇聚）
+# 候选1（2026-12-24）：V2 阈值参数化。V2 是空间汇聚层，阈值 0.5 过严：
+# V1→V2 邻域边权重仅 0.3（2788 条），单条驱动不到阈值，V1 稀疏注入后
+# V2 汇聚不足 → V2 恒亚阈值（fire_count 非零仅 3/52，KNN 0.083 vs
+# 16×16 直方图 0.733）。默认维持 0.5（零回归），探针扫描调优。
+_V2_THRESHOLD: float = float(os.environ.get("BRAIN_V2_THRESHOLD", "0.5"))
 _V1_THRESHOLD = 0.5         # V1/V2 神经元阈值
 # ── V2 二维拓扑（ZZCC8 2026-12-23，方向A：V1→V2 二维→一维坍缩修复）──────
 # 现状：`v2_main = (pos // 15) % 52` 几乎只编码 V1 行坐标（row 0-9 → v2 0-16
@@ -1840,10 +1845,10 @@ class SNNRegion:
         for v2 in range(_V2_N):
             nid = _V2_BASE + v2
             if nid >= snn.num_neurons:
-                snn.add_neuron(nid, NeuronType.EXCITATORY, threshold=_V1_THRESHOLD)
+                snn.add_neuron(nid, NeuronType.EXCITATORY, threshold=_V2_THRESHOLD)
             else:
                 n = snn.neurons[nid]
-                n.threshold = _V1_THRESHOLD
+                n.threshold = _V2_THRESHOLD
                 n.neuron_type = NeuronType.EXCITATORY
         # V1→V2 连接：一维行索引（_V1_V2_STRIDE）或二维拓扑（行列量化）。
         # ZZCC8 方向A：一维 `pos//15` 只编码 V1 行坐标，列坐标丢失（row 0-9
