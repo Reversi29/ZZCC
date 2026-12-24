@@ -268,6 +268,10 @@ class SNNVectorized(SNN):
             self._fire_history[n_id].append(t)
             if len(self._fire_history[n_id]) > self.history_window:
                 self._fire_history[n_id].pop(0)
+            # 持久雪崩日志（不随 reset 清，跨推理累积）
+            self._sustained_fire_log.append((t, n_id))
+            if len(self._sustained_fire_log) > 50000:
+                del self._sustained_fire_log[:10000]
 
         if self.post_step_hook is not None:
             self.post_step_hook(t)

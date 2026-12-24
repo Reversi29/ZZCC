@@ -22,9 +22,16 @@
 """
 from __future__ import annotations
 
+import time as _time
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
+
+
+# ── 持久累积：跨推理累积放电历史，弥补 _fire_history 窗口短/被清 ──
+# 模块级缓存：探针每次调用读取当前 _fire_history 并合并累积，
+# 这样即使推理清空 fire_history，探针累积的跨推理数据仍在。
+_CRIT_CACHE: Dict[str, Any] = {"_events": [], "_last_seen_ts": None, "_last_len": 0}
 
 
 # ── 常量 ──────────────────────────────────────────────────
@@ -54,11 +61,22 @@ def _zone_of(nid: int) -> str:
     return "other"
 
 
+def _reset_cache() -> None:
+    """重置跨推理累积缓存（测试隔离用）。"""
+    _CRIT_CACHE["_events"] = []
+    _CRIT_CACHE["_last_seen_ts"] = None
+    _CRIT_CACHE["_last_len"] = 0
+
+
 def compute_criticality(region: Any, max_steps: int = 200) -> Dict[str, Any]:
     """测放电雪崩临界性（幂律指数 α + 分支比 σ）。
 
     用 region.snn 的 _fire_history（神经元→放电时间戳列表）重建雪崩。
     雪崩定义：连续放电级联，相邻时间步间隔 ≤ 1 步内放电神经元集合。
+
+    跨推理累积：_fire_history 每次推理前可能被 reset_learning_state 清空、
+    窗口仅 20 步，单次推理雪崩统计不足。模块级缓存 _CRIT_CACHE 累积
+    跨调用的放电事件（按 (t,nid) 去重），提高雪崩样本量。
 
     Returns:
         {alpha, branch_ratio, avalanche_sizes, n_avalanches, criticality_score}
@@ -68,18 +86,42 @@ def compute_criticality(region: Any, max_steps: int = 200) -> Dict[str, Any]:
         return {"error": "no snn", "criticality_score": 0.0}
 
     # 收集所有放电事件 (time, neuron_id)
-    fire_history = getattr(snn, "_fire_history", {}) or {}
-    events = []  # (t, nid)
-    for nid, times in fire_history.items():
-        if not times:
-            continue
-        for t in times:
-            if isinstance(t, (int, float)):
-                events.append((int(t), int(nid)))
+    # 优先持久日志 _sustained_fire_log（不随 reset 清、跨推理累积），
+    # 回退 _fire_history（短窗口，旧路径）。
+    sustained = getattr(snn, "_sustained_fire_log", None)
+    if sustained:
+        events = [(int(t), int(n)) for t, n in sustained
+                  if isinstance(t, (int, float)) and isinstance(n, (int, float))]
+    else:
+        fire_history = getattr(snn, "_fire_history", {}) or {}
+        events = []  # (t, nid)
+        for nid, times in fire_history.items():
+            if not times:
+                continue
+            for t in times:
+                if isinstance(t, (int, float)):
+                    events.append((int(t), int(nid)))
+
     if not events:
-        # 无放电历史（如管理单例不做推理）→ 中性，不宣称偏离
+        # 无放电历史 → 中性，不宣称偏离
         return {"error": "no fire history", "criticality_score": 0.5,
                 "n_avalanches": 0, "avalanche_sizes": [], "reliable": False}
+
+    # 跨推理累积：把当前事件合并进缓存（去重），扩大雪崩样本
+    cache = _CRIT_CACHE
+    cur_ts = max((t for t, _ in events), default=0)
+    # 只追加新时间戳（缓存未见过的时间段）
+    cached = cache["_events"]
+    existing = {(t, n) for t, n in cached}
+    for t, n in events:
+        if (t, n) not in existing:
+            cached.append((t, n))
+            existing.add((t, n))
+    # 控制缓存规模（防止无限增长）：保留最近 50000 事件
+    if len(cached) > 50000:
+        cached = cached[-50000:]
+        cache["_events"] = cached
+    events = cached
 
     events.sort(key=lambda e: e[0])
     # 按时间步分桶：同一 t 的放电集合

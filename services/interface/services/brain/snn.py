@@ -373,6 +373,10 @@ class SNN:
         # 输出历史(用于 Hebbian 回溯)
         self._fire_history: dict[int, list[int]] = defaultdict(list)
         self.history_window: int = 20  # 回溯窗口步数
+        # 持久雪崩日志：不随 reset_learning_state 清空，跨推理累积。
+        # 供 emergence_probe 临界性分析（雪崩统计需要跨多次推理的样本量）。
+        # 上限 50000 事件，防内存无限增长。
+        self._sustained_fire_log: list[tuple[int, int]] = []
 
         self.time: int = 0
         self._inhibitory_inputs: defaultdict[int, float] = defaultdict(float)
@@ -702,6 +706,10 @@ class SNN:
             self._fire_history[n_id].append(t)
             if len(self._fire_history[n_id]) > self.history_window:
                 self._fire_history[n_id].pop(0)
+            # 持久雪崩日志（不随 reset 清，跨推理累积）
+            self._sustained_fire_log.append((t, n_id))
+            if len(self._sustained_fire_log) > 50000:
+                del self._sustained_fire_log[:10000]
         # _recent_fire 已在 4b 步（结构可塑性之前）记录，此处不重复。
 
         # 6.5 阶段3：筛选规则可学钩子（region 注入，默认 None）
@@ -1701,6 +1709,10 @@ class SNN:
         # 输出历史(用于 Hebbian 回溯)
         self._fire_history: dict[int, list[int]] = defaultdict(list)
         self.history_window: int = 20  # 回溯窗口步数
+        # 持久雪崩日志：不随 reset_learning_state 清空，跨推理累积。
+        # 供 emergence_probe 临界性分析（雪崩统计需要跨多次推理的样本量）。
+        # 上限 50000 事件，防内存无限增长。
+        self._sustained_fire_log: list[tuple[int, int]] = []
 
         self.time: int = 0
         self._inhibitory_inputs: defaultdict[int, float] = defaultdict(float)

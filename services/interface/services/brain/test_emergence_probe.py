@@ -15,7 +15,17 @@ from services.brain.emergence_probe import (
     compute_ei,
     emergence_health,
     _zone_of,
+    _reset_cache,
+    _CRIT_CACHE,
 )
+
+
+@pytest.fixture(autouse=True)
+def _reset_crit_cache():
+    """每个测试前重置跨推理累积缓存，避免测试间污染。"""
+    _reset_cache()
+    yield
+    _reset_cache()
 
 
 class TestZoneOf:
@@ -136,6 +146,83 @@ class TestEIWithRegion:
         assert "error" not in ei or "ei_norm" in ei
         assert 0.0 <= ei.get("ei_norm", 0.0) <= 1.0
         assert "zones" in ei
+
+
+class TestAccumulation:
+    def test_cache_accumulates(self):
+        """多次调用累积放电事件，雪崩数增加。"""
+        class FakeSNN:
+            _fire_history: Dict[int, list] = {}
+            neurons = []
+
+        class FakeRegion:
+            snn = FakeSNN()
+
+        region = FakeRegion()
+        # 第一次：2 个雪崩（间隔 >1，独立）
+        # _fire_history[nid] = [times]
+        region.snn._fire_history = {
+            0: [0], 1: [1], 2: [2],        # 神经元 0/1/2 在 t=0/1/2 放电（雪崩1：t=0-2 连续）
+            3: [10], 4: [11], 5: [12],      # 神经元 3/4/5 在 t=10/11/12（雪崩2：间隔7>1 独立）
+        }
+        c1 = compute_criticality(region)
+        n1 = c1["n_avalanches"]
+        assert n1 == 2, f"第一次应有 2 个雪崩，实际 {n1}"
+
+        # 第二次：追加新时间段（t=100+）
+        region.snn._fire_history = {
+            6: [100], 7: [101], 8: [102],
+            9: [200], 10: [201], 11: [202],
+        }
+        c2 = compute_criticality(region)
+        n2 = c2["n_avalanches"]
+        assert n2 > n1, f"累积后雪崩数应增加：{n1} -> {n2}"
+
+    def test_cache_dedup(self):
+        """重复相同数据不增加事件（去重）。"""
+        class FakeSNN:
+            _fire_history: Dict[int, list] = {}
+            neurons = []
+
+        class FakeRegion:
+            snn = FakeSNN()
+
+        region = FakeRegion()
+        region.snn._fire_history = {0: [0], 1: [1], 2: [2]}
+        compute_criticality(region)
+        n_events_1 = len(_CRIT_CACHE["_events"])
+        compute_criticality(region)
+        n_events_2 = len(_CRIT_CACHE["_events"])
+        assert n_events_2 == n_events_1, "重复数据不应累积"
+
+
+    def test_sustained_log_preferred(self):
+        """优先读持久日志 _sustained_fire_log（跨推理累积）。"""
+        class FakeSNN:
+            neurons = []
+            _sustained_fire_log = [(0, 0), (1, 1), (2, 2), (10, 3), (11, 4), (12, 5)]
+            _fire_history = {}  # 空，应被忽略
+
+        class FakeRegion:
+            snn = FakeSNN()
+
+        c = compute_criticality(FakeRegion())
+        assert c["n_avalanches"] == 2, f"持久日志应有 2 个雪崩，实际 {c['n_avalanches']}"
+        assert c["reliable"] is False or c["criticality_score"] > 0
+
+    def test_sustained_log_survives_reset(self):
+        """模拟 reset_learning_state：fire_history 清空，但持久日志保留。"""
+        class FakeSNN:
+            neurons = []
+            _sustained_fire_log = [(0, 0), (1, 1), (2, 2)]
+            _fire_history = {}  # 模拟被 reset 清空
+
+        class FakeRegion:
+            snn = FakeSNN()
+
+        c = compute_criticality(FakeRegion())
+        # 持久日志仍有数据，不降级为中性 0
+        assert c["n_avalanches"] >= 1
 
 
 class TestEmergenceHealth:
