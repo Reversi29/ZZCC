@@ -104,7 +104,11 @@ def _scan_temporal_from_path(path: Optional[List[Dict[str, Any]]]) -> List[Dict[
             if not key:
                 continue
             v = float(strength or 0.0)
-            if v <= 0.05:
+            # V1 直连（int 键）连续密度低强度保留：方向2 连续注入（密度×8）
+            # 最小 0.008，0.05 阈值会丢多数 bin。V1 直连键放宽到 0.005（连续
+            # 密度携带梯度）。str 键（业务概念）保持 0.05（噪声过滤）。
+            thr = 0.005 if isinstance(name, int) else 0.05
+            if v <= thr:
                 continue
             if isinstance(name, int):
                 # V1 直连（int 键）不做 saliency 加权：强度已定

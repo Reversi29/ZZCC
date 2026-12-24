@@ -2640,6 +2640,23 @@ class SaccadePerceiver:
         x, y, p, t = (events[:, 0].astype(float), events[:, 1].astype(float),
                       events[:, 2].astype(float), events[:, 3].astype(float))
         sensor = 128
+        # 方向2（2026-12-24）：V1 连续强度直连（BRAIN_V1_CONT=1）。
+        # 现状 v1 注入二值 v1_strength（每 bin >2% 密度），丢连续密度梯度
+        # （直方图 0.470 → V1 二值 0.200）。连续强度 = 全事件累计密度 × gain，
+        # V1 放电 ∝ 密度（多帧累积），恢复梯度（实测 V1 连续 256 维 0.350）。
+        # 累计密度（非每帧）避免 8 帧分割稀释（帧密度 max 仅 0.0719）。
+        # 默认关（零回归）。
+        cont_code = os.environ.get("BRAIN_V1_CONT", "0") == "1"
+        cont_gain = float(os.environ.get("BRAIN_V1_CONT_GAIN", "8.0"))
+        cum_hist: Optional["np.ndarray"] = None
+        if cont_code and spatial_route == "v1" and len(events) > 0:
+            _gx = np.clip((events[:, 0].astype(float) / sensor * grid).astype(int),
+                          0, grid - 1)
+            _gy = np.clip((events[:, 1].astype(float) / sensor * grid).astype(int),
+                          0, grid - 1)
+            _ch = np.bincount(_gy * grid + _gx, minlength=grid * grid).astype(float)
+            _cs = _ch.sum()
+            cum_hist = (_ch / _cs) if _cs > 0 else _ch
         t_min, t_max = float(t.min()), float(t.max())
         if t_max - t_min < 1e-9:
             t_norm = np.zeros(len(t), dtype=float)
@@ -2737,9 +2754,19 @@ class SaccadePerceiver:
                         for idx in picked:
                             c[int(v1_base + idx)] = float(v1_strength)
                     else:
-                        for idx, density in enumerate(hist):
-                            if density > 0.02:
-                                c[int(v1_base + idx)] = float(v1_strength)
+                        if cont_code and cum_hist is not None:
+                            # 方向2：V1 连续强度 = 累计密度 × gain。
+                            # 非二值（每 bin >2% 才注入），低密度 bin 也注入
+                            # （携带梯度）。V1 放电 ∝ 密度（多帧累积）。
+                            # 实测 256 维连续 0.350（vs V1 二值 0.300）。
+                            for idx, density in enumerate(cum_hist):
+                                if density > 0.001:
+                                    c[int(v1_base + idx)] = min(
+                                        3.0, float(density) * cont_gain)
+                        else:
+                            for idx, density in enumerate(hist):
+                                if density > 0.02:
+                                    c[int(v1_base + idx)] = float(v1_strength)
                     # ZZCC8 方向A：bin→V1 均匀铺满（BRAIN_V1_SPREAD=1 启用）。
                     # 现状：bin 索引 0-255 直接注入 V1 位置 0-255，只覆盖 V1 28×28
                     # 网格的左上 16×16 子区（行 0-15×列 0-15），空间信息部分丢失
