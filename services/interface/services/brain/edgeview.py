@@ -10,8 +10,8 @@
 3.6ms、heappush 1.6ms、receptor_factor 0.5ms）。
 
 本模块把「本步哪些边被触达 → 到达时间 / STP 因子 / 受体因子 / 有效权重」
-整批变成一次 numpy 运算，只保留两件 Python 成本：事件元组入堆、以及
-持久字段 `update_fire_reference` 的逐边调用。
+整批变成一次 numpy 运算，只保留 `update_fire_reference` 的逐边 Python 成本
+（事件入堆已在 eventqueue.py 里数组化，四列 numpy 直接整批入队）。
 
 设计边界（刻意只做「传播读路径 + 瞬态 STP」）
 -------------------------------------------
@@ -35,7 +35,6 @@ STP 的衰减是 `(1 - 1/tau) ** dt`，Python 的 `float.__pow__` 与 numpy 的
 """
 from __future__ import annotations
 
-import heapq
 from typing import Dict, Iterable, List, Optional
 
 import numpy as np
@@ -112,14 +111,14 @@ class EdgeView:
     # ── 传播 ────────────────────────────────────────────────
 
     def propagate(self, t: int, fired: Iterable[int],
-                  gains: Dict[int, float], pending: list) -> int:
-        """向量化传播一步，事件追加到 `pending`（调用方负责 heapify）。
+                  gains: Dict[int, float], queue) -> int:
+        """向量化传播一步，事件整批写入事件队列。
 
         Args:
             t: 当前时间步
             fired: 本步放电神经元集合
             gains: {nid: gain}，放电神经元的传播增益（调用方负责在之后复位 1.0）
-            pending: 事件堆列表，按 (arrive, src, tgt, eff_weight) 追加
+            queue: EventQueue，事件以 (arrive, src, tgt, eff_weight) 四列写入
 
         Returns:
             本步新增事件数
@@ -174,8 +173,9 @@ class EdgeView:
                               dtype=np.float64, count=farr.size)
         eff = self.weight[idx] * g[sl] * factor * self.rec[idx]
 
-        pending.extend(zip(arrive.tolist(), sl.tolist(),
-                           tgts.tolist(), eff.tolist()))
+        # 事件数组化后不再需要元组：四列 numpy 直接整批入队（C 层拷贝），
+        # 出队时由 EventQueue.pop_due 按 (arrive, src, tgt) 排序还原堆序。
+        queue.push_bulk(arrive, sl, tgts, eff)
         self.touched.append(idx)
 
         # ── 持久字段：仍走对象（theta_ref / fire_rate_ema / memory_stage）──

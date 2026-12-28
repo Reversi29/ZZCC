@@ -14,13 +14,13 @@
 """
 from __future__ import annotations
 import os
-import heapq
 import logging
 from typing import Dict, List, Optional
 
 import numpy as np
 
 from .snn import SNN, NeuronType
+from .eventqueue import EventQueue
 
 
 def _vec_enabled() -> bool:
@@ -117,6 +117,8 @@ class SNNVectorized(SNN):
         # ── B1 边视图（BRAIN_SNN_RUNTIME=view 时启用）──
         self._edge_view = None
         self._view_dirty = False
+        # 事件数组化：用四列 numpy 缓冲替换 heapq 元组堆（见 eventqueue.py）
+        self._pending_events = EventQueue()
 
     # ── 缓存 ────────────────────────────────────────────────
 
@@ -171,7 +173,14 @@ class SNNVectorized(SNN):
             return None
         if self._edge_view is None:
             from .edgeview import EdgeView
+            import time as _t
+            _t0 = _t.perf_counter()
             self._edge_view = EdgeView(self)
+            # 构建要遍历全部边（201k 条约 135ms），只在启动后首次推理发生；
+            # 打一条日志便于在线上确认「没有被反复重建」。
+            logging.getLogger(__name__).info(
+                "snn: edge view built (%d edges, %.0fms)",
+                len(self._edge_view.conns), (_t.perf_counter() - _t0) * 1000.0)
         return self._edge_view
 
     def reset_stp(self):
@@ -319,15 +328,19 @@ class SNNVectorized(SNN):
         t = self.time
 
         # 1. 处理到达的事件
-        arrived = []
-        while self._pending_events and self._pending_events[0][0] <= t:
-            arrived.append(heapq.heappop(self._pending_events))
+        # 事件数组化：队列是四列 numpy 数组（见 eventqueue.py），
+        # pop_due 返回按「堆弹出顺序」排好的 (src, tgt, weight) 列表。
+        _asrc, _atgt, _aw = self._pending_events.pop_due(t)
         self._inhibitory_inputs.clear()
         self._nmda_arrivals.clear()
 
         inh_in: Dict[int, float] = {}
         dirty: set = set()
-        for _, src, tgt, weight in arrived:
+        # _nmda_arrivals 只有 _hebbian_update → _nmda_window_for 会读；
+        # 推理期 enable_hebbian=False 时逐事件写这个 dict（元组键分配 + 字典写）
+        # 是纯浪费（大输入实测 ~2ms/step），按开关跳过。
+        _nmda = bool(self.enable_hebbian)
+        for src, tgt, weight in zip(_asrc, _atgt, _aw):
             src_neuron = self.neurons[src]
             tgt_neuron = self.neurons[tgt]
             # 单点同步：对象 ← 数组（保证在正确基线上累加）
@@ -336,9 +349,10 @@ class SNNVectorized(SNN):
             if src_neuron.neuron_type == NeuronType.INHIBITORY:
                 inh_in[tgt] = inh_in.get(tgt, 0.0) + abs(weight)
             else:
-                _cur = self._nmda_arrivals.get((src, tgt))
-                if _cur is None or tgt_neuron.membrane > _cur:
-                    self._nmda_arrivals[(src, tgt)] = tgt_neuron.membrane
+                if _nmda:
+                    _cur = self._nmda_arrivals.get((src, tgt))
+                    if _cur is None or tgt_neuron.membrane > _cur:
+                        self._nmda_arrivals[(src, tgt)] = tgt_neuron.membrane
                 tgt_neuron.add_input(weight, t)
             self._mem[tgt] = tgt_neuron.membrane
             self._ref[tgt] = tgt_neuron.refractory_until
@@ -370,32 +384,34 @@ class SNNVectorized(SNN):
 
         # 4. 传播
         # B1：BRAIN_SNN_RUNTIME=view 时走 numpy 边视图（本步触达的全部边一次
-        # 向量化算出 到达时间/STP/受体/有效权重），只保留事件入堆与
-        # update_fire_reference 的逐边 Python 成本。其余情况走原对象路径。
+        # 向量化算出 到达时间/STP/受体/有效权重），只保留 update_fire_reference
+        # 的逐边 Python 成本。其余情况走原对象路径。
         _v = self._edge_view_ready()
         if _v is None:
+            _qa: List[int] = []
+            _qs: List[int] = []
+            _qt: List[int] = []
+            _qw: List[float] = []
             for n_id in fired_this_step:
                 n = self.neurons[n_id]
                 gain = n.gain
                 for tgt, conn in self.out_edges.get(n_id, {}).items():
-                    arrive_time = t + conn.step
                     if not conn._stp_touched:
                         conn._stp_touched = True
                         self._stp_touched.append(conn)
                     stp = conn.stp_factor(t)
                     rec = conn.receptor_factor()
-                    eff_weight = conn.weight * gain * stp * rec
-                    heapq.heappush(self._pending_events,
-                                   (arrive_time, n_id, tgt, eff_weight))
+                    _qa.append(t + conn.step)
+                    _qs.append(n_id)
+                    _qt.append(tgt)
+                    _qw.append(conn.weight * gain * stp * rec)
                     conn.update_fire_reference(t, firing=True)
                 n.gain = 1.0
+            if _qa:
+                self._pending_events.push_bulk(_qa, _qs, _qt, _qw)
         else:
-            # 事件先攒齐再一次性 heapify：heap 弹出顺序只取决于元素集合
-            # （每次弹最小元组），与逐个 heappush 的最终堆布局无关 → 结果一致，
-            # 而 O(n) 建堆比 n 次 O(log n) 的 Python 调用快一个量级。
             _gains = {nid: self.neurons[nid].gain for nid in fired_this_step}
-            if _v.propagate(t, fired_this_step, _gains, self._pending_events):
-                heapq.heapify(self._pending_events)
+            _v.propagate(t, fired_this_step, _gains, self._pending_events)
             for nid in fired_this_step:
                 self.neurons[nid].gain = 1.0
 
