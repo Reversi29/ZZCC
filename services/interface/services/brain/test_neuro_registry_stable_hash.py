@@ -63,13 +63,24 @@ class TestRegistryStableFallback:
         assert 0 <= a < _DEFAULT_TYPE_SLOTS
 
     def test_output_exhausted_stable(self, tmp_path):
-        """输出槽耗尽后回退槽稳定（32-37 区间）。"""
+        """输出槽耗尽后仍稳定（2026-12-26 P2：不再回退到业务决策区 32-37）。
+
+        旧行为 `return 32 + _stable_hash(action, 6)` 把新动作映射到
+        32-37 六个业务决策神经元（auto_approve/reject/escalate/flag/
+        no_action/chat），`_ensure_dynamic_output_neuron` 会把它们的类型
+        改成 OUTPUT → 业务决策被正面污染。
+
+        新行为：从 `_output_floor`（region 设为 num_neurons）起分配新 ID。
+        稳定性仍成立（同动作 → 同 nid），但 nid 不落在 32-37。
+        """
         reg = self._fresh(OutputRegistry, tmp_path)
         reg._next_slot = _MAX_OUTPUT_SLOTS
+        reg._output_floor = 30000
         a = reg.register("super_new_action")
         b = reg.register("super_new_action")
         assert a == b
-        assert 32 <= a <= 37
+        assert not (32 <= a <= 37), f"nid={a} 污染业务决策区 32-37"
+        assert a >= 30000, f"nid={a} 应从 floor 起分配"
 
     def test_concept_exhausted_stable(self, tmp_path):
         """概念槽耗尽后回退槽稳定（220+ 区间）。"""
@@ -81,12 +92,19 @@ class TestRegistryStableFallback:
         assert _CONCEPT_START <= a < _MAX_CONCEPT_SLOTS
 
     def test_output_fallback_within_fixed(self, tmp_path):
-        """输出回退永远在固定决策槽 32-37。"""
+        """输出槽耗尽后：新动作各自独立、都不落业务决策区 32-37。
+
+        （旧测试断言「永远在 32-37」——那是被 P2 修掉的污染 bug。）
+        """
         reg = self._fresh(OutputRegistry, tmp_path)
         reg._next_slot = _MAX_OUTPUT_SLOTS
+        reg._output_floor = 30000
+        seen = set()
         for action in ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"]:
             nid = reg.register(action)
-            assert 32 <= nid <= 37
+            assert not (32 <= nid <= 37), f"{action} → nid={nid} 落在业务区"
+            assert nid not in seen, f"nid={nid} 被重复分配"
+            seen.add(nid)
 
     def test_cross_process_stable(self, tmp_path):
         """两个独立实例对同一动作回退槽一致（模拟重启）。"""

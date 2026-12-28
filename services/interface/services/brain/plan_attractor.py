@@ -25,10 +25,12 @@
 
 ## 设计约束
 
-- 神经元 ID：240+（概念区上界 238，无冲突）
+- 神经元 ID：22234+（2026-12-26 迁移：原 240+ 与概念槽 220-271 完全重叠，
+  把 math_mul/math_sqrt/math_div/math_sub 等 35 个概念槽改写成 EXCITATORY
+  阈值 1.0，并让「净化」逻辑删掉 1033 条外部入边）
 - 固化：所有回路连接 ewc=1.0（高保护，防修剪/漂移打穿）
 - 与 development/homeostatic 分离：动态区 40-199 的增殖/修剪
-  不触碰 240+（回路自持，不依赖外部驱动重建）
+  不触碰 plan 区（回路自持，不依赖外部驱动重建）
 """
 from __future__ import annotations
 
@@ -39,14 +41,21 @@ from services.brain.snn import SNN, NeuronType
 
 logger = logging.getLogger(__name__)
 
-# ── 神经元布局（240+，不冲突）──────────────────────────────
-_PLAN_BASE = 240                 # plan slot 吸引子环起点（每槽 2 神经元: A,B）
+# ── 神经元布局（22234+，独占领地，见 id_zones.py）──────────────
+# 2026-12-26 迁移：原 _PLAN_BASE=240 与概念槽 220-271 完全重叠，把
+# math_mul/math_sqrt/math_div/math_sub 等 35 个概念槽改写成 EXCITATORY
+# 阈值 1.0，并让 _ensure_network 的「净化」循环删掉 1033 条 src<240→tgt≥240
+# 的边（含概念槽自身的入边）。现改用空闲段 22234-22269，全部常量由
+# _PLAN_BASE + 偏移 推导，杜绝再次漂移。
+_PLAN_BASE = 22234               # plan slot 吸引子环起点（每槽 2 神经元: A,B）
 _PLAN_SLOTS = 8                  # 计划槽位数（默认 8，可扩容）
-_SHIFT_NEURON = 256              # shift 驱动（推进指针）
-_COMMIT_NEURON = 257             # commit 驱动（锁定当前槽）
-_RESET_NEURON = 258              # reset 驱动（清空所有槽）
-_CHECKPOINT_BASE = 260           # 检查点槽（回滚快照载体）
-_WRITE_GATE_BASE = 268           # 写入 gate（每槽 1 个，覆写入口）
+_SHIFT_NEURON = _PLAN_BASE + 16  # shift 驱动（推进指针）
+_COMMIT_NEURON = _PLAN_BASE + 17  # commit 驱动（锁定当前槽）
+_RESET_NEURON = _PLAN_BASE + 18  # reset 驱动（清空所有槽）
+_CHECKPOINT_BASE = _PLAN_BASE + 20  # 检查点槽（回滚快照载体）
+_WRITE_GATE_BASE = _PLAN_BASE + 28  # 写入 gate（每槽 1 个，覆写入口）
+# 领地上界（独占，不含）：_PLAN_BASE + 28 + 8 = 22270
+_PLAN_END = _PLAN_BASE + 36
 
 # ── gate 布局 ──────────────────────────────────────────────
 # 每个槽配一个独立写入 gate：外部写入 → gate → 环A。
@@ -91,13 +100,17 @@ class PlanAttractor:
         （那会污染工作记忆内容）。
         """
         snn = self.snn
-        # 净化：外部(源<240) → plan 目标(≥240) 的边全部断开
-        # 但保留：shift/commit/reset 驱动(256-258) → plan 槽（这些是 240+ 内部）
+        # 净化：外部(源<PLAN_BASE) → plan 目标([PLAN_BASE, PLAN_END)) 的边全部断开
+        # 但保留：shift/commit/reset 驱动 → plan 槽（这些是 plan 区内部）
+        #
+        # 2026-12-26 修：原条件是 `tgt >= _PLAN_BASE`，会误删所有 ≥PLAN_BASE
+        # 的目标——包括 output 区 7000+（当时删掉 792 条 body→output 边，
+        # 合计丢 1033 条）。必须限定在 plan 区自己的 [base, base+span) 内。
         for src in list(snn.out_edges.keys()):
             if src >= _PLAN_BASE:
                 continue  # plan 区自身边不动
             for tgt in list(snn.out_edges.get(src, {}).keys()):
-                if tgt >= _PLAN_BASE:
+                if _PLAN_BASE <= tgt < _PLAN_END:
                     snn.disconnect(src, tgt)
         # 槽位环：每槽 2 神经元 (base+2k, base+2k+1)
         for k in range(_PLAN_SLOTS):

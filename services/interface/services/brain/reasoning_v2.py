@@ -16,6 +16,7 @@ v2 是增量演进，保留 v1 的 coordinator/compute_budget/脑区注册，
 from __future__ import annotations
 
 import logging
+import os
 from typing import Any, Dict, List, Optional
 
 from models.brain import CognitionResult, NeuralSignal
@@ -441,6 +442,21 @@ class ReasoningEngineV2:
         if sentiments:
             signal.payload = dict(signal.payload or {})
             signal.payload["_sentience"] = dict(sentiments)
+        # ── Layer1 感知特征回写（BRAIN_V1_REVIVE=1，默认关）──────────
+        # 诊断（2026-12-25，revive-v1）：Layer1 感知层算出的 28 维
+        # TextPerceptionChannel 特征只进 perception/感受层，从未进 SNN 的
+        # V1 感知层 → 纯文本信号 V1 零注入、零放电（实测 2/999）。
+        # 回写后由 snn_region._encode_signal 稀疏铺到 V1 网格（走
+        # temporal_weights 正规通道），打通 Layer1→Layer2。
+        if os.environ.get("BRAIN_V1_REVIVE", "0") == "1":
+            try:
+                _pf = {k: v for k, v in (perception.features or {}).items()
+                       if isinstance(v, (list, tuple))}
+                if _pf:
+                    signal.payload = dict(signal.payload or {})
+                    signal.payload["_perception_features"] = _pf
+            except Exception as e:
+                logger.warning("v2: perception features writeback failed: %s", str(e))
         # ── 声学特征回写（2026-12-12，声调/音色桥生产链路接通）──
         # 感知层算出 audio_tone/audio_mfcc 等声学特征，但此前只进
         # perception.features（事后记录），从未回灌 signal.payload，

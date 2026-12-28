@@ -1459,8 +1459,12 @@ async def snn_train(request: dict):
 
 
 @router.get("/snn/connections")
-async def snn_connections():
-    """列出所有连接（含权重和步长）。"""
+async def snn_connections(limit: int = Query(0, ge=0, le=100000)):
+    """列出连接（含权重和步长）。
+
+    limit>0 时只取权重最高的前 N 条，避免全量序列化（生产 101898 条 ≈6.5MB）。
+    limit=0（默认）= 全量，兼容旧调用方。
+    """
     net = snn_mod.snn_region.snn
     connections = []
     for src in net.out_edges:
@@ -1472,7 +1476,11 @@ async def snn_connections():
                 "delay": conn.step,  # 兼容旧前端字段
             })
     connections.sort(key=lambda e: (-e["weight"], e["source"], e["target"]))
-    return {"ok": True, "count": len(connections), "connections": connections}
+    total = len(connections)
+    if limit and limit > 0:
+        connections = connections[:limit]
+    return {"ok": True, "count": len(connections), "total": total,
+            "connections": connections}
 
 
 @router.get("/dev/status")

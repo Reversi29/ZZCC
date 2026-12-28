@@ -112,6 +112,12 @@ def setup_middleware(app: ASGIApp) -> None:
     settings = get_settings()
     api_cfg = settings.api
 
+    # GZip — 压缩大响应体（/snn/graph 8MB、/snn/connections 6.5MB 实测）。
+    # 不加这层，管理平台每次进页面都要传输十几 MB 明文 JSON。
+    from starlette.middleware.gzip import GZipMiddleware as _GZipMiddleware
+
+    app.add_middleware(_GZipMiddleware, minimum_size=1024)
+
     # CORS — use standard Starlette CORSMiddleware
     from starlette.middleware.cors import CORSMiddleware as _CORSMiddleware
 

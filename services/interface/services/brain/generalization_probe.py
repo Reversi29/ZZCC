@@ -32,6 +32,12 @@ _OUTPUT_NEURON_MIN = 32
 LINEAR_TOLERANCE = 0.15
 # 概念槽默认起点（与 neuro_registry 一致）
 _CONCEPT_START = 220
+# ── 「可加」vs「可组合」判据（2026-12-25）──
+# 组合响应几乎不含成分外新输出 = 纯加权求和，不是组合能力。
+# 实测生产网络 5 对 extra_ratio 中位 0.0、200 个随机对 total_extra=0。
+_ADDITIVE_EXTRA_MAX = 0.05   # extra_ratio 低于此视为「没有新输出」
+_ADDITIVE_UNION_MIN = 0.95   # 且并集覆盖几乎满分（组合严格等于成分之并）
+_ADDITIVE_RATIO_FAIL = 0.8   # 八成以上组合都是纯可加 → 判 additive
 
 
 def pair_cooccurrence_count(pair: Set[str],
@@ -280,9 +286,28 @@ class GeneralizationProbe:
             return {}
 
 
+def _make_copy(snn: Any, net_dict: Dict[str, Any]) -> Any:
+    """按生产实例的**真实类型**复制网络（副本与生产同类，测的就是在跑的实现）。
+
+    生产 SNNRegion 用 ``snn_vectorized.load_snn()`` 装载，``BRAIN_SNN_MODE=vectorized``
+    时是 ``SNNVectorized``。若副本一律用 ``SNN.from_dict``，探针测的就不是生产实现
+    （向量化路径的注入同步语义不同，正是本次 bug 的触发点）。类型未知时退回 SNN。
+    """
+    from services.brain.snn import SNN
+    cls = type(snn)
+    if not (isinstance(cls, type) and issubclass(cls, SNN)):
+        cls = SNN
+    try:
+        return cls.from_dict(net_dict)
+    except Exception:
+        return SNN.from_dict(net_dict)
+
+
 def generalization_health(region: Any,
                           test_pairs: Optional[List[Tuple[str, str]]] = None,
-                          reps: int = 3) -> Dict[str, Any]:
+                          reps: int = 3,
+                          strength: float = 1.0,
+                          extra_ratio_threshold: float = 0.35) -> Dict[str, Any]:
     """grokking 泛化探针（第三层健康判据）。
 
     在**副本**上测（enable_hebbian=False，零污染生产单例）。
@@ -297,6 +322,9 @@ def generalization_health(region: Any,
         region: 已实例化的 SNNRegion（内部会被拷贝，不污染）。
         test_pairs: 要测的概念对（默认自动选未共现对）。
         reps: 每个对重复测几次（判确定性）。
+        strength: 每次注入的膜电位增量（阈值默认 1.0，故 1.0 = 单脉冲必过阈）。
+        extra_ratio_threshold: extra_ratio 超过此值判 memorized。
+            阈值只影响判读，不影响测量（details 恒含原始比值与集合大小）。
 
     Returns:
         {
@@ -304,15 +332,17 @@ def generalization_health(region: Any,
             "memorized_pairs": int,   # 确定性响应对数（记忆表特征）
             "generalizable_pairs": int,
             "memorized_ratio": float,  # 0~1，越高越记忆表
-            "verdict": "generalizing"|"memorizing"|"mixed",
+            "verdict": "generalizing"|"memorizing"|"mixed"|"additive"|"unknown"|"error",
             "healthy": bool,
+            "details": [{pair, extra_ratio, union_coverage, n_a, n_b, n_c,
+                         n_extra, n_inter}],
         }
     """
     try:
-        # 副本：禁用 Hebbian（探针零污染）
+        # 副本按生产实例的真实类型构造（见 _make_copy）：
+        # 生产用 SNNVectorized 时，探针必须测向量化路径的注入语义。
         copy_net = region.snn.to_dict()
-        from services.brain.snn import SNN
-        copy = SNN.from_dict(copy_net)
+        copy = _make_copy(region.snn, copy_net)
         copy.enable_hebbian = False
         # 概念槽（语义概念名 → nid）
         slots = {}
@@ -330,6 +360,10 @@ def generalization_health(region: Any,
 
         # 选未共现对：优先语义上确实未共现的概念组合
         # （基础语义概念 × 查询/领域概念——这些在训练历史中从未同现）
+        # fallback_ids = True 表示拿不到语义映射，只能用「相邻神经元 id 对」兜底：
+        # 那只是同一片概念槽里两个任意槽，不是语义概念组合，测不出记忆 vs 泛化。
+        # 这种测量此前会静默报 generalizing（假阳性），必须显式标 unknown。
+        fallback_ids = False
         if test_pairs is None:
             # 显式候选：基础概念 × 查询概念（memory 记录从未共现）
             semantic_pairs = [
@@ -346,6 +380,7 @@ def generalization_health(region: Any,
                 names = [c for c in slots if isinstance(c, str)]
                 test_pairs = [(names[i], names[i + 1])
                               for i in range(min(5, len(names) - 1))]
+                fallback_ids = True
 
         memorized = 0
         generalizable = 0
@@ -357,12 +392,12 @@ def generalization_health(region: Any,
             # 可组合性判据（非确定性——网络无随机性，确定性恒成立）
             # 泛化：combo 响应 ≈ 成分响应之并（叠加）
             # 记忆表：combo 出现大量成分外新输出（背了新答案）
-            fresh_a = SNN.from_dict(copy_net); fresh_a.enable_hebbian = False
-            fresh_b = SNN.from_dict(copy_net); fresh_b.enable_hebbian = False
-            fresh_c = SNN.from_dict(copy_net); fresh_c.enable_hebbian = False
-            resp_a = _probe_combo(fresh_a, nid1, nid1)
-            resp_b = _probe_combo(fresh_b, nid2, nid2)
-            resp_c = _probe_combo(fresh_c, nid1, nid2)
+            fresh_a = _make_copy(region.snn, copy_net); fresh_a.enable_hebbian = False
+            fresh_b = _make_copy(region.snn, copy_net); fresh_b.enable_hebbian = False
+            fresh_c = _make_copy(region.snn, copy_net); fresh_c.enable_hebbian = False
+            resp_a = _probe_combo(fresh_a, nid1, nid1, strength=strength)
+            resp_b = _probe_combo(fresh_b, nid2, nid2, strength=strength)
+            resp_c = _probe_combo(fresh_c, nid1, nid2, strength=strength)
             union = resp_a | resp_b
             extra = resp_c - union
             inter = resp_c & union
@@ -370,8 +405,11 @@ def generalization_health(region: Any,
             r_extra = len(extra) / max(1, len(resp_c))
             r_union = len(inter) / max(1, len(union))
             details.append({"pair": [c1, c2], "extra_ratio": round(r_extra, 3),
-                            "union_coverage": round(r_union, 3)})
-            if r_extra > 0.35:
+                            "union_coverage": round(r_union, 3),
+                            "n_a": len(resp_a), "n_b": len(resp_b),
+                            "n_c": len(resp_c),
+                            "n_extra": len(extra), "n_inter": len(inter)})
+            if r_extra > extra_ratio_threshold:
                 memorized += 1  # 大量新输出 = 记忆表
             elif not union or r_union < 0.5:
                 # 无成分响应或不覆盖，不计入（无判据）
@@ -379,9 +417,34 @@ def generalization_health(region: Any,
             else:
                 generalizable += 1
 
+        # 语义映射缺失：兜底 id 对的读数不构成记忆/泛化判据 → unknown
         total = max(1, memorized + generalizable)
         ratio = memorized / total
-        if ratio >= 0.6:
+        # ── 可加 vs 可组合的区分（2026-12-25 修）──
+        # 旧判据只看 r_extra > threshold：一个**完美的线性叠加器**永远
+        # r_extra == 0、r_union == 1.0，于是全部落进 generalizable，
+        # verdict 恒 "generalizing"。但「组合响应 == 成分响应之并」正是
+        # **没有**组合能力（只是加权求和）的定义，恰恰应该判 fail。
+        # 实测：生产网络 5 对 total_extra=1 / mean_ratio=0.003，
+        # 扩到 200 个随机概念对 total_extra=0，旧判据仍报 generalizing。
+        # 现补两条：
+        #   1) additive_only：有 union 覆盖但几乎无 extra（组合=并集）→ 记
+        #      为「纯可加」，单独计数，不当作泛化证据；
+        #   2) verdict 增加 "additive" —— 这是比 memorizing 更根本的失败：
+        #      记忆表至少还"记住"了，可加器根本没做组合。
+        additive_only = 0
+        for d in details:
+            if (d["n_c"] > 0 and d["n_extra"] <= _ADDITIVE_EXTRA_MAX
+                    and d["union_coverage"] >= _ADDITIVE_UNION_MIN):
+                additive_only += 1
+        additive_ratio = additive_only / max(1, len(details))
+
+        if fallback_ids and details:
+            verdict = "unknown"
+        elif additive_ratio >= _ADDITIVE_RATIO_FAIL and len(details) >= 3:
+            # 绝大多数组合都是"成分之并" → 网络只会相加，不会组合
+            verdict = "additive"
+        elif ratio >= 0.6:
             verdict = "memorizing"
         elif ratio >= 0.3:
             verdict = "mixed"
@@ -392,31 +455,75 @@ def generalization_health(region: Any,
             "memorized_pairs": memorized,
             "generalizable_pairs": generalizable,
             "memorized_ratio": round(ratio, 4),
+            "additive_only_pairs": additive_only,
+            "additive_ratio": round(additive_ratio, 4),
             "verdict": verdict,
             "details": details,
-            "healthy": ratio < 0.5,
+            # additive 不是健康态：能相加不等于能组合
+            "healthy": ratio < 0.5 and verdict != "additive",
         }
-    except Exception:
+    except Exception as e:
+        # 探针崩溃不能报成健康——旧版返回 healthy=True，把「探针坏了」
+        # 显示成「一切正常」，是最危险的失败模式。
         return {
             "pairs_tested": 0,
             "memorized_pairs": 0,
             "generalizable_pairs": 0,
             "memorized_ratio": 0.0,
-            "verdict": "unknown",
-            "healthy": True,
+            "verdict": "error",
+            "error": str(e),
+            "details": [],
+            "healthy": False,
         }
 
 
-def _probe_combo(snn: Any, nid1: int, nid2: int, steps: int = 4) -> Set[int]:
-    """在副本上测概念对组合响应（差分，剔除历史残留）。"""
-    from services.brain.snn import SNN
-    OUT_MIN = 32
-    b = {n.id: n.fire_count for n in snn.neurons}
-    for _ in range(steps):
-        for nid in (nid1, nid2):
-            if nid < len(snn.neurons):
-                snn.neurons[nid].membrane = 1.0
-                snn.neurons[nid].is_firing = True
+def _probe_combo(snn: Any, nid1: int, nid2: int, steps: int = 4,
+                 strength: float = 1.0) -> Set[int]:
+    """在副本上测概念对组合响应（差分，剔除历史残留）。
+
+    注入必须走 SNN 的注入 API（inject_input / inject_weighted），不能直写
+    ``neurons[nid].membrane``：
+
+    - ``SNNVectorized``（生产 ``BRAIN_SNN_MODE=vectorized`` 走它）把膜电位缓存在
+      numpy 数组 ``_mem`` 里，``step()`` 只读数组。直写对象属性不置
+      ``_needs_sync`` → 数组不重同步 → 注入整帧丢失（docs/methodology_inject_bug.md
+      记录的同一个 bug；step_with_learning 的 input_neurons 路径已由 fed18d1 修复）。
+    - 即使不丢失（纯 SNN / 新建副本首帧），直写也绕过了 gain 与阈值语义，
+      且复用一个已 step 过的实例时第二次起 ``_needs_sync=False`` → 响应恒空。
+
+    另外先 ``reset()`` 再注入：副本若沿用生产实例的 ``fire_count``/残留膜电位，
+    差分基线会被历史放电污染（"剔除历史残留"这个注释原先并不成立）。
+
+    Args:
+        snn: SNN 副本（调用方保证是副本，不得是生产单例）。
+        nid1: 成分 1 的神经元 id；与 nid2 相同时表示单成分探针。
+        nid2: 成分 2 的神经元 id。
+        steps: 注入步数（每步重复注入 = 持续刺激）。
+        strength: 每步注入强度（档位槽语义：累加到膜电位，阈值默认 1.0）。
+
+    Returns:
+        本探针窗口内新增放电的 id>=32 神经元集合（输出层 + 隐藏层出口）。
+    """
+    n = len(getattr(snn, "neurons", []) or [])
+    targets = [nid for nid in dict.fromkeys((nid1, nid2))
+               if isinstance(nid, int) and 0 <= nid < n]
+    # 清状态：副本可能继承生产实例的 fire_count / 膜电位 / 待传播事件
+    snn.reset()
+    baseline = {n_.id: n_.fire_count for n_ in snn.neurons}
+    for _ in range(max(1, steps)):
+        if targets:
+            # inject_input：增益中性（只累加膜电位，不动传播增益 gain）——
+            # 线性可组合性要求「1 个成分 = 1 份刺激」，若走 inject_weighted
+            # 会顺带把 gain 抬到 1+0.55·s（snn.py:568），单成分就能单独顶开
+            # 阈值 1.5 的 AND 门，组合响应不再是成分的叠加。
+            # SNNVectorized 覆写了 inject_input（snn_vectorized.py:116）→ 置 _needs_sync。
+            inject = getattr(snn, "inject_input", None)
+            if callable(inject):
+                for nid in targets:
+                    inject(nid, float(strength))
+            else:  # 兜底：任何实现了 inject_weighted 的变体
+                snn.inject_weighted({nid: float(strength) for nid in targets})
         snn.step()
-    return {n.id for n in snn.neurons
-            if n.id >= OUT_MIN and n.fire_count - b.get(n.id, 0) > 0}
+    return {n_.id for n_ in snn.neurons
+            if n_.id >= _OUTPUT_NEURON_MIN
+            and n_.fire_count - baseline.get(n_.id, 0) > 0}

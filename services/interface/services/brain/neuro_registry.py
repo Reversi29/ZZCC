@@ -182,6 +182,9 @@ class OutputRegistry:
         self._action_to_neuron: Dict[str, int] = {}
         self._neuron_to_action: Dict[int, str] = {}
         self._next_slot = _NEW_OUTPUT_START
+        # 槽耗尽后的新 ID 起点（region 在推理时设为当前 num_neurons）。
+        # 0 = 未设置，register() 会退化到 _MAX_OUTPUT_SLOTS（P2，2026-12-26）。
+        self._output_floor = 0
         self._load()
 
     def _load(self):
@@ -222,15 +225,36 @@ class OutputRegistry:
             logger.warning(f"neuro_registry: output save failed ({e})")
 
     def register(self, action: str) -> int:
-        """注册决策动作，返回其输出神经元 ID。"""
+        """注册决策动作，返回其输出神经元 ID。
+
+        2026-12-26 P2：槽耗尽时不再 fallback 到业务决策区。
+        旧行为 `return 32 + _stable_hash(action, 6)` 把新动作映射到
+        32-37（auto_approve/reject/escalate/flag/no_action/chat 六个
+        业务决策神经元），_ensure_dynamic_output_neuron 会把它们的类型
+        改成 OUTPUT、阈值改成 1.0 → 业务决策被正面污染。
+
+        新行为：从 `_output_floor`（由 region 传入当前 num_neurons，
+        默认为 _MAX_OUTPUT_SLOTS 之后的空洞起点）起分配新 ID，注册表
+        自增，不再受 _MAX_OUTPUT_SLOTS 卡死。32-37 永不被改写。
+        """
         action = (action or "").lower()
         if action in self._action_to_neuron:
             return self._action_to_neuron[action]
 
         if self._next_slot >= _MAX_OUTPUT_SLOTS:
-            logger.warning(f"neuro_registry: output slots exhausted ({_MAX_OUTPUT_SLOTS})")
-            # 回退到固定输出槽（罕见，保底）——用稳定哈希，重启后映射不变
-            return 32 + _stable_hash(action, 6)
+            # 越过槽上限：跳到 _output_floor 之上（region 会把它设成
+            # 当前 num_neurons，保证不与已有神经元冲突）
+            floor = max(_MAX_OUTPUT_SLOTS, int(getattr(self, "_output_floor", 0) or 0))
+            if self._next_slot < floor:
+                logger.info(
+                    "neuro_registry: output slots exhausted (%d) → "
+                    "relocate to %d (business decision zone 32-37 protected)",
+                    _MAX_OUTPUT_SLOTS, floor)
+                self._next_slot = floor
+            # 跳过已被占用的 nid（防御：floor 可能与已注册动作重合）
+            used = set(self._neuron_to_action.keys())
+            while self._next_slot in used:
+                self._next_slot += 1
 
         nid = self._next_slot
         self._next_slot += 1

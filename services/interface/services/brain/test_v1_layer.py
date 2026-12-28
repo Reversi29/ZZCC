@@ -46,8 +46,9 @@ class TestV1DefaultOff:
         os.environ.pop("BRAIN_V1_LAYER", None)
         r = SNNRegion(save_path="/tmp/test_v1_off2.json")
         assert r._v1_initialized is False
-        # V1 起点未创建（num_neurons 不含 V1）
-        assert r.snn.num_neurons < _V1_BASE
+        # V1 起点未创建（V1 区没有任何连接；2026-12-26 plan 区迁到 22234 后
+        # num_neurons 不再 < _V1_BASE，改查 V1 起点是否有出边）
+        assert not r.snn.out_edges.get(_V1_BASE)
 
 
 class TestV1Enabled:

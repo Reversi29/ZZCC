@@ -1,0 +1,224 @@
+"""services/brain/id_zones.py — 全仓神经元 ID 领地声明（唯一事实来源）
+
+## 为什么需要这个模块
+
+ZZCC 的 SNN 网络有 40 多个模块，每个模块自己声明 `_XXX_BASE` 常量并用
+`max_id+1` 或固定 BASE 分配 nid。**全仓没有统一的 ID 分配器**，于是同一段
+nid 被两个模块各认领一次，症状极隐蔽：
+
+    2026-12-26 实测：`etymology_channel._SHU_TYPE_BASE = 240` 与
+    `math_trainer.CONCEPT_NID` 的 240-245 完全重叠。字「几」被判六书
+    「象形」→ 槽 241，而 241 就是 `math_sqrt` 概念槽 → 字源通道把 241
+    直接注入 input_neurons → **任何含「几」的算式都误放电 math_sqrt**
+    （「3加5等于几」恒判 sqrt）。表面看是「概念乱放电」，根因是 ID 撞车。
+
+同类撞车还有：concept_slots 的 12 个槽（490-500 spatial_bin_* + 501
+motion_low）与 etymology_struct（490-721）重叠。
+
+## 本模块的定位
+
+**不是迁移工具**——迁移一个已连接的 nid 要重写它全部的入边/出边（实测
+etymology 232 个 nid 涉及 2456 条边），风险远大于收益。
+
+本模块做三件事：
+
+1. **声明**：把每个模块的领地写在一处（`ZONES`），单一事实来源。
+2. **检测**：`find_conflicts()` 扫描所有已注册 nid，找出被两个模块同时
+   认领的 ID，启动期告警（`audit_on_startup()`）。
+3. **保留新区**：`next_free_block()` 给出一个空闲 nid 块，新模块从这里
+   分配，不再往概念区里塞。
+
+哲学：ID 是**命名空间**，不是「哪个模块先创建谁就拥有」。命名空间必须
+显式声明、可检测、可审计；隐式 `max_id+1` 分配是缺陷来源。
+
+## 用法
+
+    from services.brain import id_zones
+    id_zones.audit_on_startup()          # 启动时调一次（只打日志，不抛异常）
+    conflicts = id_zones.find_conflicts()  # 程序里查冲突
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+from typing import Dict, Iterable, List, Optional, Tuple
+
+logger = logging.getLogger(__name__)
+
+# ── 领地声明 ────────────────────────────────────────────────
+# 每项：zone 名 → (lo, hi, 说明)。**左闭右开 [lo, hi)**。
+# 只收录「按 ID 区间认领」的模块；用表查映射的（如 semantic_domain 的
+# struct_to_domain）不是区间声明，不在此列。
+ZONES: Dict[str, Tuple[int, int, str]] = {
+    # 核心决策区（不可被任何模块复用）
+    "core.decision":     (0,    200,   "决策槽/输入类型/动作槽 0-199，核心区"),
+    # 概念区（220-540，含概念中继 230-550）
+    "concept.slot":      (220,  540,   "概念输入槽（_CONCEPT_START）"),
+    "concept.relay":     (230,  550,   "概念中继（_CONCEPT_RELAY_START）"),
+    # 学到的结构区
+    "learn.region":      (2000, 5000,  "learning 区"),
+    # 视觉 V1 / V2
+    "v1.region":         (5000, 6000,  "V1 感知层"),
+    "v2.concept":        (6000, 6050,  "V2 概念区"),
+    "v2.free":           (6052, 7000,  "V2 自由区"),
+    # 输出区（7000+，无界——这是 P1 修过的增殖源）
+    "output.region":     (7000, 1000000, "输出区"),
+    # 字源通道
+    "etymology.input":   (240,  250,   "字源输入槽（_ETYMOLOGY_INPUT_BASE）"),
+    "etymology.shu":     (240,  246,   "六书类型固定槽（_SHU_TYPE_BASE）"),
+    "etymology.oracle":  (246,  247,   "甲骨文差异标记（_ORACLE_MARKER_NID）"),
+    "etymology.dynamic": (250,  732,   "动态部首/声符（_DYNAMIC_STRUCT_BASE）"),
+    "etymology.relay":   (250,  258,   "字源中继（_ETYMOLOGY_RELAY_BASE）"),
+    # 音素通道
+    "phoneme.input":     (1000, 1060,  "音素输入（_PHONEME_INPUT_BASE）"),
+    "phoneme.fixed":     (1060, 1070,  "音素固定槽"),
+    "phoneme.relay":     (1070, 1080,  "音素中继"),
+    "phoneme.timbre":    (1080, 1088,  "音色"),
+    "phoneme.f0":        (1088, 1092,  "基频轨迹"),
+    "phoneme.pause":     (1092, 1100,  "停顿"),
+    # 数学感知（2026-12-26 接入）
+    "math.perception":   (24000, 24026, "数学感知槽（MATH_BASE..SLOT_END）"),
+    # 其他
+    "semantic.domain":   (260,  280,   "语义域神经元（_DOMAIN_NEURON_BASE）"),
+    "plan.attractor":    (22234, 22270, "规划吸引子（_PLAN_BASE，2026-12-26 从 240 迁出）"),
+    "bitcode.pool":      (600,  620,   "bitcode 池（BIT_POOL_START）"),
+}
+
+# 冲突白名单：某些「重叠」是设计上有意的（中继和输入槽共用起点是
+# 不同层级的映射，不是撞车）。键是 frozenset(zone_a, zone_b)。
+_ALLOWED_OVERLAP: frozenset = frozenset()
+
+
+def _overlap(a: Tuple[int, int, str], b: Tuple[int, int, str]) -> Optional[Tuple[int, int]]:
+    """两个 [lo, hi) 区间的交集，空则 None。"""
+    lo = max(a[0], b[0])
+    hi = min(a[1], b[1])
+    return (lo, hi) if lo < hi else None
+
+
+def static_conflicts() -> List[Dict[str, object]]:
+    """声明层冲突：两个 zone 的区间本身重叠。
+
+    注意：**不是所有重叠都是 bug**——`concept.slot`(220-540) 与
+    `etymology.input`(240-250) 重叠是真实撞车；而 `concept.relay`(230-550)
+    与 `etymology.relay`(250-258) 也是真实撞车。这里只报告，不自动修。
+    """
+    out: List[Dict[str, object]] = []
+    names = list(ZONES.keys())
+    for i in range(len(names)):
+        for j in range(i + 1, len(names)):
+            a, b = names[i], names[j]
+            if frozenset((a, b)) in _ALLOWED_OVERLAP:
+                continue
+            ov = _overlap(ZONES[a], ZONES[b])
+            if ov:
+                out.append({
+                    "a": a, "b": b, "range": ov,
+                    "size": ov[1] - ov[0],
+                    "desc_a": ZONES[a][2], "desc_b": ZONES[b][2],
+                })
+    out.sort(key=lambda d: -int(d["size"]))  # type: ignore[arg-type]
+    return out
+
+
+def find_conflicts(registry_path: Optional[str] = None) -> List[Dict[str, object]]:
+    """实际注册层冲突：同一 nid 被两个「注册表」同时认领。
+
+    读 `neuro_registry.json`（concept_slots/output_actions/input_types）与
+    `etymology_channel.json`（struct_nid）、`phoneme_channel.json`
+    （struct_nid），两两求交。
+
+    返回 [{nid, claims: [表名, ...]}]，只报真实撞车。
+    """
+    import json
+
+    config_dir = os.environ.get("BRAIN_CONFIG_DIR", "/app/config_data")
+
+    def _load(name: str) -> Dict[str, int]:
+        p = os.path.join(config_dir, name)
+        if not os.path.exists(p):
+            return {}
+        try:
+            with open(p, "r", encoding="utf-8") as f:
+                d = json.load(f)
+        except Exception:
+            return {}
+        out: Dict[str, int] = {}
+        for key in ("concept_slots", "output_actions", "input_types", "struct_nid"):
+            v = d.get(key)
+            if isinstance(v, dict):
+                for k, nid in v.items():
+                    if isinstance(nid, int):
+                        out[f"{name}:{key}:{k}"] = nid
+        return out
+
+    claims_by_nid: Dict[int, List[str]] = {}
+    for fname in ("neuro_registry.json", "etymology_channel.json",
+                  "phoneme_channel.json"):
+        for claim, nid in _load(fname).items():
+            claims_by_nid.setdefault(nid, []).append(claim)
+
+    conflicts: List[Dict[str, object]] = []
+    for nid, claims in sorted(claims_by_nid.items()):
+        if len(claims) > 1:
+            conflicts.append({"nid": nid, "claims": sorted(claims)})
+    return conflicts
+
+
+def zone_of(nid: int) -> Optional[str]:
+    """nid 落在哪个声明区（多区重叠时返回第一个匹配）。"""
+    for name, (lo, hi, _desc) in ZONES.items():
+        if lo <= nid < hi:
+            return name
+    return None
+
+
+def zone_claims(lo: int, hi: int) -> List[str]:
+    """与 [lo, hi) 有交集的全部声明区名。"""
+    out = []
+    for name, (zlo, zhi, _desc) in ZONES.items():
+        if max(lo, zlo) < min(hi, zhi):
+            out.append(name)
+    return out
+
+
+def next_free_block(start: int, size: int,
+                    used: Optional[Iterable[int]] = None) -> int:
+    """从 start 起找一个连续 size 个空闲 nid 的块。
+
+    用于**新模块**分配，避免再往概念区里塞。used 是已知占用的 nid 集合
+    （传 snn.neurons 的 keys 或 registry 的全部 value）。
+    """
+    used_set = set(used or ())
+    nid = start
+    run = 0
+    while True:
+        if nid in used_set:
+            run = 0
+        else:
+            run += 1
+            if run >= size:
+                return nid - run + 1
+        nid += 1
+        if nid > start + 1_000_000:  # 防御：不可能有这么大的空洞
+            raise RuntimeError(f"next_free_block: no free block of {size} from {start}")
+
+
+def audit_on_startup() -> int:
+    """启动期审计：声明层 + 注册层冲突，打日志。返回注册层冲突数。
+
+    只打日志不抛异常——生产上不能因为 ID 审计把服务启动搞挂。调用方拿
+    返回值自行决定是否告警升级。
+    """
+    reg = find_conflicts()
+    if reg:
+        logger.warning(
+            "id_zones: %d 个 nid 被多个注册表同时认领（ID 冲突）: %s",
+            len(reg),
+            ", ".join(f"{c['nid']}←{c['claims']}" for c in reg[:10]),
+        )
+    st = static_conflicts()
+    if st:
+        logger.info("id_zones: %d 处声明层区间重叠（可能是有意的层级复用）", len(st))
+    return len(reg)

@@ -6,6 +6,8 @@
 3. 注入放电后能算出非零临界性 + EI
 4. emergence_health 组合评分在 [0,1]
 5. 脑区粗粒化：核心区/兴奋体/输出区被识别
+6. 持久雪崩日志随 to_dict/from_dict 落盘：冷启动后 compute_criticality
+   能拿到真实雪崩样本（不再是结构性中性 0.5），且旧存档无该键不抛
 """
 import numpy as np
 import pytest
@@ -239,3 +241,131 @@ class TestEmergenceHealth:
         assert 0.0 <= h["emergence_score"] <= 1.0
         assert h["verdict"] in ("emerging", "suppressed", "developing", "marginal")
         assert isinstance(h["healthy"], bool)
+
+
+class TestSustainedLogPersistence:
+    """持久雪崩日志落盘：冷启动可读到真实雪崩样本。
+
+    背景：_sustained_fire_log 原先只在进程内累积、从不持久化，冷启动
+    （探针只读加载 data/snn_network_baseline.json）时恒为空 →
+    compute_criticality 返回 {"error": "no fire history", score: 0.5}，
+    把 emergence 总分里临界性那一半权重结构性写死成 0.5。
+    """
+
+    @staticmethod
+    def _fired_net(neurons=40, reps=12, steps=12):
+        """造一个跑出真实放电日志的小网络（含跨 10 步以上的连续雪崩）。"""
+        from services.brain.snn import SNN
+        net = SNN(num_neurons=neurons)
+        for i in range(8):
+            net.connect(i, 20 + i, weight=1.5, step=1)
+        for _ in range(reps):
+            net.reset_learning_state()
+            for i in range(8):
+                net.neurons[i].membrane += 2.0
+            for _ in range(steps):
+                net.step()
+        return net
+
+    def test_to_dict_encodes_flat_ints(self):
+        """to_dict 输出扁平整数数组 [t0,n0,t1,n1,...]（紧凑编码）。"""
+        net = self._fired_net()
+        assert len(net._sustained_fire_log) > 0, "前置：网络应已放电"
+        flat = net.to_dict()["sustained_fire_log"]
+        assert isinstance(flat, list) and flat, "日志应被序列化进 to_dict"
+        assert all(isinstance(x, int) for x in flat), "扁平数组元素必须是 int"
+        assert len(flat) % 2 == 0
+        assert len(flat) // 2 == len(net._sustained_fire_log)
+
+    def test_from_dict_restores_tuples(self):
+        """from_dict 恢复成 (t, nid) 元组列表，顺序与内容一致。"""
+        from services.brain.snn import SNN
+        net = self._fired_net()
+        restored = SNN.from_dict(net.to_dict())
+        assert restored._sustained_fire_log == net._sustained_fire_log
+        assert all(isinstance(ev, tuple) and len(ev) == 2
+                   for ev in restored._sustained_fire_log)
+
+    def test_backward_compat_missing_key(self):
+        """旧存档（无 sustained_fire_log 键）→ 默认空列表，不抛。"""
+        from services.brain.snn import SNN
+        net = self._fired_net()
+        legacy = net.to_dict()
+        legacy.pop("sustained_fire_log")
+        restored = SNN.from_dict(legacy)  # 不得抛
+        assert restored._sustained_fire_log == []
+
+    def test_backward_compat_null_and_garbage(self):
+        """键为 None / 脏数据 → 降级为空或跳过坏条目，不抛。"""
+        from services.brain.snn import SNN
+        base = SNN(num_neurons=8).to_dict()
+
+        d = dict(base); d["sustained_fire_log"] = None
+        assert SNN.from_dict(d)._sustained_fire_log == []
+
+        d = dict(base); d["sustained_fire_log"] = ["x", "y", 1]
+        assert SNN.from_dict(d)._sustained_fire_log == []
+
+        d = dict(base); d["sustained_fire_log"] = [3, 7, "bad", 9]
+        assert SNN.from_dict(d)._sustained_fire_log == [(3, 7)]
+
+        # 旧形态 [[t,n],...] 也认（手工导出的存档）
+        d = dict(base); d["sustained_fire_log"] = [[1, 2], [3, 4]]
+        assert SNN.from_dict(d)._sustained_fire_log == [(1, 2), (3, 4)]
+
+    def test_persist_truncates_to_max(self):
+        """内存满 50000 条 → 落盘只留尾部 SUSTAINED_LOG_PERSIST_MAX 条。"""
+        from services.brain.snn import SNN
+        net = SNN(num_neurons=8)
+        cap = SNN.SUSTAINED_LOG_CAP
+        net._sustained_fire_log = [(i, i % 7) for i in range(cap)]
+        flat = net.to_dict()["sustained_fire_log"]
+        assert len(flat) // 2 == SNN.SUSTAINED_LOG_PERSIST_MAX
+        # 保留的是尾部（最近的样本），不是头部
+        assert (flat[0], flat[1]) == net._sustained_fire_log[-SNN.SUSTAINED_LOG_PERSIST_MAX]
+
+    def test_reset_learning_state_keeps_log(self):
+        """reset_learning_state 清 _fire_history，但持久日志必须保留。"""
+        net = self._fired_net()
+        n_before = len(net._sustained_fire_log)
+        assert n_before > 0
+        net.reset_learning_state()
+        assert len(net._fire_history) == 0, "前置：_fire_history 被清"
+        assert len(net._sustained_fire_log) == n_before
+
+    def test_cold_start_criticality_uses_persisted_log(self, tmp_path):
+        """端到端：落盘 → 新对象冷启动加载 → 探针算出真实雪崩（非 0.5 中性）。"""
+        from services.brain.snn import SNN
+        net = self._fired_net(reps=20)
+        path = str(tmp_path / "snn_firelog.json")
+        assert net.save(path) is True
+
+        # 冷启动：全新对象、_fire_history 空，只有落盘的持久日志
+        cold = SNN.load(path)
+        assert cold is not None
+        assert len(cold._fire_history) == 0, "前置：冷启动 _fire_history 为空"
+        assert len(cold._sustained_fire_log) > 0, "冷启动应能读回落盘的日志"
+
+        class _Region:
+            snn = cold
+
+        crit = compute_criticality(_Region())
+        assert "error" not in crit, f"冷启动不应再降级：{crit}"
+        assert crit["n_avalanches"] >= 1
+        assert crit["reliable"] is True
+        assert crit["criticality_score"] != 0.5
+        assert crit["zone_profile"], "应给出雪崩主区分布"
+
+    def test_probe_tolerates_malformed_log_entries(self):
+        """探针读持久日志时跳过脏条目，不整体抛（抛会让评分掉成 0.0）。"""
+        class FakeSNN:
+            neurons = []
+            _sustained_fire_log = [(0, 0), (1, 1), "junk", (2, 2), (10, 3), (11, 4)]
+            _fire_history = {}
+
+        class FakeRegion:
+            snn = FakeSNN()
+
+        crit = compute_criticality(FakeRegion())
+        assert "error" not in crit
+        assert crit["n_avalanches"] >= 1

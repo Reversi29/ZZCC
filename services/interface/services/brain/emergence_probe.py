@@ -97,12 +97,22 @@ def compute_criticality(region: Any, max_steps: int = 200) -> Dict[str, Any]:
         return {"error": "no snn", "criticality_score": 0.0}
 
     # 收集所有放电事件 (time, neuron_id)
-    # 优先持久日志 _sustained_fire_log（不随 reset 清、跨推理累积），
+    # 优先持久日志 _sustained_fire_log（不随 reset 清、跨推理累积，且已随
+    # to_dict/from_dict 落盘 → 冷启动即可拿到真实雪崩样本，不再结构性写死 0.5），
     # 回退 _fire_history（短窗口，旧路径）。
     sustained = getattr(snn, "_sustained_fire_log", None)
     if sustained:
-        events = [(int(t), int(n)) for t, n in sustained
-                  if isinstance(t, (int, float)) and isinstance(n, (int, float))]
+        events = []
+        for ev in sustained:
+            # 防御：持久日志可能来自旧存档/手工导出（[[t,n],...]）或脏条目，
+            # 单条坏数据跳过即可，绝不让探针整体抛错（抛错会让 emergence_score
+            # 掉成 0.0，比降级到中性 0.5 更失真）。
+            try:
+                t, n = ev
+            except (TypeError, ValueError):
+                continue
+            if isinstance(t, (int, float)) and isinstance(n, (int, float)):
+                events.append((int(t), int(n)))
     else:
         fire_history = getattr(snn, "_fire_history", {}) or {}
         events = []  # (t, nid)

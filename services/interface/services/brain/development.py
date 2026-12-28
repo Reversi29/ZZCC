@@ -38,6 +38,7 @@ import logging
 import math
 import os
 import random
+import time
 from collections import defaultdict
 from typing import Dict, List, Optional, Set, Tuple
 
@@ -170,6 +171,48 @@ _HW_MIN_MAX_PROLIFERATE = 40          # 下限（核心不动，但动态区至�
 _HW_DETECT_MIN_INTERVAL = 60.0        # 硬件探测最小间隔（秒，防每 tick 重读 /proc）
 _HW_CPU_WEIGHT = 0.5                  # CPU 在算力预算中的权重
 _HW_MEM_WEIGHT = 0.5                 # 内存权重
+
+# ── 死抑制复用（2026-12-26，P1：给 output 区增殖加边界）────
+# 生产实测：42522 神经元里 output 区(7000+) 35522 个，其中抑制 3524 个，
+# 1968 个从未放电（fire_count==0）。但每个发育周期仍按 max_id+1 新建
+# 20 个抑制 → ID 落在 output 区 → output 区无界膨胀（2h +823）。
+# 根因不是"需要更多抑制"，是"死抑制从不被复用"：
+#   _refill_inhibitory / _fill_inhibition_gaps 都 `max_id + 1` 分配，
+#   从不看已有死抑制。于是每周期 +24 神经元，全是死抑制。
+# 修复：优先复用死抑制（复活），死抑制池耗尽才新建；且新建受
+# _INH_NEW_ID_CAP 限制，避免再次无界膨胀。
+_DEAD_INH_REUSE = True                # 死抑制复用开关（False 回到旧行为）
+_DEAD_INH_RECONNECT_BUDGET = 50       # 每周期重连死抑制的上限（防 O(N²) 卡死）
+_DEAD_INH_CACHE_TTL = 30.0            # 死抑制池缓存有效期（秒）
+_INH_NEW_ID_CAP = 200                 # 死抑制池空时，每周期新建抑制的上限
+
+# ── 死抑制修复的删边策略（2026-12-26）────────────────────────────
+# 旧行为：零放电抑制（fire_count==0）即使已有入边也先 disconnect 全部
+# 入边+出边，再由 _connect_inhibitory_outputs 重建。生产实测每次加载
+# SNNRegion 删 11568 条边（58841→58505）。
+#
+# 诊断结论（生产快照 42782 神经元 / 58841 边，2026-12-26）：
+#   - 1872 个死抑制全部有入边（in-degree 3~9），删边数 11568
+#     = 入边 5950 + 出边 5618。
+#   - 删后重建 11232 条，**与原边重合 0 条**（0.0%）：重建的 3 个源
+#     按 fire_count 重新挑选，与旧源不同。所以「删」不是清理冗余，
+#     是**替换**：旧通路被真正丢弃，网络拓扑单向改变。
+#   - 被删入边源 fire_count：max=643 mean=94，其中 2649 条源 fc>100、
+#     3042 条 11-100 → 96% 来自**有活动**的兴奋，不是死通路。
+#   - EWC 保护：被删边 `_ewc_importance` 命中 0 条，edge.ewc>=0.5 命中
+#     0 条（死抑制区在 7740+，EWC 表只覆盖 0-2000 区），故当时未违约；
+#     但函数本身**无 EWC 检查**，一旦高保护区出现死抑制就会违约。
+#   - 幂等性：同一网络第二次调用边数不变、边集不变（jaccard=1.0），
+#     因为重建后 in_edges 非空且 fire_count 仍为 0 → 第三次再删再建，
+#     结果收敛。所以**漂移是一次性的**，但每次「加载快照」都会重放一次。
+#
+# 修法：默认只加不删（BRAIN_DORMANT_INH_PRUNE=0）。保留旧入边，
+# 额外由 _connect_inhibitory_outputs 补边——connect 对已存在的 (src,tgt)
+# 是覆盖更新，所以不会产生重复边，且原有的非 -1.2/-0.3 权重边被保留。
+# 旧行为需显式 BRAIN_DORMANT_INH_PRUNE=1 开启。
+_DORMANT_INH_PRUNE = os.environ.get("BRAIN_DORMANT_INH_PRUNE", "0") == "1"
+# EWC 保护阈值：_ewc_importance / conn.ewc >= 此值的边永不被删
+_DORMANT_INH_EWC_GUARD = 0.5
 
 
 def detect_hardware() -> Dict:
@@ -463,6 +506,15 @@ class DevelopmentDriver:
         诊断证明 854/858 抑制扎堆尾部且 100% 零放电——入边来自尾部
         无活动兴奋，形成自我封闭孤岛。重连到高活动兴奋才能激活。
 
+        2026-12-26 修订：**默认只加不删**（`_DORMANT_INH_PRUNE` 默认 False）。
+        旧实现先 disconnect 全部入边+出边再重建，实测每次加载删 11568 条、
+        重建 11232 条、与原边重合 0 条——这不是「清理冗余」，是**单向替换**
+        已学到的通路（96% 的被删入边源有活动，fire_count 最高 643），
+        且让每次加载后的网络边集与文件不一致（离线测量不可复现）。
+        只加不删下 `connect` 对已存在的 (src,tgt) 是覆盖更新，不会产生重复边，
+        原有权重边（如 ±1.8 WTA）保留，抑制照样能拿到能激活的入边。
+        旧行为需显式 BRAIN_DORMANT_INH_PRUNE=1 开启。
+
         策略：每个无入边/零放电抑制，从高活动兴奋接侧抑制回路
         （入边 w=_INH_IN_WEIGHT 能激活，出边抑制下游）。
         幂等：已有入边且源有活动的不动；fire_count>0 的保留。
@@ -471,6 +523,8 @@ class DevelopmentDriver:
             修复的抑制神经元数
         """
         repaired = 0
+        # 开关可在运行期通过环境变量覆盖（测试用 monkeypatch 改模块常量亦可）
+        prune = _DORMANT_INH_PRUNE
         for x in list(self.snn.neurons):
             nt = getattr(x, "neuron_type", None)
             tv = nt.value if hasattr(nt, "value") else nt
@@ -483,10 +537,16 @@ class DevelopmentDriver:
             if self.snn.in_edges.get(x.id) and not is_dead:
                 continue  # 已有入边且历史放过电，非死抑制，保留
             # 先断开旧连接（若死抑制且已有入边，重连到高活动兴奋）
-            if is_dead and self.snn.in_edges.get(x.id):
+            # 只加不删模式（默认）跳过此段：保留旧边，由 _connect_inhibitory_outputs
+            # 叠加新边；connect 覆盖同名边，不产生重复。
+            if prune and is_dead and self.snn.in_edges.get(x.id):
                 for src in list(self.snn.in_edges[x.id].keys()):
+                    if self._edge_is_ewc_protected(src, x.id):
+                        continue  # EWC 高保护边永不被删
                     self.snn.disconnect(src, x.id)
                 for tgt in list(self.snn.out_edges.get(x.id, {}).keys()):
+                    if self._edge_is_ewc_protected(x.id, tgt):
+                        continue  # EWC 高保护边永不被删
                     self.snn.disconnect(x.id, tgt)
             # 修复：接侧抑制回路（含入边+出边），A2 活动度加权
             self._connect_inhibitory_outputs(x.id)
@@ -495,8 +555,20 @@ class DevelopmentDriver:
         if repaired:
             logger.info(
                 f"development: repaired {repaired} dormant inhibitory neurons "
-                f"(added inhibitory inputs for activation)")
+                f"(added inhibitory inputs for activation, prune={prune})")
         return repaired
+
+    def _edge_is_ewc_protected(self, src: int, tgt: int) -> bool:
+        """该边是否受 EWC 高保护（永不可删）。
+
+        双来源取最大：突触字段 `conn.ewc`（移植突触默认高值）与
+        外部 EWC 表 `_ewc_importance`（训练中累积的重要性）。
+        任一 >= _DORMANT_INH_EWC_GUARD 即视为受保护。
+        """
+        conn = self.snn.out_edges.get(src, {}).get(tgt)
+        edge_ewc = float(getattr(conn, "ewc", 0.0)) if conn is not None else 0.0
+        tbl_ewc = float(self.snn._ewc_importance.get((src, tgt), 0.0))
+        return max(edge_ewc, tbl_ewc) >= _DORMANT_INH_EWC_GUARD
 
     def _network_activity(self) -> float:
         """网络近期活动度（感知驱动，0~1）。
@@ -547,6 +619,10 @@ class DevelopmentDriver:
         新抑制神经元分配到扩展区之后的空闲 ID（不复用已用 ID，
         避免污染专用槽），并接抑制性出边连向附近兴奋神经元。
         返回实际补充的抑制神经元数。
+
+        2026-12-26 P1：改为**优先复用死抑制**（fire_count==0 的抑制
+        重新接回路），池空才新建。生产实测 output 区 1968 个死抑制
+        无人复用，而每周期仍新建 20 个 → 2h +823 无界膨胀。
         """
         activity = self._network_activity()
         # 双通道：结构欠抑制（保底）或 过兴奋（感知）才补
@@ -555,15 +631,25 @@ class DevelopmentDriver:
         if not structural_gap and not overexcited:
             return 0
         created = 0
+        new_created = 0
         # 从已有最大 ID 之后分配新 ID（避开专用槽与已用区）
         max_id = max((x.id for x in self.snn.neurons), default=0)
         for _ in range(budget):
-            nid = max_id + 1 + created
-            self.snn.add_neuron(nid, NeuronType.INHIBITORY, threshold=1.0,
-                                inh_subtype=self._pick_inh_subtype())
-            self.snn._recycled.discard(nid)
-            self._proliferated_ids.add(nid)
-            self._connect_inhibitory_outputs(nid)
+            # P1：优先复用死抑制（不新建神经元，不扩大 output 区）
+            nid, reused = self._next_inh_id(created_so_far=new_created)
+            if nid is None:
+                break
+            if reused:
+                connected = self._revive_dead_inh(nid)
+                if connected == 0:
+                    continue
+            else:
+                self.snn.add_neuron(nid, NeuronType.INHIBITORY, threshold=1.0,
+                                    inh_subtype=self._pick_inh_subtype())
+                self.snn._recycled.discard(nid)
+                self._proliferated_ids.add(nid)
+                self._connect_inhibitory_outputs(nid)
+                new_created += 1
             created += 1
             self._inh_debt = 0.0
             # 补了 1 个抑制后，若仍欠抑制（debt 重建需重算），
@@ -575,7 +661,8 @@ class DevelopmentDriver:
             self._set_stage("differentiated")
             logger.info(
                 f"development: refilled {created} inhibitory neurons "
-                f"(independent of proliferation quota)")
+                f"(reused {created - new_created} dead, new {new_created}, "
+                f"independent of proliferation quota)")
         return created
 
     def _fill_inhibition_gaps(self, target_ratio: Optional[int] = None) -> dict:
@@ -652,21 +739,32 @@ class DevelopmentDriver:
         # 生产输出区 448 抑制中 321 个零放电（72%）——从未放电的死抑制。
         # 它们不是没价值，是没入边驱动（或入边连的是死兴奋）。
         # 重新用 _pick_inh_targets 连到高活动兴奋，使其真正参与调控。
+        #
+        # 2026-12-26 P1：加预算上限。生产 2007 个死抑制全量重连一次要
+        # 157s（cProfile：_pick_inh_targets 2060 次 157s，每次 O(N) 扫
+        # 全部神经元），每周期必跑 → 发育周期被这一个循环卡死。
+        # 限 _DEAD_INH_RECONNECT_BUDGET，按注册时间轮转覆盖。
         dead_repaired = 0
-        for n in self.snn.neurons:
-            if (getattr(n.neuron_type, "value", None) == "inh"
-                    and n.fire_count == 0):
-                # 断开旧出边（若有），重连
-                old = list(self.snn.out_edges.get(n.id, {}).keys())
-                for tgt in old:
-                    self.snn.out_edges[n.id].pop(tgt, None)
-                self._connect_inhibitory_outputs(n.id)
-                dead_repaired += 1
+        _dead_cands = [
+            n for n in self.snn.neurons
+            if getattr(n.neuron_type, "value", None) == "inh"
+            and n.fire_count == 0
+        ]
+        _dead_cands.sort(
+            key=lambda n: getattr(self.snn, "_registered_at", {}).get(n.id, 0))
+        for n in _dead_cands[:_DEAD_INH_RECONNECT_BUDGET]:
+            # 断开旧出边（若有），重连
+            old = list(self.snn.out_edges.get(n.id, {}).keys())
+            for tgt in old:
+                self.snn.out_edges[n.id].pop(tgt, None)
+            self._connect_inhibitory_outputs(n.id)
+            dead_repaired += 1
         result["repaired"] = dead_repaired
+        result["dead_candidates"] = len(_dead_cands)
         if dead_repaired:
             logger.info(
-                f"development: repaired {dead_repaired} dead inhibitory "
-                f"neurons (reconnected to active excitatory)")
+                f"development: repaired {dead_repaired}/{len(_dead_cands)} "
+                f"dead inhibitory neurons (reconnected to active excitatory)")
 
         # ── 2. 分区补齐抑制 ──
         created_total = 0
@@ -683,20 +781,38 @@ class DevelopmentDriver:
                 continue
             # 本区补齐（新抑制分配在尾部，但连接限定到本区兴奋，
             # 保证抑制真正参与本区调控而非连到全局活动度最高处）
-            max_id = max((x.id for x in self.snn.neurons), default=0)
+            # 2026-12-26 P1：优先复用本区死抑制，池空才新建。
+            # 注意 enforce_cap=False：这里是「修缺口」，必须一次补齐
+            # （生产 body 区缺口可达 600 > _INH_NEW_ID_CAP=200）。
+            # 若在此截断，第二次调用仍有剩余缺口 → 幂等破坏
+            # （实测 test_idempotent_when_satisfied created=200）。
+            # 无界膨胀的防护不靠这个 cap，靠「先复用死抑制」
+            # （生产 2007 个死抑制，够补很久）。
             zone_created = 0
+            zone_new = 0
             for _ in range(deficit):
-                nid = max_id + 1 + zone_created
-                self.snn.add_neuron(nid, NeuronType.INHIBITORY, threshold=1.0,
-                                    inh_subtype=self._pick_inh_subtype())
-                self.snn._recycled.discard(nid)
-                self._proliferated_ids.add(nid)
-                self._connect_inhibitory_outputs(nid, zone=(lo, hi))
+                nid, reused = self._next_inh_id(created_so_far=zone_new,
+                                                zone=(lo, hi),
+                                                enforce_cap=False)
+                if nid is None:
+                    break
+                if reused:
+                    if self._revive_dead_inh(nid, zone=(lo, hi)) == 0:
+                        continue
+                else:
+                    self.snn.add_neuron(nid, NeuronType.INHIBITORY,
+                                        threshold=1.0,
+                                        inh_subtype=self._pick_inh_subtype())
+                    self.snn._recycled.discard(nid)
+                    self._proliferated_ids.add(nid)
+                    self._connect_inhibitory_outputs(nid, zone=(lo, hi))
+                    zone_new += 1
                 zone_created += 1
             created_total += zone_created
             result["zones"][zname] = {"exc": exc_z, "inh": inh_z,
                                       "deficit": deficit,
-                                      "created": zone_created}
+                                      "created": zone_created,
+                                      "reused": zone_created - zone_new}
         result["created"] = created_total
 
         # 重算全局 ratio（不改 _inh_debt——那是 _refill_inhibitory 的判据）
@@ -1054,6 +1170,118 @@ class DevelopmentDriver:
                                 step=params["step"]):
                 connected += 1
         return connected
+
+    # ── 死抑制复用（P1：给 output 区增殖加边界）─────────────────────
+    def _dead_inh_pool(self, zone: Optional[tuple] = None) -> List[int]:
+        """可复用的死抑制神经元 ID 列表（fire_count==0 的抑制）。
+
+        生产实测（2026-12-26）：42522 神经元里 2007 个抑制从未放电，
+        而每个发育周期仍新建 20 个抑制 → output 区(7000+) 无界膨胀
+        （2h +823，占全网 83.5%）。死抑制不是「没价值」，是「没入边
+        驱动或入边连了死兴奋」——`_fill_inhibition_gaps` 的重连逻辑
+        已经能救活它们，但重连每周期全量跑 2007 个要 157s。
+
+        修复思路：新建抑制前先看池里有没有现成的，有就复活（重连入出边）
+        而不是新建 ID。池结果带 TTL 缓存（全网扫描 O(N) 不便宜）。
+
+        Args:
+            zone: (lo, hi) 可选——只要此 ID 区间的死抑制（分区补齐用）。
+
+        Returns:
+            死抑制 ID 列表（已排序，供轮转复用）
+        """
+        if not _DEAD_INH_REUSE:
+            return []
+        now = time.time()
+        grace = getattr(self.snn, "homeostatic_recycle_grace", 100)
+        t_now = getattr(self.snn, "time", 0)
+        reg_at_map = getattr(self.snn, "_registered_at", {})
+        cache = getattr(self, "_dead_inh_cache", None)
+        if (cache is not None
+                and now - getattr(self, "_dead_inh_cache_ts", 0.0)
+                < _DEAD_INH_CACHE_TTL):
+            ids = cache
+        else:
+            ids = [
+                n.id for n in self.snn.neurons
+                if _type_val(n) == "inh"
+                and getattr(n, "fire_count", 0) == 0
+                # 核心区(0-39)绝不动：28-31 是核心抑制回路（默认网只有这 4 个
+                # 抑制，fire_count 也是 0，但它们承担业务侧抑制，不是死抑制）
+                and n.id >= _DEV_START
+                and n.id not in self.snn._recycled
+                # 考察期：刚复活/刚补的抑制不算死抑制（否则同一周期反复复用，
+                # 幂等被破坏——实测 test_idempotent_when_satisfied created=200）。
+                # 注意：reg_at 可能是 0（time 从 0 起），不能靠真值判断，
+                # 必须用 `in` 判断是否登记过（踩过：0 是 falsy → 保护失效）。
+                and not (n.id in reg_at_map
+                         and (t_now - reg_at_map[n.id]) < grace)
+            ]
+            self._dead_inh_cache = ids
+            self._dead_inh_cache_ts = now
+        # 排除本周期已复用的（防同一 ID 被复活两次）
+        used = getattr(self, "_dead_inh_used", set())
+        if zone is not None:
+            return [i for i in ids
+                    if i not in used and zone[0] <= i <= zone[1]]
+        return [i for i in ids if i not in used]
+
+    def _revive_dead_inh(self, inh_id: int,
+                         zone: Optional[tuple] = None) -> int:
+        """复活死抑制：重置膜电位、重新接侧抑制回路。
+
+        remove_neuron 只把 threshold 抬到 99999，类型仍是 INHIBITORY，
+        所以复活只需把阈值放回 1.0 并重连（不新建神经元）。
+
+        Returns:
+            接的边数（0 = 复活失败，调用方应跳过此 ID）
+        """
+        try:
+            n = self.snn.neurons[inh_id]
+            n.threshold = 1.0
+            n.membrane = 0.0
+            n.is_firing = False
+            n.fire_count = 0
+            self.snn._registered_at[inh_id] = self.snn.time
+        except Exception as exc:
+            logger.warning("development: revive inh %d failed: %s", inh_id, exc)
+            return 0
+        # 清掉旧边（可能连的是死兴奋），再按当前活动度重连
+        for tgt in list(self.snn.out_edges.get(inh_id, {}).keys()):
+            self.snn.out_edges[inh_id].pop(tgt, None)
+            self.snn.in_edges.get(tgt, {}).pop(inh_id, None)
+        for src in list(self.snn.in_edges.get(inh_id, {}).keys()):
+            self.snn.in_edges[inh_id].pop(src, None)
+            self.snn.out_edges.get(src, {}).pop(inh_id, None)
+        return self._connect_inhibitory_outputs(inh_id, zone=zone)
+
+    def _next_inh_id(self, created_so_far: int = 0,
+                     zone: Optional[tuple] = None,
+                     enforce_cap: bool = True) -> Tuple[Optional[int], bool]:
+        """取下一个抑制神经元 ID：优先复用死抑制，池空才新建。
+
+        zone 只影响**新建**的 ID 选择（分区补齐希望新 ID 落在本区附近）；
+        复用池**不按 zone 过滤**——生产死抑制全在 output 区(7891+)，
+        而 _fill_inhibition_gaps 的 zones 是 concept/body/v2，按 ID 过滤
+        会恒空 → 复用永不生效。功能归属由连接拓扑决定，不靠 ID
+        （见 _fill_inhibition_gaps 顶部注释），复活时用
+        _revive_dead_inh(nid, zone=...) 把边连到目标区即可。
+
+        Returns:
+            (nid, reused) —— reused=True 表示复用已有 ID（不新增神经元），
+            reused=False 表示需要 add_neuron 新建；nid=None 表示额度耗尽。
+        """
+        pool = self._dead_inh_pool()          # 不按 zone 过滤（见 docstring）
+        if pool:
+            nid = pool[0]
+            if not hasattr(self, "_dead_inh_used"):
+                self._dead_inh_used = set()
+            self._dead_inh_used.add(nid)
+            return nid, True
+        if enforce_cap and created_so_far >= _INH_NEW_ID_CAP:
+            return None, False
+        max_id = max((x.id for x in self.snn.neurons), default=0)
+        return max_id + 1 + created_so_far, False
 
     # ── Stage 1b: 丰度轴减侧——零度神经元回收 ──────────────────────
     def recycle_zero_neurons(self, time: int = 0,
@@ -1965,6 +2193,10 @@ class DevelopmentDriver:
         """
         # 硬件算力绑定（方案 B）：增殖前同步算力上限（护栏，防无度膨胀）
         self._sync_hw_cap(force=not bool(self._hw_cap))
+        # P1：每周期重置死抑制复用标记（上周期复活的 ID 本周期可再用，
+        # 但要先判断它是否仍死——重连后仍零放电的才进池）
+        self._dead_inh_used = set()
+        self._dead_inh_cache = None
         # 抑制补齐（ZZCC8）：分区欠抑制一次性补齐。生产分区失衡
         # （兴奋体 4800 兴奋 0 抑制、概念区 160 兴奋 0 抑制）是 _refill_inhibitory
         # 只按全局 ratio 且每次只补 1 个导致的。分区补齐 + 死抑制重连
