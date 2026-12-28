@@ -60,7 +60,7 @@ def load_snn(path: str):
             _t0 = _time.perf_counter()
             data = _netbin.read_bin(_bin_path, verify=True)
             _bad = int(data.pop("_bin_bad_records", 0) or 0)
-            _lg = logging.getLogger(__name__)
+            _lg = logging.getLogger("brain.snn")
             _lg.info("snn: loaded from bin %s (%d neurons / %d edges, %.0fms, bad=%d)",
                      _bin_path, len(data.get("neurons", [])), len(data.get("edges", [])),
                      (_time.perf_counter() - _t0) * 1000, _bad)
@@ -178,7 +178,7 @@ class SNNVectorized(SNN):
             self._edge_view = EdgeView(self)
             # 构建要遍历全部边（201k 条约 135ms），只在启动后首次推理发生；
             # 打一条日志便于在线上确认「没有被反复重建」。
-            logging.getLogger(__name__).info(
+            logging.getLogger("brain.snn").info(
                 "snn: edge view built (%d edges, %.0fms)",
                 len(self._edge_view.conns), (_t.perf_counter() - _t0) * 1000.0)
         return self._edge_view
