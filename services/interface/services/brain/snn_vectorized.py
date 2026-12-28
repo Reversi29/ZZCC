@@ -114,6 +114,9 @@ class SNNVectorized(SNN):
         self._prev_dirty = set()
         # 不立即构建缓存：create_default 在 __init__ 后才 add_neuron 填内容，
         # 需惰性构建（首次 _ensure_cache 时）。
+        # ── B1 边视图（BRAIN_SNN_RUNTIME=view 时启用）──
+        self._edge_view = None
+        self._view_dirty = False
 
     # ── 缓存 ────────────────────────────────────────────────
 
@@ -139,6 +142,60 @@ class SNNVectorized(SNN):
     def _ensure_cache(self):
         if not self._cache_valid:
             self._build_cache()
+
+    # ── B1：边视图（推理传播走 numpy 数组，学习/结构可塑仍走对象）──────
+
+    @staticmethod
+    def _runtime() -> str:
+        """推理传播实现：objects（默认，逐边 Python）/ view（numpy 边视图）。"""
+        return os.environ.get("BRAIN_SNN_RUNTIME", "objects").strip().lower()
+
+    def _drop_edge_view(self):
+        self._edge_view = None
+
+    def _edge_view_ready(self):
+        """返回可用边视图；不满足条件返回 None（回退对象路径）。
+
+        视图只在「纯推理」下可用：任一学习开关为 True 就整体丢弃——
+        学习会改写 weight / 拓扑，而视图里的 weight/step/受体因子是快照。
+        """
+        if self._runtime() != "view":
+            return None
+        if self._view_dirty:
+            self._view_dirty = False
+            self._edge_view = None
+        if (self.enable_hebbian or self.enable_istdp
+                or self.enable_structural_plasticity
+                or self.enable_homeostatic_ratio):
+            self._edge_view = None
+            return None
+        if self._edge_view is None:
+            from .edgeview import EdgeView
+            self._edge_view = EdgeView(self)
+        return self._edge_view
+
+    def reset_stp(self):
+        """STP 瞬态重置。view 模式下由边视图的数组表承担。"""
+        v = self._edge_view
+        if v is not None and self._runtime() == "view":
+            v.reset_stp()
+            return
+        super().reset_stp()
+
+    # 结构变更 → 视图失效（CSR 与各列都要重建）
+    def connect(self, source, target, weight=1.0, step=1, provenance="native",
+                ewc=0.0, receptor_type="none"):
+        ok = super().connect(source, target, weight, step, provenance, ewc,
+                             receptor_type)
+        if ok:
+            self._view_dirty = True
+        return ok
+
+    def disconnect(self, source, target) -> bool:
+        ok = super().disconnect(source, target)
+        if ok:
+            self._view_dirty = True
+        return ok
 
     # ── get_outputs：预计算加速 ──────────────────────────────
 
@@ -180,6 +237,7 @@ class SNNVectorized(SNN):
         # 改成增量维护：数组长度跟 neurons 对齐（必要时补零扩展，C 层 memcpy），
         # 只改该 id 的 5 个标量 + 需要时追加 _output_ids。
         self._needs_sync = True
+        self._view_dirty = True      # B1：神经元数变了，边视图的 gain/flag 表要重建
         try:
             i = int(neuron_id)
             nn = len(self.neurons)
@@ -311,21 +369,35 @@ class SNNVectorized(SNN):
         self._prev_dirty = dirty
 
         # 4. 传播
-        for n_id in fired_this_step:
-            n = self.neurons[n_id]
-            gain = n.gain
-            for tgt, conn in self.out_edges.get(n_id, {}).items():
-                arrive_time = t + conn.step
-                if not conn._stp_touched:
-                    conn._stp_touched = True
-                    self._stp_touched.append(conn)
-                stp = conn.stp_factor(t)
-                rec = conn.receptor_factor()
-                eff_weight = conn.weight * gain * stp * rec
-                heapq.heappush(self._pending_events,
-                               (arrive_time, n_id, tgt, eff_weight))
-                conn.update_fire_reference(t, firing=True)
-            n.gain = 1.0
+        # B1：BRAIN_SNN_RUNTIME=view 时走 numpy 边视图（本步触达的全部边一次
+        # 向量化算出 到达时间/STP/受体/有效权重），只保留事件入堆与
+        # update_fire_reference 的逐边 Python 成本。其余情况走原对象路径。
+        _v = self._edge_view_ready()
+        if _v is None:
+            for n_id in fired_this_step:
+                n = self.neurons[n_id]
+                gain = n.gain
+                for tgt, conn in self.out_edges.get(n_id, {}).items():
+                    arrive_time = t + conn.step
+                    if not conn._stp_touched:
+                        conn._stp_touched = True
+                        self._stp_touched.append(conn)
+                    stp = conn.stp_factor(t)
+                    rec = conn.receptor_factor()
+                    eff_weight = conn.weight * gain * stp * rec
+                    heapq.heappush(self._pending_events,
+                                   (arrive_time, n_id, tgt, eff_weight))
+                    conn.update_fire_reference(t, firing=True)
+                n.gain = 1.0
+        else:
+            # 事件先攒齐再一次性 heapify：heap 弹出顺序只取决于元素集合
+            # （每次弹最小元组），与逐个 heappush 的最终堆布局无关 → 结果一致，
+            # 而 O(n) 建堆比 n 次 O(log n) 的 Python 调用快一个量级。
+            _gains = {nid: self.neurons[nid].gain for nid in fired_this_step}
+            if _v.propagate(t, fired_this_step, _gains, self._pending_events):
+                heapq.heapify(self._pending_events)
+            for nid in fired_this_step:
+                self.neurons[nid].gain = 1.0
 
         # 5. 学习机制（保留原版，稀疏 fired）
         if self.enable_hebbian:

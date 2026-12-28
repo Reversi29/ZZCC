@@ -2358,6 +2358,7 @@ class SNN:
         if abs(effective_input - output_neuron.threshold) < 0.5:
             # 边界模式:增强这条边的权重
             conn.weight = min(self.max_weight, conn.weight + 0.1)
+            self._view_dirty = True      # B1：权重改了，边视图快照失效
             return True
 
         return False
@@ -2647,6 +2648,8 @@ class SNN:
                 self._recent_decisions.pop(0)
 
             # 微学习:加强正确路径,削弱错误路径
+            # B1：微学习会改写 conn.weight，边视图（若有）的快照随之失效
+            self._view_dirty = True
             self._micro_learn(expected_decision, actual_output, is_correct, active)
 
         # ── 活动流：附加到返回值（不改变既有返回契约，纯新增键）──
