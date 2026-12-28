@@ -101,6 +101,77 @@ async def _init_plugin_system(app: FastAPI) -> None:
 
 
 # ============================================================
+# SSE 关机协调钩子
+# ============================================================
+def _install_sse_shutdown_hook():
+    """在 uvicorn 的 SIGTERM/SIGINT 处理器之上再挂一层：先置位 SSE 退出事件。
+
+    uvicorn 的优雅关闭会无限期等待存量连接结束；SSE 长连接会让它一直等到
+    docker stop_grace_period 超时被 SIGKILL（exit 137），lifespan 里的
+    关机落盘钩子根本执行不到。这里把「收到信号」第一时间转成「SSE 生成器
+    退出」，让 shutdown 能在秒级走到 lifespan.shutdown → 落盘 + stop 快照。
+
+    返回还原函数（best-effort；uvicorn 自己也会在 serve 结束时还原）。
+    """
+    import asyncio as _aio
+    import signal as _signal
+    import threading as _th
+
+    if _th.current_thread() is not _th.main_thread():
+        return lambda: None
+    try:
+        loop = _aio.get_running_loop()
+    except RuntimeError:
+        return lambda: None
+    try:
+        from routers import brain as _brain_router
+        ev = _brain_router.get_sse_shutdown_event()
+    except Exception as exc:
+        _log.error("sse_shutdown_hook_failed", error=str(exc))
+        return lambda: None
+
+    installed: dict = {}
+    for sig in (_signal.SIGTERM, _signal.SIGINT):
+        try:
+            old = _signal.getsignal(sig)
+        except Exception:
+            continue
+        # 只链式包装可调用的处理器（uvicorn 的 Server.handle_exit）；
+        # SIG_DFL / SIG_IGN 不碰，避免覆盖成自杀或吞掉信号。
+        if not callable(old):
+            continue
+
+        def _handler(signum, frame, _old=old):
+            try:
+                loop.call_soon_threadsafe(ev.set)
+            except Exception:
+                pass
+            try:
+                _old(signum, frame)
+            except Exception:
+                pass
+
+        try:
+            _signal.signal(sig, _handler)
+            installed[sig] = old
+        except Exception:
+            pass
+
+    if not installed:
+        return lambda: None
+    _log.info("sse_shutdown_hook_installed", signals=[int(s) for s in installed])
+
+    def _restore() -> None:
+        for sig, old in installed.items():
+            try:
+                _signal.signal(sig, old)
+            except Exception:
+                pass
+
+    return _restore
+
+
+# ============================================================
 # Lifespan
 # ============================================================
 @asynccontextmanager
@@ -117,6 +188,9 @@ async def lifespan(app: FastAPI):
         _lg.propagate = False
         if not any(isinstance(h, _logging.StreamHandler) for h in _lg.handlers):
             _lg.addHandler(_brain_handler)
+
+    # 关机时先让 SSE 长连接退出（否则 uvicorn 等连接等到被 SIGKILL）
+    _restore_sse_hook = _install_sse_shutdown_hook()
 
     _log.info("nebula_connect", host=settings.nebula.host, port=settings.nebula.port)
 
@@ -183,6 +257,17 @@ async def lifespan(app: FastAPI):
 
     # 2026-12-28（阶段 2）：关闭前落盘 + 留一份快照（启动/关闭/发版前各一份，
     # 保留最近 3 份）。回档：python -m services.brain.netstore rollback <bin>
+    # 保底：即便信号钩子没装上（例如超时取消路径才走到这里），也再置位一次
+    # SSE 退出事件，确保不会还有流在挂着。
+    try:
+        from routers.brain import request_sse_shutdown
+        request_sse_shutdown()
+    except Exception:
+        pass
+    try:
+        _restore_sse_hook()
+    except Exception:
+        pass
     try:
         import time as _t
         from services.brain.snn_region import snn_region as _snn_singleton

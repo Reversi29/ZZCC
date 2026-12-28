@@ -50,6 +50,36 @@ from services.brain import (
 from services.brain.snn_region import shadow_snn_region
 from services.brain.broker import broker
 
+# ── SSE 关机协调 ──────────────────────────────────────────────
+# uvicorn 优雅关闭默认无限期等待存量连接结束；SSE 长连接会让它一直等到
+# stop_grace_period 超时被 SIGKILL（exit 137），lifespan 里的关机落盘
+# 钩子根本轮不到执行（实测 docker compose stop 后无 snn_shutdown_saved）。
+# 这里用进程级 Event：main.lifespan 收到 SIGTERM/SIGINT 时置位，
+# 下面两个流生成器立刻退出，连接干净关闭，uvicorn 才能继续走
+# lifespan.shutdown → save(force_json=True) + snapshot_bin(tag="stop")。
+_sse_shutdown: Optional[asyncio.Event] = None
+
+
+def get_sse_shutdown_event() -> asyncio.Event:
+    """进程级 SSE 退出事件（首次访问时创建）。"""
+    global _sse_shutdown
+    if _sse_shutdown is None:
+        _sse_shutdown = asyncio.Event()
+    return _sse_shutdown
+
+
+def request_sse_shutdown() -> None:
+    """请求所有 SSE 流退出（关机信号钩子调用）。"""
+    get_sse_shutdown_event().set()
+
+
+async def _sse_wait(shutdown: asyncio.Event, interval: float) -> None:
+    """等待 interval 秒；shutdown 置位时立即返回（不等满）。"""
+    try:
+        await asyncio.wait_for(shutdown.wait(), timeout=interval)
+    except asyncio.TimeoutError:
+        pass
+
 # v2 引擎（感知+感受前置）：统一用 reasoning.get_engine() 作为单一实例源。
 # 2026-12-14 接线 v2（用户 A 决策）：此前 routers 自行构造 _v2_engine、
 # core.py/group_chat 用 rsn.engine（v1）——双实例各自感知/感受层，行为不一致。
@@ -1245,7 +1275,8 @@ async def snn_stream(interval: float = Query(2.0, ge=0.5, le=30.0)):
     心跳注释行保活（SSE 代理/浏览器不断连）。
     """
     async def _gen():
-        while True:
+        shutdown = get_sse_shutdown_event()
+        while not shutdown.is_set():
             try:
                 st = snn_mod.snn_region.status()
                 payload = {
@@ -1259,7 +1290,8 @@ async def snn_stream(interval: float = Query(2.0, ge=0.5, le=30.0)):
                 yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
             except Exception as e:
                 yield f"event: error\ndata: {json.dumps({'error': str(e)}, ensure_ascii=False)}\n\n"
-            await asyncio.sleep(interval)
+            await _sse_wait(shutdown, interval)
+        # 关机：流正常结束，连接随之关闭（uvicorn 不再等待）
 
     return StreamingResponse(
         _gen(),
@@ -1281,7 +1313,8 @@ async def snn_stream_activity(interval: float = Query(1.0, ge=0.2, le=30.0)):
     - active_union: 序列中出现过的神经元并集
     """
     async def _gen():
-        while True:
+        shutdown = get_sse_shutdown_event()
+        while not shutdown.is_set():
             try:
                 st = snn_mod.snn_region.status()
                 astream = st.get("activity_stream", {})
@@ -1294,7 +1327,8 @@ async def snn_stream_activity(interval: float = Query(1.0, ge=0.2, le=30.0)):
                 yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
             except Exception as e:
                 yield f"event: error\ndata: {json.dumps({'error': str(e)}, ensure_ascii=False)}\n\n"
-            await asyncio.sleep(interval)
+            await _sse_wait(shutdown, interval)
+        # 关机：流正常结束，连接随之关闭（uvicorn 不再等待）
 
     return StreamingResponse(
         _gen(),
