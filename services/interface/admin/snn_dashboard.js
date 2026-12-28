@@ -13,8 +13,14 @@ let topoGraphCache = null; // 拓扑图数据缓存（供明细表渲染）
 // （1095 个 exc 挤在 625px 宽），既慢又不可读。
 // 改为：布局在【无限世界坐标】里算，画布只画【视口内 + 周边余量】的节点/边，
 // 拖拽平移视口、滚轮缩放——每次只渲染窗口及窗口周围的神经元。
+// 大网络阈值：超过此节点数不走力导向（60 轮 Barnes-Hut 实测 42786 节点 46 秒）。
+// 走 O(n) 确定性网格布局，秒开。可用 ?layout=force 强制力导向做调试。
+const TOPO_FORCE_MAX = 2500;
+
 const topoView = {
   layout: null,     // 世界坐标布局 {id: {x, y, type}}
+  layoutMode: '',   // 'force' | 'grid' | 'cache' — HUD 显示用
+  layoutMs: 0,      // 最近一次布局耗时（毫秒）
   nodes: [],
   edges: [],
   worldW: 100,
@@ -293,6 +299,7 @@ function drawSnn(container, status, graph, decisions) {
             <tbody id="topo-nodes-body"></tbody>
           </table>
         </div>
+        <div class="topo-pager" id="topo-nodes-pager"></div>
       </details>
       <details class="topo-details" id="topo-edges" hidden>
         <summary>路径明细（${graph.edges.length}）</summary>
@@ -302,6 +309,7 @@ function drawSnn(container, status, graph, decisions) {
             <tbody id="topo-edges-body"></tbody>
           </table>
         </div>
+        <div class="topo-pager" id="topo-edges-pager"></div>
       </details>
     </div>
 
@@ -407,20 +415,32 @@ function drawTopology(graph) {
   const nodes = graph.nodes || [];
   const edges = graph.edges || [];
 
-  // 世界坐标布局：优先力导向（Barnes-Hut + 缓存 + 增量，2026-12-13），
-  // 力导向输出 {pos, fromCache}；pos 是 {id:{x,y}}，需补 type 供渲染。
-  // 超大网络（>2500）才回退网格布局（力导向迭代 60 轮 × n log n 仍会卡）。
+  // 世界坐标布局：小网络力导向（Barnes-Hut + 缓存 + 增量，2026-12-13），
+  // 大网络回退 O(n) 网格布局（2026-12-27 实测：42786 节点力导向 60 轮耗时
+  // 46440ms，页面打开即假死。此前的注释声称有 >2500 回退，但代码里没有实现，
+  // 这次补上）。?layout=force 可强制力导向调试。
   topoView.nodes = nodes;
   topoView.edges = edges;
   let layout = null;
   let fromCache = false;
-  // 2026-12-14 用户「拓扑图不要分层这么明显，边的长度按实际步长来」：
-  // 恢复力导向布局（边长∝step，见 layoutForce 的 ideal = BASE + step*STEP_SCALE），
-  // 看连通团簇空间结构。径向布局分层明显、边长不反映 step，已弃用。
-  // 但力导向世界尺寸大、fit zoom 低——缩小斥力/弹簧让节点聚拢，世界半径可控。
-  const fr = layoutForce(nodes, edges);
-  layout = fr.pos || fr;
-  fromCache = fr.fromCache || false;
+  let layoutMode = '';
+  const forceOverride = new URLSearchParams(location.search).get('layout') === 'force';
+  const tLayout0 = performance.now();
+  if (nodes.length > TOPO_FORCE_MAX && !forceOverride) {
+    layout = layoutNodesGrid(nodes, 1000, 800);
+    fromCache = false;
+    layoutMode = 'grid';
+  } else {
+    // 2026-12-14 用户「拓扑图不要分层这么明显，边的长度按实际步长来」：
+    // 恢复力导向布局（边长∝step，见 layoutForce 的 ideal = BASE + step*STEP_SCALE），
+    // 看连通团簇空间结构。径向布局分层明显、边长不反映 step，已弃用。
+    const fr = layoutForce(nodes, edges);
+    layout = fr.pos || fr;
+    fromCache = fr.fromCache || false;
+    layoutMode = fromCache ? 'cache' : 'force';
+  }
+  topoView.layoutMs = Math.round(performance.now() - tLayout0);
+  topoView.layoutMode = layoutMode;
   topoView.layout = layout;
   topoView.layoutFromCache = fromCache;
   // 调试/验证钩子：暴露只读布局快照给 CDP（验证边长∝step 用，不干扰渲染）
@@ -635,8 +655,10 @@ function renderTopology() {
     const sp = toScreen(p);
     const type = n.neuron_type || n.type || 'hidden';
     const color = typeColor[type] || '#8b949e';
-    const r = (type === 'output' ? 8 : type === 'input' ? 6 : 5) * z;
-    if (r < 1.5) continue; // 缩放太小则跳过，保持性能
+    // 2026-12-27：缩放很小时不再整块跳过（旧代码 r<1.5 直接 continue，
+    // 大网络鸟瞰 zoom=0.25 时 r=1.35 → 整张图一个节点都不画，空白）。
+    // 改为最小半径 1px 的点，保证鸟瞰可见；此时节点数极多，用低开销批量画。
+    const r = Math.max(1, (type === 'output' ? 8 : type === 'input' ? 6 : 5) * z);
 
     ctx.beginPath();
     ctx.arc(sp.x, sp.y, r, 0, Math.PI * 2);
@@ -672,7 +694,8 @@ function updateTopoHud() {
   const el = document.getElementById('topo-hud');
   if (!el) return;
   el.textContent = `视口 ${topoView.visible}/${topoView.nodes.length} 节点 · 边 ${topoView.edgeDrawn ?? 0}/${topoView.edgeTotal ?? topoView.edges.length} · 缩放 ${(topoView.zoom * 100).toFixed(0)}%` +
-    (topoView.layoutFromCache ? ' · 缓存' : ' · 力导向');
+    ` · ${topoView.layoutMode || '?'}` +
+    (topoView.layoutMs ? `（${topoView.layoutMs}ms）` : '');
 }
 
 // 拓扑交互：拖拽平移 + 滚轮缩放
@@ -770,36 +793,76 @@ function initTopoInteraction() {
 }
 
 // ── 拓扑明细表（神经元/路径） ──
+// 2026-12-27 性能修复：旧实现一次性 innerHTML 拼全部行。生产 42786 神经元 /
+// 101898 条边 → 一次插入 4 万+ 行，浏览器布局与绘制阻塞数秒到数十秒，
+// 表现为「管理平台卡」。改为分页渲染：每页 200 行，只渲染当前页。
+const TOPO_PAGE_SIZE = 200;
+const topoTableState = {
+  nodes: { page: 0 },
+  edges: { page: 0 },
+};
+
+function renderTopoTablePage(kind) {
+  if (!topoGraphCache) return;
+  const st = topoTableState[kind];
+  const rows = kind === 'nodes' ? (topoGraphCache.nodes || []) : (topoGraphCache.edges || []);
+  const total = rows.length;
+  const pages = Math.max(1, Math.ceil(total / TOPO_PAGE_SIZE));
+  if (st.page >= pages) st.page = pages - 1;
+  if (st.page < 0) st.page = 0;
+  const start = st.page * TOPO_PAGE_SIZE;
+  const slice = rows.slice(start, start + TOPO_PAGE_SIZE);
+
+  const body = document.getElementById(kind === 'nodes' ? 'topo-nodes-body' : 'topo-edges-body');
+  const pager = document.getElementById(kind === 'nodes' ? 'topo-nodes-pager' : 'topo-edges-pager');
+  if (!body) return;
+
+  if (!total) {
+    body.innerHTML = `<tr><td colspan="${kind === 'nodes' ? 5 : 4}">无数据</td></tr>`;
+  } else if (kind === 'nodes') {
+    body.innerHTML = slice.map(n => `
+      <tr>
+        <td>${n.id}</td>
+        <td>${(n.neuron_type || n.type || '-')}</td>
+        <td>${(n.membrane ?? '-')}</td>
+        <td>${(n.fire_count ?? 0)}</td>
+        <td>${(n.last_fire_time ?? '-')}</td>
+      </tr>`).join('');
+  } else {
+    body.innerHTML = slice.map(e => `
+      <tr>
+        <td>${e.source}</td>
+        <td>${e.target}</td>
+        <td>${e.weight}</td>
+        <td>${e.step ?? e.delay ?? '-'}</td>
+      </tr>`).join('');
+  }
+
+  if (pager) {
+    pager.innerHTML = total <= TOPO_PAGE_SIZE ? `共 ${total} 条` : `
+      <button class="btn btn-sm" onclick="topoPage('${kind}',-1)" ${st.page === 0 ? 'disabled' : ''}>上一页</button>
+      <span>第 ${st.page + 1} / ${pages} 页 · 第 ${start + 1}-${Math.min(total, start + TOPO_PAGE_SIZE)} 条 · 共 ${total} 条</span>
+      <button class="btn btn-sm" onclick="topoPage('${kind}',1)" ${st.page >= pages - 1 ? 'disabled' : ''}>下一页</button>`;
+  }
+}
+
+function topoPage(kind, delta) {
+  const st = topoTableState[kind];
+  if (!st) return;
+  st.page += delta;
+  renderTopoTablePage(kind);
+  const wrap = document.getElementById(kind === 'nodes' ? 'topo-nodes' : 'topo-edges');
+  const tbl = wrap && wrap.querySelector('.topo-table-wrap');
+  if (tbl) tbl.scrollTop = 0;
+}
+
 function toggleTopoTable(kind) {
   const details = document.getElementById(kind === 'nodes' ? 'topo-nodes' : 'topo-edges');
   if (!details) return;
   // 切换：用原生 open 属性（<details> 展开由 open 控制，hidden 只控显示）
   const willOpen = !details.open;
   if (willOpen && topoGraphCache) {
-    if (kind === 'nodes') {
-      const body = document.getElementById('topo-nodes-body');
-      if (body && !body.childElementCount) {
-        body.innerHTML = topoGraphCache.nodes.map(n => `
-          <tr>
-            <td>${n.id}</td>
-            <td>${(n.neuron_type || n.type || '-')}</td>
-            <td>${(n.membrane ?? '-')}</td>
-            <td>${(n.fire_count ?? 0)}</td>
-            <td>${(n.last_fire_time ?? '-')}</td>
-          </tr>`).join('') || '<tr><td colspan="5">无数据</td></tr>';
-      }
-    } else {
-      const body = document.getElementById('topo-edges-body');
-      if (body && !body.childElementCount) {
-        body.innerHTML = topoGraphCache.edges.map(e => `
-          <tr>
-            <td>${e.source}</td>
-            <td>${e.target}</td>
-            <td>${e.weight}</td>
-            <td>${e.step ?? e.delay ?? '-'}</td>
-          </tr>`).join('') || '<tr><td colspan="4">无数据</td></tr>';
-      }
-    }
+    renderTopoTablePage(kind);
   }
   details.open = willOpen;
   // hidden 属性会强制 display:none，与 open 独立——必须同步移除/设置
@@ -1485,6 +1548,77 @@ let liveStream = null;       // EventSource 实例
 let liveStreamPaused = false;
 let liveStreamFrameCount = 0;
 
+// 固定大小的滚动窗口：只保留最近 N 帧的文本行。
+// 为什么需要：后端每次推送「最近一次推理」的整段轨迹，前端若把每帧的
+// frameInfo 直接追加进 DOM，行数会随推送次数无限累积，窗口越刷越长
+// （早期版本就是这样，刷新几分钟后整个面板被撑爆）。
+// 这里用环形缓冲 + 固定高度滚动容器，行数由窗口大小决定，与运行时长无关。
+const LIVE_WINDOW_DEFAULT = 40;   // 默认窗口帧数
+const LIVE_WINDOW_MIN = 10;
+const LIVE_WINDOW_MAX = 200;
+const LIVE_WINDOW_KEY = 'snn_live_window_size';
+let liveWindow = [];              // [{ ts, text, fresh }]
+let liveWindowHovered = false;    // 悬停时冻结渲染，避免用户上滚看历史被新帧打断
+
+function getLiveWindowSize() {
+  try {
+    const v = parseInt(localStorage.getItem(LIVE_WINDOW_KEY), 10);
+    if (Number.isFinite(v)) {
+      return Math.min(LIVE_WINDOW_MAX, Math.max(LIVE_WINDOW_MIN, v));
+    }
+  } catch (e) { /* 忽略 */ }
+  return LIVE_WINDOW_DEFAULT;
+}
+
+function setLiveWindowSize(v) {
+  const n = Math.min(LIVE_WINDOW_MAX, Math.max(LIVE_WINDOW_MIN, parseInt(v, 10) || LIVE_WINDOW_DEFAULT));
+  try { localStorage.setItem(LIVE_WINDOW_KEY, String(n)); } catch (e) { /* 配额满忽略 */ }
+  // 立即裁剪到新窗口，避免缩小滑块后要等下一帧才生效
+  if (liveWindow.length > n) liveWindow = liveWindow.slice(liveWindow.length - n);
+  const label = document.getElementById('live-window-size');
+  if (label) label.textContent = n;
+  const info = document.getElementById('live-window-info');
+  if (info) info.textContent = `当前 ${liveWindow.length} 帧 · 固定高度滚动，仅保留最近 ${n} 帧`;
+  renderLiveWindow();
+  return n;
+}
+
+function pushLiveFrame(text) {
+  const size = getLiveWindowSize();
+  const now = new Date();
+  const ts = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}:${String(now.getSeconds()).padStart(2, '0')}`;
+  liveWindow.push({ ts, text, fresh: true });
+  // 环形裁剪：只留最近 size 条，与运行时长无关
+  if (liveWindow.length > size) liveWindow.splice(0, liveWindow.length - size);
+}
+
+function renderLiveWindow() {
+  const el = document.getElementById('live-window-body');
+  if (!el) return;
+  // 悬停冻结：鼠标在窗口内时不重排，避免用户上滚看历史被新帧拽走。
+  // 缓冲仍在后台累积（pushLiveFrame 不受影响），离开时补渲染一次。
+  if (liveWindowHovered) return;
+  if (!liveWindow.length) {
+    el.innerHTML = '<span style="color:var(--text-dim)">暂无帧（等待推理）</span>';
+    return;
+  }
+  // 记录滚动位置：用户上滚看历史时，不应被新帧拽回顶部
+  const prevTop = el.scrollTop;
+  // 最新的在最上面，阅读时不用滚到底部
+  el.innerHTML = liveWindow.slice().reverse().map(f =>
+    `<div class="stream-frame${f.fresh ? ' fresh' : ''}"><span class="ts">${f.ts}</span>${f.text}</div>`
+  ).join('');
+  el.scrollTop = prevTop;
+  // 动画只播一次
+  liveWindow.forEach(f => { f.fresh = false; });
+}
+
+// 清空窗口（切换页面/重置流时用）
+function clearLiveWindow() {
+  liveWindow = [];
+  renderLiveWindow();
+}
+
 function initLiveStream() {
   const body = document.getElementById('live-stream-body');
   const statusEl = document.getElementById('sse-status');
@@ -1497,6 +1631,9 @@ function initLiveStream() {
   liveStreamPaused = false;
   const pauseBtn = document.getElementById('sse-pause-btn');
   if (pauseBtn) { pauseBtn.textContent = '暂停'; pauseBtn.classList.remove('btn-danger'); }
+  // 重连时清空窗口与计数：否则新连接的帧会和上次残留混在一起
+  liveWindow = [];
+  liveStreamFrameCount = 0;
   body.innerHTML = '<div class="loading">正在连接 SSE 流...</div>';
 
   try {
@@ -1547,12 +1684,18 @@ function renderLiveStream(body, data) {
   const readiness = data.readiness || {};
   const health = data.health || {};
 
-  // 活动帧摘要：每步瞬时放电 + 窗口累计
-  const frameInfo = frames.map(f => {
+  // 活动帧摘要：每步瞬时放电 + 窗口累计。
+  // 关键改动（2026-12-26 用户：那个数组窗口加滑动条改成固定大小）：
+  // 原来把整段 frameInfo 直接写进 DOM，每次推送都追加，行数无限累积。
+  // 现在逐帧推进环形缓冲，由窗口大小决定行数，与运行时长无关。
+  const frameLines = frames.map(f => {
     const active = (f.active || []).map(String).join(', ');
     const wf = (f.window_fired || []).map(String).join(', ');
     return `step ${f.step ?? '?'}: 本步 [${active || '无放电'}] · 窗口累计 ${wf ? `[${wf}]` : '—'}`;
-  }).join('<br>') || '<span style="color:var(--text-dim)">暂无帧（等待推理）</span>';
+  });
+  // 一次推送可能带多帧（后端推的是整段轨迹），全部按顺序入窗
+  frameLines.forEach(line => pushLiveFrame(line));
+  const winSize = getLiveWindowSize();
 
   // 共享神经元表格
   const sharedRows = shared.map(s => `
@@ -1564,26 +1707,67 @@ function renderLiveStream(body, data) {
       <td>${(s.ewc ?? 0).toFixed(3)}</td>
     </tr>`).join('') || '<tr><td colspan="5">暂无共享神经元（触发 disclose 或累积活跃后出现）</td></tr>';
 
-  body.innerHTML = `
-    <div class="grid" style="margin-bottom:8px">
-      <div class="card"><div class="card-label">推送帧数</div><div class="card-value">${liveStreamFrameCount}</div></div>
-      <div class="card"><div class="card-label">活动帧</div><div class="card-value">${astream.frame_count ?? 0}</div></div>
-      <div class="card"><div class="card-label">活跃神经元（窗口）</div><div class="card-value">${windowUnion.length}</div></div>
-      <div class="card"><div class="card-label">活跃（瞬时）</div><div class="card-value sm">${activeUnion.length}</div></div>
-      <div class="card"><div class="card-label">共享焦点</div><div class="card-value">${shared.length}</div></div>
-      <div class="card"><div class="card-label">readiness</div><div class="card-value sm">${(readiness.score ?? 0).toFixed(3)}</div></div>
-    </div>
-    <div style="font-size:12px;color:var(--text-dim);margin-bottom:6px">
-      最后推送: ${new Date(data.ts * 1000).toLocaleTimeString('zh-CN', { hour12: false })} · health: ${health.status || '-'}
-    </div>
-    <div style="font-size:12px;font-family:monospace;background:#0d1117;padding:8px;border-radius:4px;margin-bottom:10px;line-height:1.6">
-      ${frameInfo}
-    </div>
-    <table style="margin-top:4px">
-      <thead><tr><th>ID</th><th>原因</th><th>优先级</th><th>放电</th><th>EWC</th></tr></thead>
-      <tbody>${sharedRows}</tbody>
-    </table>
-  `;
+  // 骨架只建一次：滑块若随每帧重建，用户拖动时会被下一帧打断。
+  // 后续推送只更新数值节点（卡片/时间/窗口内容/表格体），不动结构。
+  if (!document.getElementById('live-window-body')) {
+    body.innerHTML = `
+      <div class="grid" style="margin-bottom:8px">
+        <div class="card"><div class="card-label">推送帧数</div><div class="card-value" id="live-push-count">0</div></div>
+        <div class="card"><div class="card-label">活动帧</div><div class="card-value" id="live-frame-count">0</div></div>
+        <div class="card"><div class="card-label">活跃神经元（窗口）</div><div class="card-value" id="live-window-union">0</div></div>
+        <div class="card"><div class="card-label">活跃（瞬时）</div><div class="card-value sm" id="live-active-union">0</div></div>
+        <div class="card"><div class="card-label">共享焦点</div><div class="card-value" id="live-shared-count">0</div></div>
+        <div class="card"><div class="card-label">readiness</div><div class="card-value sm" id="live-readiness">0</div></div>
+      </div>
+      <div style="font-size:12px;color:var(--text-dim);margin-bottom:6px" id="live-meta"></div>
+      <div class="stream-toolbar">
+        <label>
+          窗口帧数
+          <input type="range" id="live-window-slider"
+                 min="${LIVE_WINDOW_MIN}" max="${LIVE_WINDOW_MAX}" step="5" value="${winSize}"
+                 oninput="setLiveWindowSize(this.value)">
+          <span id="live-window-size" class="tag tag-blue">${winSize}</span>
+        </label>
+        <span id="live-window-info"></span>
+      </div>
+      <div class="stream-window" id="live-window-body"></div>
+      <div class="stream-shared">
+        <table style="margin-top:4px">
+          <thead><tr><th>ID</th><th>原因</th><th>优先级</th><th>放电</th><th>EWC</th></tr></thead>
+          <tbody id="live-shared-body"></tbody>
+        </table>
+      </div>
+    `;
+    // 悬停冻结：鼠标在窗口内时不重排，用户上滚看历史不会被新帧拽走
+    const winEl = document.getElementById('live-window-body');
+    if (winEl) {
+      winEl.addEventListener('mouseenter', () => { liveWindowHovered = true; });
+      winEl.addEventListener('mouseleave', () => {
+        liveWindowHovered = false;
+        renderLiveWindow();
+      });
+    }
+  }
+
+  const setText = (id, v) => {
+    const el = document.getElementById(id);
+    if (el) el.textContent = v;
+  };
+  setText('live-push-count', liveStreamFrameCount);
+  setText('live-frame-count', astream.frame_count ?? 0);
+  setText('live-window-union', windowUnion.length);
+  setText('live-active-union', activeUnion.length);
+  setText('live-shared-count', shared.length);
+  setText('live-readiness', (readiness.score ?? 0).toFixed(3));
+  setText('live-meta',
+    `最后推送: ${new Date(data.ts * 1000).toLocaleTimeString('zh-CN', { hour12: false })} · health: ${health.status || '-'}`);
+  setText('live-window-info',
+    `当前 ${liveWindow.length} 帧 · 固定高度滚动，仅保留最近 ${winSize} 帧`);
+
+  const sharedBody = document.getElementById('live-shared-body');
+  if (sharedBody) sharedBody.innerHTML = sharedRows;
+
+  renderLiveWindow();
 
   // 感知流三通道（视觉/音频/文字）
   renderSensoryStream(data.sensory_stream);

@@ -18,11 +18,18 @@ async function renderSnnInteract(container) {
   container.innerHTML = '<div class="loading">加载中...</div>';
   try {
     await loadECharts();
-    const [status, graph, connections] = await Promise.all([
+    // 2026-12-27 性能修复：这里只需要网络的节点/边【数量】，不画拓扑图。
+    // 旧实现拉 /snn/graph（7.87MB）+ /snn/connections（6.5MB）纯属浪费——
+    // 两个大 payload 的下载和 JSON.parse 就是页面卡顿的主因之一。
+    // 改为：数量从轻量的 /snn/status.network 取；connections 只要前 12 条。
+    const [status, connections] = await Promise.all([
       apiGet('/brain/snn/status'),
-      apiGet('/brain/snn/graph'),
-      apiGet('/brain/snn/connections'),
+      apiGet('/brain/snn/connections', { limit: 12 }),
     ]);
+    const graph = {
+      nodes: new Array(status.network?.num_neurons || 0),
+      edges: new Array(status.network?.num_edges || 0),
+    };
     interactState.status = status;
     interactState.graph = graph;
     interactState.connections = connections;
@@ -173,11 +180,14 @@ function drawInteract(container, status, graph, connections) {
 // ── 静态刷新 ──
 async function refreshInteractStatic() {
   try {
-    const [status, graph, connections] = await Promise.all([
+    const [status, connections] = await Promise.all([
       apiGet('/brain/snn/status'),
-      apiGet('/brain/snn/graph'),
-      apiGet('/brain/snn/connections'),
+      apiGet('/brain/snn/connections', { limit: 12 }),
     ]);
+    const graph = {
+      nodes: new Array(status.network?.num_neurons || 0),
+      edges: new Array(status.network?.num_edges || 0),
+    };
     interactState.status = status;
     interactState.graph = graph;
     interactState.connections = connections;
