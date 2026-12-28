@@ -221,6 +221,18 @@ class RegionCoordinator:
         logger.debug("coordinator: %dms, %d regions active, %d skipped, decision=%s conf=%.2f",
                       total_ms, len(enabled_regions), len(skipped), final.decision, final.confidence)
 
+        # 慢请求分脑区耗时（冷启动首问 13~18s 时用来定位，只打印慢的）
+        if total_ms > 2000:
+            try:
+                _br = ", ".join(
+                    "%s=%.0fms%s" % (r.region, r.elapsed_ms,
+                                     "(超时)" if getattr(r, "timeout", False) else "")
+                    for r in sorted(processed, key=lambda x: -float(getattr(x, "elapsed_ms", 0) or 0))
+                )
+                logger.warning("coordinator: slow %.0fms | %s", total_ms, _br)
+            except Exception:
+                pass
+
         return final
 
     async def _run_region(
@@ -308,6 +320,7 @@ class RegionCoordinator:
         # SNN 能力边界声明（开放集识别）：收集所有脑区的 out_of_scope，
         # 作为“为何由我兜底”的显式依据，而非静默跳过。
         snn_scope: List[Dict[str, Any]] = []
+        snn_math: List[Dict[str, float]] = []
 
         for r in results:
             if not r.ok:
@@ -320,6 +333,13 @@ class RegionCoordinator:
                     "signal_type": (signal.type or "").lower(),
                     "signal_type_known": r.context.get("signal_type_known"),
                 })
+            # SNN 数学概念（2026-12-26）：数学概念放电独立于业务决策槽——
+            # 算式可能没点亮任何决策槽（result 为 None，例如减法），但
+            # SNN 已明确识别出是哪种运算。若不提前采集，会被下面的
+            # `if r.result is None: continue` 静默丢弃，上层读不到。
+            # 与 snn_scope 同构：先于 result 判空采集，写进 merged_memory。
+            if r.region == "snn" and (r.context or {}).get("math_concepts"):
+                snn_math.append(r.context["math_concepts"])
             if r.region in self._shadow_regions:
                 enrichment_context[r.region] = {
                     "shadow": True,
@@ -507,6 +527,11 @@ class RegionCoordinator:
         # 非空即表明当前决策由 rule/LLM 兜底，且兜底原因可审查。
         if snn_scope:
             merged_memory["snn_scope"] = {"out_of_scope": snn_scope}
+        if snn_math:
+            # 与 memory_updates["snn"]["math_concepts"] 同形，上层读法一致
+            merged_memory.setdefault("snn", {})
+            if isinstance(merged_memory["snn"], dict):
+                merged_memory["snn"]["math_concepts"] = snn_math[0]
 
         # 合并 actions（去重）
         all_actions: List[Action] = []

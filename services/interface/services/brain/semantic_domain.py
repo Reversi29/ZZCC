@@ -82,6 +82,9 @@ _COOCCUR_WINDOW = 50
 _DOMAIN_ACTIVATE_THRESHOLD = 0.5
 # 语义域 → 决策融合权重上限
 _DOMAIN_W_CEIL = 1.5
+# 语义域落盘节流：observe/observe_firing 每轮都会 save()，但内容每轮只变几项，
+# 节流到最小 2s 一次（崩溃最多丢 2s 统计，不影响决策）。
+_SAVE_MIN_INTERVAL = 2.0
 
 
 class SemanticDomainLearner:
@@ -128,6 +131,14 @@ class SemanticDomainLearner:
         self._persist_path = persist_path
         self._load()
         self._sync_bitcode_domain_ids()
+        # 2026-12-26：observe()/observe_firing() 每轮推理都会调 self.save()，
+        # 一次 reason 落盘 2 次（~35ms/次，含 json.dump 整个 14MB 网络无关，
+        # 但 domain_char_count 等字典也在长大）。改成节流保存：
+        # 距上次落盘 < _SAVE_MIN_INTERVAL 秒时不写，只置 dirty，
+        # 下轮再写（崩溃最多丢 2s 的计数，无决策影响）。
+        self._last_save_ts = 0.0
+        self._save_dirty = False
+        self._save_min_interval = _SAVE_MIN_INTERVAL
         # 加载后清理历史碎片（同指纹重复 firing 域）——生产累积 110 个重复域
         try:
             if self._firing_inputs:
@@ -241,9 +252,18 @@ class SemanticDomainLearner:
             except Exception as e:
                 logger.warning(f"semantic_domain: 恢复持久化失败({e})")
 
-    def save(self) -> None:
+    def save(self, force: bool = False) -> None:
         if not self._persist_path:
             return
+        # 2026-12-26 节流：observe()/observe_firing() 每轮推理都会调本函数，
+        # 一次 reason 写盘 2 次。距上次落盘不足 _save_min_interval 秒时
+        # 只置 dirty 不写盘（崩溃最多丢 2s 统计，决策不受影响）。
+        _now = time.time()
+        if not force and (_now - self._last_save_ts) < self._save_min_interval:
+            self._save_dirty = True
+            return
+        self._last_save_ts = _now
+        self._save_dirty = False
         try:
             os.makedirs(os.path.dirname(self._persist_path), exist_ok=True)
             data = {
@@ -579,13 +599,19 @@ class SemanticDomainLearner:
             from services.brain.snn import NeuronType
             region = self._region
             # 语义域输入神经元
-            # 存在性判断必须用 `not in snn.neurons`：num_neurons 是
-            # 最大 ID+1（位编码组 600+ 会撑大到 840），用 `nid >= num_neurons`
-            # 会误判已存在（492 < 840）而跳过创建 → 域神经元丢失。
-            if domain_nid not in region.snn.neurons:
+            # 存在性判断必须用列表下标（neurons 是稠密列表，下标=id）：
+            # num_neurons 是最大 ID+1（位编码组 600+ 会撑大到 840），用
+            # `nid >= num_neurons` 会误判已存在（492 < 840）而跳过创建 →
+            # 域神经元丢失。
+            # 2026-12-28：原用 `domain_nid not in region.snn.neurons` 是
+            # O(N) 线性扫描（Neuron 逐元素 __eq__），282 个域 × 2 → 2400 万次
+            # 比较 ≈ 3.8s，全落在冷启动首问的 _encode_signal 里。
+            _nl = len(region.snn.neurons)
+            if domain_nid < 0 or domain_nid >= _nl:
                 region.snn.add_neuron(domain_nid, NeuronType.INPUT, threshold=0.5)
             # 语义域中继神经元
-            if relay_nid not in region.snn.neurons:
+            _nl = len(region.snn.neurons)
+            if relay_nid < 0 or relay_nid >= _nl:
                 region.snn.add_neuron(relay_nid, NeuronType.EXCITATORY, threshold=0.5)
             region.snn.neurons[relay_nid].threshold = _DOMAIN_RELAY_THRESHOLD
             # 语义域 → 中继

@@ -15,6 +15,7 @@
 from __future__ import annotations
 import os
 import heapq
+import logging
 from typing import Dict, List, Optional
 
 import numpy as np
@@ -33,22 +34,64 @@ def make_snn(num_neurons: int = 50):
 
 
 def load_snn(path: str):
-    """加载存档（按开关决定类型）。缺失返回 None。"""
+    """加载存档（按开关决定类型）。缺失返回 None。
+
+    2026-12-28 双读：BRAIN_SNN_BIN 非空且同目录 .bin 存在时优先读二进制
+    （13MB/210ms 带 crc 校验，JSON 60MB/405ms），读失败自动回退 JSON，
+    两条路径都失败才返回 None。
+    """
     import json
     from .snn import SNN as _SNN
     data = None
-    try:
-        if not os.path.exists(path):
-            return None
-        with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-    except Exception as e:
-        print("snn: load failed (%s), creating default" % e)
+    _mode = os.environ.get("BRAIN_SNN_BIN", "").strip().lower()
+    _bin_path = None
+    if _mode in ("read", "rw", "write"):
+        try:
+            from . import netbin as _netbin
+            _bin_path = _netbin.bin_path_for(path)
+        except Exception:
+            _bin_path = None
+    if not os.path.exists(path) and not (_bin_path and os.path.exists(_bin_path)):
         return None
+    if _bin_path and os.path.exists(_bin_path):
+        try:
+            from . import netbin as _netbin
+            import time as _time
+            _t0 = _time.perf_counter()
+            data = _netbin.read_bin(_bin_path, verify=True)
+            _bad = int(data.pop("_bin_bad_records", 0) or 0)
+            _lg = logging.getLogger(__name__)
+            _lg.info("snn: loaded from bin %s (%d neurons / %d edges, %.0fms, bad=%d)",
+                     _bin_path, len(data.get("neurons", [])), len(data.get("edges", [])),
+                     (_time.perf_counter() - _t0) * 1000, _bad)
+        except Exception as e:
+            print("snn: bin load failed (%s), falling back to json" % e)
+            data = None
+    if data is None:
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception as e:
+            print("snn: load failed (%s), creating default" % e)
+            return None
     cls = SNNVectorized if _vec_enabled() else _SNN
     try:
         net = cls.from_dict(data)
         net._ensure_inhibitory_connected()
+        # 方案 E4：抑制入边钳制（默认关，BRAIN_INH_CLAMP=1 开）。
+        # 只改 body/v2_free→inh 且 w>CAP 的边；失败只打印不抛，不影响加载。
+        try:
+            from .inh_clamp import maybe_apply as _e4_maybe_apply
+            _e4_maybe_apply(net)
+        except Exception as e:
+            print("snn: E4 inh clamp skipped (%s)" % e)
+        # 方案 R2：显式 AND 组合门（默认关，BRAIN_COMBO_GATE=1 开）。
+        # 只增边不改已有边权重；失败只打印不抛，不影响加载。
+        try:
+            from .combo_gate import maybe_apply as _r2_maybe_apply
+            _r2_maybe_apply(net)
+        except Exception as e:
+            print("snn: R2 combo gate skipped (%s)" % e)
         return net
     except Exception as e:
         print("snn: load failed (%s), creating default" % e)
@@ -130,10 +173,44 @@ class SNNVectorized(SNN):
                    inh_subtype="pv"):
         n = super().add_neuron(neuron_id, ntype, threshold, decay,
                                registered_at, inh_subtype)
-        # 结构变化后立即重建缓存（外部可能直接读 _output_ids）
-        self._cache_valid = False
-        self._build_cache()
+        # 2026-12-28：原实现每次 add_neuron 都 _build_cache() 全量重建
+        # （5 个 np.array listcomp + 一次 O(N) 的 _output_ids 比较）——冷启动
+        # 恢复语义域 578 个神经元时是 578 × O(N)，实测 _encode_signal 12.6s
+        # （profile：24M 次 __eq__、578 次 _build_cache）。
+        # 改成增量维护：数组长度跟 neurons 对齐（必要时补零扩展，C 层 memcpy），
+        # 只改该 id 的 5 个标量 + 需要时追加 _output_ids。
         self._needs_sync = True
+        try:
+            i = int(neuron_id)
+            nn = len(self.neurons)
+            if not self._cache_valid:
+                # 缓存本就失效：不必每次 add 都重建（冷启动 578 次 add 会
+                # 578 × O(N)）。等下一次 _ensure_cache() 统一重建即可；
+                # 仅当数组从未建过（首次使用）时才建一次。
+                if not hasattr(self, "_thr"):
+                    self._build_cache()
+                return n
+            if i < 0 or i >= nn:
+                self._cache_valid = False
+                self._build_cache()
+                return n
+            grow = nn - int(self._thr.shape[0])
+            if grow > 0:
+                self._thr = np.concatenate([self._thr, np.zeros(grow, np.float32)])
+                self._ref = np.concatenate([self._ref, np.zeros(grow, np.int32)])
+                self._mem = np.concatenate([self._mem, np.zeros(grow, np.float32)])
+                self._decay = np.concatenate([self._decay, np.zeros(grow, np.float32)])
+                self._refr = np.concatenate([self._refr, np.zeros(grow, np.int32)])
+            self._thr[i] = n.threshold
+            self._ref[i] = n.refractory_until
+            self._mem[i] = n.membrane
+            self._decay[i] = n.decay
+            self._refr[i] = n.refractory
+            if n.neuron_type == NeuronType.OUTPUT and i not in self._output_ids:
+                self._output_ids.append(i)
+        except Exception:
+            self._cache_valid = False
+            self._build_cache()
         return n
 
     def remove_neuron(self, neuron_id: int) -> bool:
@@ -239,6 +316,9 @@ class SNNVectorized(SNN):
             gain = n.gain
             for tgt, conn in self.out_edges.get(n_id, {}).items():
                 arrive_time = t + conn.step
+                if not conn._stp_touched:
+                    conn._stp_touched = True
+                    self._stp_touched.append(conn)
                 stp = conn.stp_factor(t)
                 rec = conn.receptor_factor()
                 eff_weight = conn.weight * gain * stp * rec
@@ -270,8 +350,8 @@ class SNNVectorized(SNN):
                 self._fire_history[n_id].pop(0)
             # 持久雪崩日志（不随 reset 清，跨推理累积）
             self._sustained_fire_log.append((t, n_id))
-            if len(self._sustained_fire_log) > 50000:
-                del self._sustained_fire_log[:10000]
+            if len(self._sustained_fire_log) > self.SUSTAINED_LOG_CAP:
+                del self._sustained_fire_log[:self.SUSTAINED_LOG_TRIM]
 
         if self.post_step_hook is not None:
             self.post_step_hook(t)

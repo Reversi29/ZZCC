@@ -1,0 +1,23 @@
+# 2026-12-27 加：此前没有 .dockerignore，`COPY . .` 把 data/ 整个打进镜像
+# （实测 data/ 18GB，镜像 27.3GB，构建要十几分钟）。
+# data/ 本来就通过 compose 挂载（./data:/app/config_data），不需要进镜像。
+
+# 运行数据（挂载提供，不打包）
+data/
+
+# Python 缓存
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+
+# 虚拟环境 / 本地工具
+.venv/
+venv/
+
+# 临时/备份文件
+*.bak
+*.tmp
+*.log
+.DS_Store

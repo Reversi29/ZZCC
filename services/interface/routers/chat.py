@@ -24,7 +24,7 @@ import time
 import uuid
 from typing import Annotated, Optional
 
-from fastapi import APIRouter, Depends, File, Header, HTTPException, UploadFile, status
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Header, HTTPException, UploadFile, status
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 
@@ -1055,9 +1055,46 @@ class SnnReplyResponse(BaseModel):
     data: dict
 
 
+async def _llm_teacher_task(signal, memory_context, snn_dec, llm_dec=None):
+    """LLM 教师蒸馏——响应发出后执行（2026-12-28）。
+
+    背景：原实现串在 snn_reply 请求路径上，每次聊天回复都要
+    `await engine._llm_reasoning(...)`（实测 ~5s，超时 30s）+ 
+    `train_from_feedback`（2.7s），端到端 7~8s。而这两步只产出学习信号，
+    不参与回复内容（回复已由 SNN 语块 / 算术结果给出）。
+    改为 Starlette BackgroundTasks：响应先返回，学习在后台完成。
+
+    失败不影响回复，仅记 warning。
+    """
+    try:
+        from services.brain import reasoning as _rsn
+        from services.brain import snn_region as _snn_mod
+
+        if llm_dec is None and getattr(_rsn.engine, "llm_api_key", None):
+            _llm_teach_res = await _rsn.engine._llm_reasoning(
+                signal, [], memory_context or {}, intent="chitchat",
+            )
+            if _llm_teach_res is not None:
+                llm_dec = _llm_teach_res.decision
+        if not llm_dec:
+            return
+        _was_correct = (snn_dec == llm_dec)
+        _train = _snn_mod.snn_region.train_from_feedback(
+            signal=signal,
+            correct_decision=llm_dec,
+            was_correct=_was_correct,
+            wrong_decision=snn_dec or llm_dec,
+        )
+        _log.info("chat llm_teach: snn=%s llm=%s correct=%s train=%s",
+                  snn_dec, llm_dec, _was_correct, _train.get("ok"))
+    except Exception as _exc:
+        _log.warning("chat llm_teach failed: %s", _exc)
+
+
 @router.post("/snn/reply", response_model=SnnReplyResponse)
 async def snn_reply(
     req: SnnReplyRequest,
+    background: BackgroundTasks,
     auth: str = Depends(verify_api_key),
 ):
     """SNN 智能体回复：把用户聊天消息送进 brain 推理，生成 bot 回复。
@@ -1069,6 +1106,7 @@ async def snn_reply(
 
     延迟导入 services.brain 避免循环依赖（brain 不 import chat）。
     """
+    _t_req0 = time.time()
     try:
         from models.brain import NeuralSignal, infer_modality as _inf_mod
         from services.brain import reasoning as _rsn, memory as _mem
@@ -1098,12 +1136,16 @@ async def snn_reply(
 
     # 推理（v2 引擎）
     from services.db import managed_session as _db_session
+    _t0 = time.time()
+    _tmark = []
     try:
         async with _db_session() as db:
             wm = _mem.working_memory.get_context(req.session_id or f"chat_snn_{signal.id}")
             memory_context = await _broker.retrieve_for_signal(db, signal.to_dict())
+            _tmark.append(("retrieve", time.time()))
             v2 = ReasoningEngineV2(_rsn.engine)
             cognition = await v2.reason(signal, wm, db, memory_context=memory_context)
+            _tmark.append(("reason", time.time()))
             await _mem.log_decision(db, {
                 "signal_id": cognition.signal_id,
                 "signal_type": signal.type,
@@ -1113,6 +1155,7 @@ async def snn_reply(
                 "reasoning": cognition.reasoning,
                 "actions": [a.to_dict() for a in cognition.actions],
             })
+            _tmark.append(("log_decision", time.time()))
             # 海马体写回闭环：SNN 聊天决策 → PG 情景/技能 + NebulaGraph 语义图谱。
             # 2026-12-05 用户洞察："海马体部分功能基于知识图谱，SNN→图谱没打通"。
             # 此前 snn_reply 只写 log_decision（PG），不调 broker.remember，
@@ -1120,47 +1163,39 @@ async def snn_reply(
             await _broker.remember_signal_and_cognition(
                 db, signal.to_dict(), cognition.to_dict(), []
             )
+            _tmark.append(("remember", time.time()))
             # LLM 教师蒸馏（聊天路径补接）：LLM 对比 SNN 决策，一致→强化 / 分歧→纠偏。
             # 此前 _llm_teach_snn 只在 /brain/ask(v1) 调用，聊天(v2)缺——用户最常走的路径无教师。
             # v2 对 chitchat 强制禁用 LLM（SNN 唯一回复源，用户 2026-12-01 设计），
             # 但教师蒸馏是学习信号非生成信号——这里单独调 LLM 作纯教师（不进决策）。
-            # 2026-12-09：补接聊天路径 LLM 蒸馏。LLM key 未配置时 llm_decision=None 自动跳过。
+            # 2026-12-28：改为响应后执行（BackgroundTasks）。原实现串在请求路径上：
+            # 每次 await LLM（~5s，超时 30s）+ train_from_feedback（2.7s）→ 端到端 7~8s。
+            # 这两步只产出学习信号、不参与回复内容，故移到响应发出之后。
+            _llm_dec = None
+            _snn_dec = None
             try:
-                _log.info("chat llm_teach: engine_key=%s llm_region_has=%s",
-                          bool(getattr(_rsn.engine, "llm_api_key", None)),
-                          any(isinstance(_r, dict) and _r.get("region") == "llm" and _r.get("has_result")
-                              for _r in ((cognition.memory_updates or {}).get("coordinator", {}) or {}).get("results", []) or []))
                 _coord = (cognition.memory_updates or {}).get("coordinator", {}) or {}
-                _results = _coord.get("results", []) or []
-                _llm_dec = None
-                _snn_dec = None
-                for _r in _results:
+                for _r in (_coord.get("results", []) or []):
                     if not isinstance(_r, dict):
                         continue
                     if _r.get("region") == "llm" and _r.get("has_result"):
                         _llm_dec = _r.get("decision")
                     if _r.get("region") == "snn" and _r.get("has_result"):
                         _snn_dec = _r.get("decision")
-                # 聊天路径 LLM 被禁用（v2 chitchat）→ 单独调一次作纯教师（不进决策）
-                if _llm_dec is None and getattr(_rsn.engine, "llm_api_key", None):
-                    _llm_teach_res = await _rsn.engine._llm_reasoning(
-                        signal, [], memory_context or {}, intent="chitchat",
-                    )
-                    if _llm_teach_res is not None:
-                        _llm_dec = _llm_teach_res.decision
-                if _llm_dec:
-                    _was_correct = (_snn_dec == _llm_dec)
-                    _train = _snn_mod.snn_region.train_from_feedback(
-                        signal=signal,
-                        correct_decision=_llm_dec,
-                        was_correct=_was_correct,
-                        wrong_decision=_snn_dec or _llm_dec,
-                    )
-                    _log.info("chat llm_teach: snn=%s llm=%s correct=%s train=%s",
-                              _snn_dec, _llm_dec, _was_correct, _train.get("ok"))
-            except Exception as _exc:
-                _log.warning("chat llm_teach failed: %s", _exc)
+            except Exception:
+                pass
+            background.add_task(_llm_teacher_task, signal, memory_context, _snn_dec, _llm_dec)
             await db.commit()
+            _tmark.append(("commit", time.time()))
+            # 慢请求分段耗时（冷启动首问 13~18s 时定位用）
+            _tot = (time.time() - _t0) * 1000
+            if _tot > 2000:
+                _prev = _t0
+                _parts = []
+                for _nm, _ts in _tmark:
+                    _parts.append("%s=%.0fms" % (_nm, (_ts - _prev) * 1000))
+                    _prev = _ts
+                _log.warning("snn_reply slow %.0fms | %s", _tot, ", ".join(_parts))
     except Exception as exc:
         _log.warning("snn_reply inference failed: %s", exc)
         cognition = None
@@ -1189,10 +1224,35 @@ async def snn_reply(
         _arith_reply = None
         try:
             _q_text = str((signal.payload or {}).get("text", "")) or str((request.question or ""))
-            from services.brain.arithmetic import solve as _arith_solve
-            _math_ok, _math_r = _arith_solve(_q_text)
-            if _math_ok:
-                _arith_reply = _math_r
+            # ── SNN 数学概念优先（2026-12-26，BRAIN_MATH_PERCEPTION）──
+            # 此前是「正则 solve 无条件算 → SNN 概念只用于事后决定显不显示」，
+            # 算术根本不经 SNN。现在先看 SNN 自己有没有点亮 math_* 概念
+            # （那是「运算符→概念」学到的边，不是查表）：
+            #   点亮 → 认可这是算式，再调 solve 出精确数值（脉冲网不做数值运算）
+            #   没点亮 → 不进入算术分支，回落到语块/概念回复
+            # 开关关（默认）时 snn_math_concepts 为 None → 走原逻辑，零回归。
+            _mu_arith = getattr(cognition, "memory_updates", {}) or {}
+            # 两种形态都要兼容：
+            #   走 coordinator（v2 正常路径）→ 按 region 名嵌套，
+            #       键是 memory_updates["snn"]["math_concepts"]（coordinator.py:490-505）
+            #   回退 v1.reason（plan 为 None）→ 扁平，
+            #       键是 memory_updates["math_concepts"]（snn_region._decode_output）
+            _snn_block = _mu_arith.get("snn")
+            if isinstance(_snn_block, dict):
+                _snn_math = _snn_block.get("math_concepts")
+            else:
+                _snn_math = _mu_arith.get("math_concepts")
+            if _snn_math is None:
+                # 老路径：SNN 数学通道未启用，保持原行为
+                from services.brain.arithmetic import solve as _arith_solve
+                _math_ok, _math_r = _arith_solve(_q_text)
+                if _math_ok:
+                    _arith_reply = _math_r
+            elif _snn_math:
+                from services.brain.arithmetic import solve as _arith_solve
+                _math_ok, _math_r = _arith_solve(_q_text)
+                if _math_ok:
+                    _arith_reply = _math_r
         except Exception:
             _arith_reply = None
         if _arith_reply is not None:
@@ -1228,10 +1288,20 @@ async def snn_reply(
             _q_text = str((signal.payload or {}).get("text", "")) or str((request.question or ""))
             _math_solved = None
             try:
-                from services.brain.arithmetic import solve as _arith_solve
-                _math_ok, _math_r = _arith_solve(_q_text)
-                if _math_ok:
-                    _math_solved = _math_r
+                # 与上方同一道门（SNN 数学概念优先）：三态语义
+                #   None（未启用/未训练）→ 老路径照旧
+                #   {}（SNN 说这不是算式）→ 不进入算术分支
+                #   非空 → 认可为算式，调 solve 出精确数值
+                _mu2 = getattr(cognition, "memory_updates", {}) or {}
+                _sb2 = _mu2.get("snn")
+                _snn_math2 = (_sb2.get("math_concepts")
+                              if isinstance(_sb2, dict)
+                              else _mu2.get("math_concepts"))
+                if _snn_math2 is None or _snn_math2:
+                    from services.brain.arithmetic import solve as _arith_solve
+                    _math_ok, _math_r = _arith_solve(_q_text)
+                    if _math_ok:
+                        _math_solved = _math_r
             except Exception:
                 _math_solved = None
             # SNN 真实输出编码：JSON（机器可读，前端结构化渲染）
@@ -1274,6 +1344,7 @@ async def snn_reply(
         }, ensure_ascii=False)
 
     # 作为 bot 消息插入聊天房间
+    _t_post0 = time.time()
     bot = await _get_or_create_snn_bot()
     bot_id = str(bot["id"])
     sid = f"${uuid.uuid4()}"
@@ -1285,6 +1356,18 @@ async def snn_reply(
         {"rid": req.room_id, "bot": bot_id, "body": reply_text,
          "cid": f"snn-{int(time.time() * 1000)}-{uuid.uuid4().hex[:8]}", "sid": sid},
     )
+    try:
+        _t_end = time.time()
+        if (_t_end - _t_req0) * 1000 > 2000:
+            _log.warning(
+                "snn_reply total %.0fms | pre=%.0fms(到推理前) post=%.0fms(落消息+bot) rest=%.0fms",
+                (_t_end - _t_req0) * 1000,
+                (_t0 - _t_req0) * 1000,
+                (_t_end - _t_post0) * 1000,
+                max(0.0, (_t_end - _t_req0) * 1000 - (_t0 - _t_req0) * 1000
+                    - (_t_end - _t_post0) * 1000))
+    except Exception:
+        pass
     return {"ok": True, "data": {
         "event_id": sid,
         "room_id": req.room_id,

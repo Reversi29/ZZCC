@@ -24,6 +24,36 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Dict, List, Optional
 
+# 六槽时间轨迹采集（F1/F6 读出的数据源）。
+# 延迟导入而非模块级：snn.py 是包内最底层模块，`trajectory_readout` 又
+# 需要 import snn 的兄弟模块，模块级相对导入会在包初始化早期形成循环。
+# 采集点已用 `_capture_trajectory_enabled()` 做开关判断，未开启时根本不
+# 触碰该模块，延迟导入的首次开销只落在开启采集的调用上。
+_TRAJ_MOD = None
+
+
+def _traj_mod():
+    """惰性获取 trajectory_readout 模块。"""
+    global _TRAJ_MOD
+    if _TRAJ_MOD is None:
+        try:
+            from . import trajectory_readout as _m
+            _TRAJ_MOD = _m
+        except Exception:
+            _TRAJ_MOD = False
+    return _TRAJ_MOD or None
+
+
+def _capture_trajectory_enabled() -> bool:
+    """是否采集六槽时间轨迹（BRAIN_CAPTURE_TRAJECTORY=1）。"""
+    m = _traj_mod()
+    if m is None:
+        return False
+    try:
+        return m.capture_enabled()
+    except Exception:
+        return False
+
 
 # ─── 神经元类型 ───────────────────────────────────────────────
 class NeuronType(Enum):
@@ -189,6 +219,10 @@ class Connection:
     _receptor_d1_factor: float = 1.0
     _receptor_d2_factor: float = 1.0
 
+    # 惰性 STP 重置标记（2026-12-28）：本推理周期该边是否被传播触达。
+    # reset_stp 只重置 touched 边；标记避免同一窗口内重复 append。
+    _stp_touched: bool = False
+
     def receptor_factor(self) -> float:
         """受体亚型调制因子（静态）。
 
@@ -344,6 +378,29 @@ class SNN:
 
     TOPOLOGY_VERSION = 2  # v2: 输入层 0-15(信号类型+紧急度+金额分桶+详情)
 
+    # ── 持久雪崩日志的规模/落盘取舍（2026-12-25 纳入持久化）──
+    # 语义：_sustained_fire_log 是「不随 reset 清空、跨推理累积」的放电事件流，
+    # 供 emergence_probe.compute_criticality 重建放电雪崩（alpha/branch_ratio）。
+    # 它此前只活在进程内存里 → 冷启动后恒为空 → 临界性被结构性写死成 0.5。
+    # 现在随 to_dict/from_dict 落盘，冷启动即可拿到真实雪崩样本。
+    SUSTAINED_LOG_CAP = 50000          # 内存上限(事件数)；超限一次删旧 SUSTAINED_LOG_TRIM 条
+    SUSTAINED_LOG_TRIM = 10000         # 超限时一次删除的旧事件数
+    SUSTAINED_LOG_PERSIST_MAX = 20000  # 落盘上限(只保留最近 N 条)
+    # 决策槽（与 snn_region.SNNRegion._OUTPUT_NEURONS 同一组）。
+    # 早停稳定判据只在这 6 个槽里选 top——若允许从全窗口放电集里选，top 会
+    # 在决策槽与 body/output 区的几千个中间神经元之间乱跳，连续同 top 最长
+    # 只有 1~2，N=2 永远攒不满 → 早停形同禁用（实测 N=2 与 N=0 逐位相同）。
+    DECISION_SLOTS = frozenset((32, 33, 34, 35, 36, 37))
+    # 体积实测(18504 神经元网络、t 达 1e6、json.dump(indent=2) 与 SNN.save 一致):
+    #   50000 条 [(t,nid),...] 朴素序列化 → 1.39MB(占 18.4MB 存档 7.6%)
+    #   50000 条 扁平整数数组            → 0.82MB
+    #   20000 条 扁平整数数组            → 0.32MB  ← 采用
+    # 取舍：日志是诊断数据不是权重，每步 _auto_save 都写它，1.4MB 的增量不值当；
+    # 而探针的 reliable 阈值只需雪崩数 ≥5，20000 事件足以切出上百个雪崩，
+    # 更早的旧样本对 alpha/branch_ratio 的估计没有增益 → 落盘只留尾部 20000。
+    # 编码形态：[t0,n0,t1,n1,...]（扁平整数数组）。相对 [[t,n],...] 在 indent=2
+    # 下省掉每对一个 [] 与换行，实测同数据量小约 40%。
+
     def __init__(self, num_neurons: int = 50):
         self.num_neurons = num_neurons
         self.neurons: list[Neuron] = [Neuron(id=i) for i in range(num_neurons)]
@@ -375,7 +432,7 @@ class SNN:
         self.history_window: int = 20  # 回溯窗口步数
         # 持久雪崩日志：不随 reset_learning_state 清空，跨推理累积。
         # 供 emergence_probe 临界性分析（雪崩统计需要跨多次推理的样本量）。
-        # 上限 50000 事件，防内存无限增长。
+        # 规模与落盘取舍见 SNN.SUSTAINED_LOG_CAP 处的说明。
         self._sustained_fire_log: list[tuple[int, int]] = []
 
         # 实际放电路径（方案E，2026-12-24）：本次/最近推理实际放电的兴奋神经元集。
@@ -386,6 +443,10 @@ class SNN:
 
         self.time: int = 0
         self._inhibitory_inputs: defaultdict[int, float] = defaultdict(float)
+        # 惰性 STP 重置（2026-12-28）：本推理周期被传播触达的边（reset_stp 只清这些）
+        self._stp_touched: list = []
+        # 上次 reset_stp 之后网络 STP 状态是否干净（True=无需全量扫描）
+        self._stp_clean: bool = False
 
     # ── 结构操作 ─────────────────────────────────────────────
 
@@ -660,6 +721,11 @@ class SNN:
                 # STP 短时程可塑性：突触传递效率随近期使用动态变化
                 # （dep 抗饱和 / fac 让弱信号重复累积变强）。纯乘法调制，
                 # 不碰权重/拓扑。
+                # 惰性 STP 重置（2026-12-28）：标记本周期被传播触达的边，
+                # reset_stp 只清 touched（原实现每次全量扫 12 万条边）。
+                if not conn._stp_touched:
+                    conn._stp_touched = True
+                    self._stp_touched.append(conn)
                 stp = conn.stp_factor(t)
                 # 受体亚型分化（Phase 4）：同一调质信号对不同突触分化效应。
                 # d1 促进传递 / d2 抑制传递 / none 无调制。纯静态乘法，
@@ -714,8 +780,8 @@ class SNN:
                 self._fire_history[n_id].pop(0)
             # 持久雪崩日志（不随 reset 清，跨推理累积）
             self._sustained_fire_log.append((t, n_id))
-            if len(self._sustained_fire_log) > 50000:
-                del self._sustained_fire_log[:10000]
+            if len(self._sustained_fire_log) > self.SUSTAINED_LOG_CAP:
+                del self._sustained_fire_log[:self.SUSTAINED_LOG_TRIM]
         # _recent_fire 已在 4b 步（结构可塑性之前）记录，此处不重复。
 
         # 6.5 阶段3：筛选规则可学钩子（region 注入，默认 None）
@@ -1717,7 +1783,7 @@ class SNN:
         self.history_window: int = 20  # 回溯窗口步数
         # 持久雪崩日志：不随 reset_learning_state 清空，跨推理累积。
         # 供 emergence_probe 临界性分析（雪崩统计需要跨多次推理的样本量）。
-        # 上限 50000 事件，防内存无限增长。
+        # 规模与落盘取舍见 SNN.SUSTAINED_LOG_CAP 处的说明。
         self._sustained_fire_log: list[tuple[int, int]] = []
 
         # 实际放电路径（方案E，2026-12-24）：本次/最近推理实际放电的兴奋神经元集。
@@ -1728,6 +1794,10 @@ class SNN:
 
         self.time: int = 0
         self._inhibitory_inputs: defaultdict[int, float] = defaultdict(float)
+        # 惰性 STP 重置（2026-12-28）：本推理周期被传播触达的边（reset_stp 只清这些）
+        self._stp_touched: list = []
+        # 上次 reset_stp 之后网络 STP 状态是否干净（True=无需全量扫描）
+        self._stp_clean: bool = False
 
         # ── 持续学习状态 ──
         self._ewc_importance: dict[tuple[int, int], float] = defaultdict(float)
@@ -1830,6 +1900,36 @@ class SNN:
         self._total_decisions: int = 0
         self._recent_decisions: list[bool] = []  # True=正确, False=错误
 
+        # ── 决策稳定早停（2026-12-25 修复）──────────────────────────
+        # 旧条件 `fired_outputs and step >= 3`：只看「有没有任何输出槽放电」，
+        # 不看「是不是正确的槽」，也不看决策是否稳定。
+        # 实测后果（63 条真实生产 len20 输入，36 号槽 no_action 命中率）：
+        #   禁早停跑满 10 步 → 63/63 = 100.0%
+        #   旧早停 step>=3   → 39/63 =  61.9%
+        # 36 号槽首次放电步分布 {3:34, 4:3, 5:2, 8:2, 9:22}——46% 在 step 4 之后，
+        # 旧早停在 step 3~4 就退出，抓不到。更荒谬的是：只注入 1 个神经元(nid=7)
+        # 能让 36 号槽 100/100 命中（恰好在 step 3 放电赶上早停），而 20 点真实
+        # 输入只有 61.9%——早停系统性把「1 个神经元」抬得比「20 点真实输入」还高。
+        #
+        # 新条件：同一 top 输出槽连续 N 步不变（决策稳定）才早停。
+        #   N=0  禁用早停（跑满 n_steps）
+        #   N=-1 恢复旧行为（step >= 3 就 break，保留回退能力）
+        #   N=2  默认（决策稳定 2 步）
+        # 环境变量 BRAIN_EARLY_STOP_STABLE_N 覆盖；非法值静默回退默认 2。
+        self.early_stop_stable_n: int = self._parse_early_stop_stable_n(
+            _os.environ.get("BRAIN_EARLY_STOP_STABLE_N", "2")
+        )
+        # 最近一次推理的稳定早停诊断（不改返回契约，纯观测）
+        self._last_early_stop_info: dict = {}
+
+    @staticmethod
+    def _parse_early_stop_stable_n(raw) -> int:
+        """解析早停稳定步数。非法/缺失 → 默认 2（-1 与 0 是合法语义值）。"""
+        try:
+            return int(str(raw).strip())
+        except (TypeError, ValueError):
+            return 2
+
     def reset(self):
         """重置所有神经元状态和待传播事件(用于训练后验证)"""
         for n in self.neurons:
@@ -1858,17 +1958,37 @@ class SNN:
                 conn._receptor_d2_factor = self.receptor_d2_factor
 
     def reset_stp(self):
-        """重置所有边的 STP 瞬时态（短时程可塑性）。
+        """重置 STP 瞬时态（短时程可塑性）。
 
         STP 是短时程态——只在单次推理周期内有意义。
         跨周期残留会让多次连续推理无限累积 dep（全部边被抑制到底）。
         重置点：step_with_learning 每次调用开头（推理周期起点）。
+
+        2026-12-28：惰性重置。只重置本周期被传播触达过的边
+        （conn._stp_touched 标记，在传播循环里打标）。原实现每次全量遍历
+        12 万条边（实测 6.9ms/推理，占一次推理耗时约 30%）。
+        全量扫描仅在首次调用 / 外部直接改过 conn.st_*（测试场景）时执行一次。
         """
+        touched = self._stp_touched
+        if touched:
+            for conn in touched:
+                conn.st_dep = 0.0
+                conn.st_fac = 0.0
+                conn.st_last_fire = -1
+                conn._stp_touched = False
+            touched.clear()
+            self._stp_clean = True
+            return
+        if self._stp_clean:
+            # 上次重置后无传播触达 → 状态本就干净，跳过全量扫描
+            return
+        # 兼容：首次调用 / 外部直接改 conn.st_*（测试/探针）→ 全量清一次
         for src_neuron in self.out_edges:
             for tgt, conn in self.out_edges[src_neuron].items():
                 conn.st_dep = 0.0
                 conn.st_fac = 0.0
                 conn.st_last_fire = -1
+        self._stp_clean = True
 
     def reset_learning_state(self):
         """重置学习状态(不重置网络权重)。用于推理前清理。
@@ -2244,6 +2364,52 @@ class SNN:
 
     # ── 持续学习核心方法 ──────────────────────────────────────
 
+    def _top_fired_output(
+        self,
+        outputs: dict[int, bool],
+        fired_this_window: set[int] | None = None,
+    ) -> Optional[int]:
+        """本步放电的输出槽中驱动分最高者（早停稳定判据的 top）。
+
+        判据为什么必须是「本步放电的槽」而不是「全槽最高分」：
+        驱动分是前驱累积（谁连过来、权重多大）的函数，信号在 step 1-2 就
+        全部传播完，全槽最高分从 step 1 起就恒定等于最终赢家——用它做稳定
+        计数会在 step 2 就退，实测 36 号槽命中率反而掉到 16/63（更差）。
+        只有「该槽这一步真的放电」才证明决策在物理上已定型。
+
+        无输出槽放电（传播间隙步）→ 返回 None，调用方保持上一次的 top
+        与连续计数不变（见 step_with_learning 里 _prev_top 的注释）。
+
+        Args:
+            outputs: self.step() 返回的 {nid: is_firing}
+            fired_this_window: 窗口内累计放电集，用于驱动分（可选）。
+                缺省时退化为用本步放电集。
+        """
+        fired = [nid for nid, v in outputs.items() if v]
+        if not fired:
+            return None
+        # 只在**决策槽**里选 top。旧实现拿全窗口放电集 srcs（含 body/output
+        # 里几千个神经元）做驱动分，于是 top 会在 36 → 37 → 8925 → 32 → 6345
+        # 之间乱跳：实测 60 条真实输入的最长连续同 top 只有 1（48 条）或 2
+        # （12 条），永远攒不满 N=2 → 早停从未触发，N=2 与 N=0 结果逐位相同。
+        slots = [n for n in fired if n in self.DECISION_SLOTS]
+        if not slots:
+            return None
+        srcs = [s for s in (fired_this_window or set(fired)) if s in self.DECISION_SLOTS]
+
+        def _score(out_nid: int) -> float:
+            n = self.neurons[out_nid] if 0 <= out_nid < len(self.neurons) else None
+            score = max(0.1, float(n.membrane or 0.0)) if n is not None else 0.1
+            for src_nid in srcs:
+                if src_nid == out_nid:
+                    continue
+                conn = self.out_edges.get(src_nid, {}).get(out_nid)
+                if conn is not None:
+                    score += conn.weight
+            return score
+
+        return max(slots, key=_score)
+
     def step_with_learning(
         self,
         input_neurons: list[int],
@@ -2328,6 +2494,18 @@ class SNN:
         # 而非只有最终单发决策。不改变权重/拓扑，纯观测副产品。
         activity_trace: list[dict] = []
 
+        # ── 六槽时间轨迹采集（F1/F6 读出的数据源）──
+        # 为什么需要：生产 `_decode_output` 用 `membrane[-1]`（末帧）+ argmax，
+        # 而输出层放电后膜电位清零，末帧读到的恰是「刚放电完的 0」。
+        # 六槽 10 步留下的 60 个膜电位值被压成 6 维再 argmax，轨迹信息全扔。
+        # 离线实测（_ANALYSIS_l1_l2_loss.md）：这 60 维携带 1.758 bits，
+        # 比 L1 内部放电集（1.394）还多。
+        # 采集开销：每步只读 6 个 float，相对全网 18504 神经元步进可忽略。
+        # 默认关（BRAIN_CAPTURE_TRAJECTORY=1 开启），保证未启用读出改造时
+        # 行为与存档逐位不变。
+        _capture_traj = _capture_trajectory_enabled()
+        _slot_traj: list[list[float]] = []
+
         # ── 时间步数自适应：时序帧序列是逐帧展开，帧数即所需步数 ──
         # 视觉/声学时序注入（temporal_weights）要求每帧一个时间步。
         # 固定 10 步 + 输出早停会截断长时序（DVS 16 帧只展开 4 帧，
@@ -2337,6 +2515,16 @@ class SNN:
         n_steps = max(10, n_temporal)
         # 安全阀：避免病态输入导致无限循环（上限 64 步，超过即截断）
         n_steps = min(n_steps, 64)
+
+        # ── 决策稳定早停：每步 top 输出槽追踪状态 ──
+        # _prev_top = 上一步的 top 输出槽 id（本步无输出放电时保持上一次的值，
+        # 不清零——清零会让「3、5、7、9 步各放一次 36 号槽」的稀疏轨迹
+        # 永远攒不满连续计数，等于禁用早停；而不清零才能表达
+        # 「决策赢家一直是 36，只是它间歇放电」这种真实稳定形态）。
+        _prev_top: Optional[int] = None
+        _stable_count: int = 0
+        self._last_early_stop_info = {"mode": self.early_stop_stable_n, "step": n_steps,
+                                      "top": None, "stable": 0}
 
         # 运行多个时间步（信号需要传播）
         for step in range(n_steps):
@@ -2352,6 +2540,15 @@ class SNN:
                 self.inject_weighted(temporal_weights[step])
             outputs = self.step()
             active = self.get_active_neurons()
+            # ── 六槽时间轨迹采集 ──
+            # 位置必须在 step() 之后：此时膜电位已走完
+            # 「衰减 → 到达累加 → update_firing（放电者清零）」全流程，
+            # 记录的是「本步结束时的六槽膜电位」。放电槽该步记 0、
+            # 未放电槽记衰减后残值——与离线诊断脚本 _diag_* 口径一致。
+            # 必须在这里而不是循环外采样：膜电位是单步瞬态，
+            # 循环外读到的只有末帧，正是生产读出丢掉轨迹信息的原因。
+            if _capture_traj:
+                _traj_mod().record_step(_slot_traj, self.neurons)
             # 先累积窗口放电集，再记录帧——这样每帧能带上「截至本步的窗口累计」。
             # active 是瞬时布尔（is_firing，放电后膜电位清零+不应期，下一步即 False），
             # 单步只能抓到 3-5 个；窗口累计才是本次推理真实激活的神经元集合。
@@ -2391,10 +2588,41 @@ class SNN:
             # 如果输出已稳定，提前退出（仅当无时序帧待注入时）
             # 时序注入未跑完（step < n_temporal）时不早停——
             # 视觉/声学帧序列要求完整展开，输出早停会丢弃后续帧。
+            # 这个前置保护与早停模式无关，任何 N 下都必须保留。
             if not (temporal_weights and step < n_temporal):
-                fired_outputs = [nid for nid, v in outputs.items() if v]
-                if fired_outputs and step >= 3:
-                    break
+                _mode = self.early_stop_stable_n
+                if _mode == -1:
+                    # 旧行为回退：只要本步有任何输出槽放电且 step>=3 就退。
+                    # 已知缺陷：不判「是否正确槽」也不判「是否稳定」，
+                    # 真实 len20 输入下 36 号槽命中率只有 61.9%（见 __init__ 注释）。
+                    fired_outputs = [nid for nid, v in outputs.items() if v]
+                    if fired_outputs and step >= 3:
+                        self._last_early_stop_info = {
+                            "mode": -1, "step": step + 1, "top": None,
+                            "stable": 0,
+                        }
+                        break
+                elif _mode > 0:
+                    # 新行为：同一 top 输出槽连续 N 步不变才退。
+                    # top 判据 = 「本步放电的输出槽中驱动分最高者」。
+                    # 为什么必须限定在「本步放电」的槽里：驱动分（前驱累积）
+                    # 在信号传播完就定型，step1 起 top 恒等于最终赢家——
+                    # 用全槽最高分会 step 2 就退，36 号槽命中率反而掉到 16/63。
+                    # 只有「该槽这一步真的放电」才证明决策在物理上已定型。
+                    _top = self._top_fired_output(outputs, _fired_this_window)
+                    if _top is not None:
+                        if _top == _prev_top:
+                            _stable_count += 1
+                        else:
+                            _prev_top = _top
+                            _stable_count = 0
+                        if _stable_count >= _mode:
+                            self._last_early_stop_info = {
+                                "mode": _mode, "step": step + 1,
+                                "top": _top, "stable": _stable_count,
+                            }
+                            break
+                # _mode == 0：禁用早停，跑满 n_steps（诊断/离线评测用）
 
         # ── 微学习 ──
         # 1. 更新 EWC 重要性
@@ -2424,6 +2652,12 @@ class SNN:
         # ── 活动流：附加到返回值（不改变既有返回契约，纯新增键）──
         # 调用方（snn_region._decode_output 等）可读取逐帧放电序列做流式消费。
         self._last_activity_trace = activity_trace
+        # ── 六槽时间轨迹：存实例属性而非追加返回值 ──
+        # 为什么不做成第 5 个返回值：全仓 32 个调用点都是 4 元组解包
+        # （`_, _, _, act = ...`），追加一项会全部抛 ValueError。
+        # 与 `_last_activity_trace` 同模式（实例属性 + 空值兜底），零破坏。
+        # 未开启采集时置 None，消费方据此判断「没采集」而不是「轨迹全零」。
+        self._last_slot_trajectory = _slot_traj if _capture_traj else None
         return outputs, boundary_detected, window_fires, activity_trace
 
     def _micro_learn(
@@ -2513,6 +2747,53 @@ class SNN:
                 "output": [int(x) for x in grp.get("output", [])],
             }
 
+    # ── 持久雪崩日志的序列化（2026-12-25）─────────────────────
+    # 编码：扁平整数数组 [t0,n0,t1,n1,...]，取尾部 SUSTAINED_LOG_PERSIST_MAX 条。
+    # 为什么扁平而非 [[t,n],...]：两者信息等价，但 json.dump(indent=2) 下每个
+    # 内层列表都要独占一行 + 两个方括号，实测同样 50000 条差 ~40%（1.39→0.82MB）。
+    # 为什么只留尾部 20000：见 SNN.SUSTAINED_LOG_CAP 处的体积实测与取舍说明。
+
+    def _sustained_fire_log_to_dict(self) -> list:
+        """持久雪崩日志 → JSON 友好的扁平整数数组（尾部截断）。"""
+        log = getattr(self, "_sustained_fire_log", None)
+        if not log:
+            return []
+        tail = log[-self.SUSTAINED_LOG_PERSIST_MAX:]
+        flat = []
+        for ev in tail:
+            try:
+                t, nid = ev
+                flat.append(int(t))
+                flat.append(int(nid))
+            except (TypeError, ValueError):
+                continue  # 脏条目跳过，不让一条坏数据毁掉整个存档
+        return flat
+
+    def _sustained_fire_log_from_dict(self, data) -> None:
+        """恢复持久雪崩日志（向后兼容：缺失/损坏/旧格式一律降级为空列表，不抛）。
+
+        兼容两种历史形态：
+        - 扁平整数数组 [t0,n0,t1,n1,...]（本版写入格式）
+        - 二元组列表 [[t,n],[t,n],...]（旧 to_dict 若有手工导出的形态）
+        """
+        out: list[tuple[int, int]] = []
+        if isinstance(data, (list, tuple)) and data:
+            if isinstance(data[0], (list, tuple)):
+                for ev in data:
+                    try:
+                        out.append((int(ev[0]), int(ev[1])))
+                    except (TypeError, ValueError, IndexError):
+                        continue
+            else:
+                for i in range(0, len(data) - 1, 2):
+                    try:
+                        out.append((int(data[i]), int(data[i + 1])))
+                    except (TypeError, ValueError):
+                        continue
+        if len(out) > self.SUSTAINED_LOG_CAP:
+            out = out[-self.SUSTAINED_LOG_CAP:]
+        self._sustained_fire_log = out
+
     def to_dict(self) -> dict:
         """序列化为 JSON 可存储字典。"""
         neurons = []
@@ -2549,6 +2830,19 @@ class SNN:
                     "receptor_type": conn.receptor_type,
                     "memory_stage": conn.memory_stage,
                 })
+        d = self._meta_dict()
+        d["neurons"] = neurons
+        d["edges"] = edges
+        return d
+
+    def _meta_dict(self) -> dict:
+        """除 neurons / edges 之外的元数据（二进制存档 meta 区 + JSON 顶层键）。
+
+        单独拆出来的原因（2026-12-28，阶段 2）：增量写只改变了的记录，
+        但 meta 区（ewc_importance / sustained_fire_log / registered_at …）
+        必须跟着更新，否则磁盘上的 ewc 永远是旧值。而 to_dict() 里构造
+        neurons/edges 两个大列表要 500ms+，增量写只需要 meta（~20ms）。
+        """
         return {
             "topology_version": self.TOPOLOGY_VERSION,
             "num_neurons": self.num_neurons,
@@ -2610,8 +2904,6 @@ class SNN:
             # 零度回收状态(持久化:重启后考察期/回收语义完整)
             "recycled_nodes": sorted(self._recycled),
             "registered_at": {str(k): v for k, v in self._registered_at.items()},
-            "neurons": neurons,
-            "edges": edges,
             "ewc_importance": self.get_ewc_importance(),
             # EWC 固化参数(随 readiness 自适应, 持久化后跨重启稳定)
             "ewc_alpha": self.ewc_alpha,
@@ -2647,6 +2939,11 @@ class SNN:
             "hebbian_autonomy": self._hebbian_autonomy,
             # 位编码组注册表(概念专属位输出, 持久化后跨重启可解码)
             "bit_groups": self._bit_groups_to_dict(),
+            # 持久雪崩日志(扁平整数数组, 尾部 20000 条)。
+            # 用途: 冷启动后 emergence_probe.compute_criticality 能拿到真实雪崩样本，
+            # 而不是因日志恒空把临界性写死成中性 0.5。
+            # 向后兼容: 旧存档无此键 → from_dict 用默认空列表。
+            "sustained_fire_log": self._sustained_fire_log_to_dict(),
         }
 
     @classmethod
@@ -2857,9 +3154,11 @@ class SNN:
         net._hebbian_autonomy = float(
             data.get("hebbian_autonomy", net._hebbian_autonomy))
         net._bit_groups_from_dict(data.get("bit_groups") or {})
+        # 持久雪崩日志恢复（向后兼容：旧存档无此键 → 默认空列表，不抛）
+        net._sustained_fire_log_from_dict(data.get("sustained_fire_log") or [])
         return net
 
-    def save(self, path: str) -> bool:
+    def save(self, path: str, force_json: bool = False) -> bool:
         """保存到 JSON 文件（原子写，防写中断/并发写损坏）。
 
         2026-12-21 修复：原实现直接 `open(path, "w")` 覆盖写，两个风险——
@@ -2869,34 +3168,176 @@ class SNN:
         现改为 写临时文件 → fsync → os.replace 原子替换。POSIX 下 os.replace
         是原子操作：任何时刻目标文件要么是完整的旧版、要么是完整的新版，
         永不出现截断或半写状态。临时文件与目标同目录（保证同文件系统）。
+
+        2026-12-28 二进制存档（阶段 1）：环境变量 BRAIN_SNN_BIN 分档灰度——
+          ""     纯 JSON（默认，零回归）
+          "read" 读优先 .bin（缺失/损坏回退 JSON），仍只写 JSON
+          "rw"   读优先 .bin，写 JSON + 写 .bin 镜像（过渡期，双保险）
+          "write" 读优先 .bin，只写 .bin（JSON 不再更新）
+
+        2026-12-28（阶段 2 收尾）"write" 模式改为**周期 JSON 快照**：
+        每 BRAIN_SNN_JSON_INTERVAL 秒（默认 600）或 force_json=True（关机钩子）
+        仍写一次 JSON。原因：宿主机运维脚本（snn_health / snn_structural_guard /
+        snn_drift_guard）与人读的都是 JSON，完全不写会让它们看到过期拓扑；
+        而请求路径上每次存盘写 42MB JSON 要 400~500ms。
         """
         import json
         import os
         import tempfile
-        try:
-            directory = os.path.dirname(os.path.abspath(path)) or "."
-            os.makedirs(directory, exist_ok=True)
-            # 同目录临时文件 + 唯一后缀（pid+随机），避免并发互相覆盖临时文件
-            fd, tmp_path = tempfile.mkstemp(
-                prefix=".snn_net_", suffix=".tmp", dir=directory
-            )
+        import time
+        _mode = os.environ.get("BRAIN_SNN_BIN", "").strip().lower()
+        _write_json = _mode != "write"
+        if not _write_json:
+            # 周期 JSON 快照（write 模式）
             try:
-                with os.fdopen(fd, "w", encoding="utf-8") as f:
-                    json.dump(self.to_dict(), f, ensure_ascii=False, indent=2)
-                    f.flush()
-                    os.fsync(f.fileno())
-                os.replace(tmp_path, path)  # 原子替换
-                return True
+                _iv = float(os.environ.get("BRAIN_SNN_JSON_INTERVAL", "600") or 600)
             except Exception:
-                # 临时文件残留时清理，不中断
+                _iv = 600.0
+            _now = time.time()
+            if force_json or (_now - float(getattr(self, "_last_json_dump", 0.0))) >= _iv:
+                _write_json = True
+        _write_bin = _mode in ("rw", "write")
+        _data = None
+        try:
+            if _write_json:
+                self._last_json_dump = time.time()
+                directory = os.path.dirname(os.path.abspath(path)) or "."
+                os.makedirs(directory, exist_ok=True)
+                # 同目录临时文件 + 唯一后缀（pid+随机），避免并发互相覆盖临时文件
+                fd, tmp_path = tempfile.mkstemp(
+                    prefix=".snn_net_", suffix=".tmp", dir=directory
+                )
                 try:
-                    if os.path.exists(tmp_path):
-                        os.unlink(tmp_path)
-                except OSError:
-                    pass
-                raise
+                    # 2026-12-28：json.dump(..., indent=2) 流式写实测 1923ms/62.6MB，
+                    # 改为 dumps(紧凑分隔符) + 单次 write 仅 375ms/41.4MB
+                    # （indent 让体积膨胀 1/3 且退化成大量小 write）。格式不变，
+                    # from_dict 读取路径零改动。
+                    _data = self.to_dict()
+                    _blob = json.dumps(_data, ensure_ascii=False,
+                                       separators=(",", ":"))
+                    with os.fdopen(fd, "w", encoding="utf-8") as f:
+                        f.write(_blob)
+                        f.flush()
+                        os.fsync(f.fileno())
+                    os.replace(tmp_path, path)  # 原子替换
+                except Exception:
+                    # 临时文件残留时清理，不中断
+                    try:
+                        if os.path.exists(tmp_path):
+                            os.unlink(tmp_path)
+                    except OSError:
+                        pass
+                    raise
+            if _write_bin:
+                # 二进制存档（阶段 2）：优先走 mmap 原地增量写——只写变了的记录
+                # （340 条边 0.7ms + 全量比对 87ms），整体重写则要 199ms + to_dict 82ms。
+                # 预留槽用尽 / 字符串池缺项 / 任何异常 → 回退整体重写（并扩容）。
+                try:
+                    from services.brain import netbin as _netbin
+                    from services.brain import netstore as _netstore
+                    _bp = _netbin.bin_path_for(path)
+                    _ok = False
+                    # JSON 刚由 _data 写出时，bin 也用同一份 _data 整体写：
+                    # 增量同步读的是「活」的 SNN（后台线程还在 tick），meta 里的
+                    # time / ewc_importance / sustained_fire_log 会和 JSON 差几个
+                    # tick。周期快照（10 分钟一次）和关机时多花 ~200ms，换 JSON
+                    # 与 bin 逐字节一致（可对账、可回滚）。
+                    if _data is None:
+                        try:
+                            _st = self._get_netstore(_bp)
+                            if _st is not None:
+                                _netstore.sync_from_snn(_st, self)
+                                self._netstore_sig = self._file_sig(_bp)
+                                _ok = True
+                                # 墓碑占比 >30% → 自动压实（丢墓碑 + 按 1.2 倍扩容）
+                                try:
+                                    if _netstore.should_compact(_st):
+                                        _n = _st.edge_count
+                                        _r = len(_st._free or []) / _n if _n else 0.0
+                                        self._drop_netstore()
+                                        _netstore.compact(_bp)
+                                        self._netstore_sig = self._file_sig(_bp)
+                                        import logging as _lg
+                                        _lg.getLogger(__name__).info(
+                                            "snn: 自动压实（墓碑 %d/%d = %.1f%%）",
+                                            int(_r * _n), _n, _r * 100.0)
+                                except Exception as _e:
+                                    import logging as _lg
+                                    _lg.getLogger(__name__).warning(
+                                        "snn: 自动压实失败 (%s)", _e)
+                        except Exception as _e:
+                            import logging as _lg
+                            _lg.getLogger(__name__).warning(
+                                "snn: 增量写失败，改整体重写 (%s)", _e)
+                            self._drop_netstore()
+                    if not _ok:
+                        if _data is None:
+                            _data = self.to_dict()
+                        self._drop_netstore()
+                        try:
+                            _seq = int(_netbin.inspect(_bp)["seq"]) + 1
+                        except Exception:
+                            _seq = int(getattr(self, "_bin_seq", 0)) + 1
+                        self._bin_seq = _seq
+                        # meta 区预留按当前 meta 体积的一半给（至少 256KB）：
+                        # meta（ewc_importance / sustained_fire_log …）只增不减，
+                        # 预留用尽就靠下一次整体重写扩容，给 50% 可让重写频率
+                        # 随 meta 增长按几何级数衰减。
+                        try:
+                            _mr = max(262144, int(_netbin.inspect(_bp)["meta_len"] * 0.5))
+                        except Exception:
+                            _mr = 262144
+                        _netbin.write_bin(_bp, _data, seq=_seq,
+                                          edge_headroom=16384, neuron_headroom=2048,
+                                          meta_reserve=_mr)
+                        self._netstore_sig = self._file_sig(_bp)
+                except Exception as _e:
+                    # 过渡期（rw）下 JSON 已落盘，bin 失败不阻断；write 模式必须报错
+                    import logging as _lg
+                    _lg.getLogger(__name__).warning(
+                        "snn: bin save failed (%s)", _e)
+                    if _mode == "write":
+                        return False
+            return True
         except Exception:
             return False
+
+    # ── 二进制存档句柄缓存（阶段 2）──
+
+    @staticmethod
+    def _file_sig(p: str):
+        import os
+        try:
+            s = os.stat(p)
+            return (s.st_ino, s.st_mtime_ns, s.st_size)
+        except OSError:
+            return None
+
+    def _get_netstore(self, bin_path: str):
+        """返回可复用的 NetStore（缓存 mmap）；文件缺失返回 None。"""
+        sig = self._file_sig(bin_path)
+        if sig is None:
+            self._drop_netstore()
+            return None
+        st = getattr(self, "_netstore", None)
+        if st is not None and getattr(self, "_netstore_sig", None) == sig:
+            return st
+        self._drop_netstore()
+        from services.brain import netstore as _netstore
+        st = _netstore.NetStore(bin_path, rw=True)
+        self._netstore = st
+        self._netstore_sig = sig
+        return st
+
+    def _drop_netstore(self) -> None:
+        st = getattr(self, "_netstore", None)
+        if st is not None:
+            try:
+                st.close(flush=False)
+            except Exception:
+                pass
+        self._netstore = None
+        self._netstore_sig = None
 
     def _ensure_inhibitory_connected(self) -> int:
         """幂等修复：确保抑制神经元有入边（能放电）。

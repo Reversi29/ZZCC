@@ -58,6 +58,28 @@ def _default_brain_config_dir() -> str:
     return configured
 
 
+def _on_disk_num_neurons(path: str) -> int:
+    """读磁盘存档的神经元数：二进制头优先（微秒级），否则回退 JSON 全量解析。
+
+    2026-12-28：_auto_save 的「神经元骤降保护」原来每次保存都 json.load
+    整个 60MB 存档（实测 316ms/次，占单次写盘 2.2s 的 14%）。二进制存档
+    头部就带计数，直接读文件头即可。返回 0 表示读不到（不阻断保存）。
+    """
+    try:
+        if os.environ.get("BRAIN_SNN_BIN", "").strip().lower() in ("read", "rw", "write"):
+            from services.brain import netbin as _netbin
+            _bp = _netbin.bin_path_for(path)
+            if os.path.exists(_bp):
+                return int(_netbin.read_num_neurons(_bp))
+        if os.path.exists(path):
+            import json as _json
+            with open(path, "r", encoding="utf-8") as _f:
+                return int(_json.load(_f).get("num_neurons", 0) or 0)
+    except Exception:
+        pass
+    return 0
+
+
 # ── 信号类型 → 输入神经元 ID 映射 ─────────────────────────────
 _SIGNAL_TO_NEURON = {
     "expense": 0,
@@ -233,6 +255,10 @@ _CONCEPT_LEARNED_DRIVE_BONUS = 1.6
 # 施加结构惩罚（×0.6），让 need_info 只在信息真正不足且
 # 其他输出较弱时胜出。
 _NEED_INFO_PENALTY = 0.4
+# need_info 惩罚的可配覆盖（BRAIN_NEED_INFO_PENALTY，默认空=用 0.4）。
+# 修完抑制符号反转后 need_info 可能重新成为赢家，需要按实测重新校准。
+_NEED_INFO_PENALTY_ENV: str = os.environ.get(
+    "BRAIN_NEED_INFO_PENALTY", "").strip()
 # 决策窗口速率编码加成系数：fires>=2 时每个额外放电 +0.5 倍竞争分
 _WINDOW_FIRE_BOOST = 0.5
 # 表征稳定判据的成熟边下限（ZZCC8）：低于此权重的边是未成熟探索边
@@ -343,6 +369,68 @@ _V1_THRESHOLD = 0.5         # V1/V2 神经元阈值
 _V2_2D_TOPO: bool = os.environ.get("BRAIN_V2_2D_TOPO", "0") == "1"
 _V2_ROWS = 7                # V2 网格行数（7×8=56 > 52，末 4 个 v2 索引跳过）
 _V2_COLS = 8                # V2 网格列数
+# ── V1 感知桥（BRAIN_V1_REVIVE=1 启用，默认关，零回归）─────────────
+# 决定性诊断（2026-12-25，revive-v1）：生产推理里 V1 实测 2/999 放电。
+# 根因不是阈值（V1 thr=0.5 比 body/output 主流 1.0 更低）也不是传导
+# （正确 API 注入后 V1→v2_concept 通），而是**输入通路缺失**：
+#   - V1 唯一注入通道是 payload["_visual_scan_temporal"]（图像/DVS 扫视时序）；
+#   - 纯文本信号无该字段 → V1 零注入 → 零放电；
+#   - _continuous_weights 显式跳过 int 键，_concept_vector 里 V1 nid 被丢。
+# 而 Layer1 感知层已算出 28 维 TextPerceptionChannel 特征（lexical 8 /
+# sentiment 6 / formality 4 / numeric 6 / structure 4），却只进 perception
+# 与感受层，从未进 V1——正是 roadmap 里 Layer1→Layer2 断掉的那一环。
+# 本桥把 28 维特征按对角线稀疏铺到 28×28 V1 网格（对角跨度保证 V1→V2
+# 拓扑覆盖多行多列），逐激活维出帧，走 temporal_weights 正规通道注入。
+# 稀疏度关键：全 784 铺满会饱和 v2_concept（实测 52/52），只取 top-k 维。
+_V1_REVIVE: bool = os.environ.get("BRAIN_V1_REVIVE", "0") == "1"
+# 噪声底：感知通道特征值多在 0-0.5（如 lexical[0]=0.5、sentiment[0]=0.4），
+# 绝对阈值 0.5 会几乎全滤掉。用 0.05 只滤零/近零维，靠 top-k 控制稀疏。
+_V1_REVIVE_MIN = float(os.environ.get("BRAIN_V1_REVIVE_MIN", "0.05"))
+_V1_REVIVE_GAIN = float(os.environ.get("BRAIN_V1_REVIVE_GAIN", "0.4"))
+_V1_REVIVE_TOP = int(os.environ.get("BRAIN_V1_REVIVE_TOP", "6"))
+_V1_REVIVE_MAX_FRAMES = int(os.environ.get("BRAIN_V1_REVIVE_MAX_FRAMES", "6"))
+_V1_PERCEPTION_DIMS = 28    # lexical8+sentiment6+formality4+numeric6+structure4
+
+
+def _v1_perception_frames_from_features(features: Any) -> List[Dict[int, float]]:
+    """28 维感知特征 → V1 帧序列（供 temporal_weights 注入）。
+
+    映射：第 i 维 → V1 nid `_V1_BASE + i*(_V1_GRID+1)`（28×28 对角线，
+    对角跨度让 V1→V2 拓扑覆盖多行多列，不同维落在不同 V2 空间块）。
+    只保留值 >= _V1_REVIVE_MIN 的前 _V1_REVIVE_TOP 维（稀疏是判别力关键，
+    全 784 铺满会饱和 v2_concept 52/52）。
+    强度 `_V1_STRENGTH + _V1_REVIVE_GAIN*v`：下限 0.6 > 阈值/decay≈0.526
+    保证放电，随特征值线性加权保留梯度（0.6-1.0）。
+
+    Returns: [{v1_nid: strength}, ...]，无激活维返回 []。
+    """
+    if not isinstance(features, dict):
+        return []
+    try:
+        from services.brain.perception import CHANNELS as _CH
+    except Exception:
+        return []
+    dims: List[float] = []
+    for _name, _d in _CH.items():
+        vals = features.get(_name) or []
+        if not isinstance(vals, (list, tuple)):
+            vals = []
+        for i in range(getattr(_d, "dim", 0)):
+            try:
+                dims.append(float(vals[i]) if i < len(vals) else 0.0)
+            except (TypeError, ValueError):
+                dims.append(0.0)
+    dims = dims[:_V1_PERCEPTION_DIMS]
+    active = [(i, v) for i, v in enumerate(dims) if v >= _V1_REVIVE_MIN]
+    if not active:
+        return []
+    active.sort(key=lambda t: -t[1])
+    active = active[:_V1_REVIVE_TOP][:_V1_REVIVE_MAX_FRAMES]
+    frames: List[Dict[int, float]] = []
+    for i, v in active:
+        nid = _V1_BASE + i * (_V1_GRID + 1)
+        frames.append({nid: _V1_STRENGTH + _V1_REVIVE_GAIN * v})
+    return frames
 # ── V2→隐藏层连接（ZZCC8 方向2：空间概念参与决策归纳）──────
 # V2 是纯接收端（只被 V1 连入），未系统连到决策链路（实测 2/52 有出边、
 # 20 条中 5 条到核心区）。本开关让 V2 激活调制隐藏层 16-27（输出层的
@@ -372,6 +460,49 @@ _CONCEPT_RELAY_BASE = 230     # 概念中继神经元起点
 # 应比感觉通路（档位槽隐藏层）更有决策话语权。避免概念槽特异性
 # 学习（如 banana→reject）被隐藏层 escalate 路径压制。
 _CONCEPT_DRIVE_BOOST = 2.2
+# ── 解码端两个缺陷的开关（2026-12-25，默认全关，零回归）─────────
+# 缺陷 A：抑制源的符号反转。snn.py:649 的动力学里，抑制性源的边按
+#   `_inhibitory_inputs[tgt] += abs(weight)` 计入，effective = membrane - inh，
+#   即「压制目标」；而 _decode_output 里 `score += conn.weight * drive`
+#   对同一条正权边却「支持目标」——同一源在两侧语义相反。
+#   生产实测（18505 网）：36 号槽竞争分 80.6% 来自抑制源的正权边。
+# 打开后对抑制性源做符号感知：
+#   skip = 直接跳过（抑制源语义是压制，不是支持）
+#   neg  = 按 -abs(w)*drive 计入（镜像动力学 effective=membrane-inh）
+_DECODE_INH_SIGN: bool = os.environ.get("BRAIN_DECODE_INH_SIGN", "0") == "1"
+_DECODE_INH_SIGN_MODE: str = os.environ.get(
+    "BRAIN_DECODE_INH_SIGN_MODE", "neg").strip().lower()
+
+# ── 读出模式（F1/F6）：把六槽 10 步的膜电位轨迹读成决策分 ──────────
+# 生产原读出用 `membrane[-1]`（末帧）+ argmax。输出层放电后膜电位清零，
+# 末帧读到的恰是「刚放电完的 0」——决策最确定的时刻信号被抹掉。
+# 离线实测（_ANALYSIS_l1_l2_loss.md）：六槽 6×10 轨迹携带 1.758 bits，
+# 比 L1 内部放电集（1.394）还多；信息一直在，是读出方式扔掉的。
+#   BRAIN_READOUT=legacy  生产原行为（默认，零回归）
+#   BRAIN_READOUT=f1      连续峰值（固定公式，无参数无训练）
+#   BRAIN_READOUT=f6      可学习线性读出（无权重时自动回退 f1）
+# 注意：这是模块级常量，A/B 对比必须**分进程**（同进程改 os.environ 无效）。
+_READOUT_MODE: str = os.environ.get("BRAIN_READOUT", "legacy").strip().lower()
+
+
+def _readout_mode() -> str:
+    """当前读出模式。每次重读环境变量——便于测试内 monkeypatch 与热切换。"""
+    return os.environ.get("BRAIN_READOUT", "legacy").strip().lower()
+
+
+# 六槽 → 轨迹列下标。与 trajectory_readout.DECISION_SLOT_ORDER 必须同序，
+# 否则 f1/f6 会把 A 槽的峰值算到 B 槽头上（静默错位，无异常可查）。
+_SLOT_INDEX: Dict[int, int] = {32: 0, 33: 1, 34: 2, 35: 3, 36: 4, 37: 5}
+
+# 缺陷 B：概念中继加成无上界。判据 `src_nid >= _CONCEPT_RELAY_BASE(230)`
+#   在网络 id 域 0..18504 上命中 98.8% 神经元，而真实概念中继只有
+#   230..(230+槽数) 一段。打开后给判据加上界：
+#   BRAIN_CONCEPT_BOOST_MAX_ID 留空（默认）→ 用 ConceptRegistry 槽上限
+#   推导（_CONCEPT_NEURON_BASE + _MAX_CONCEPT_SLOTS - _CONCEPT_NEURON_BASE
+#   + 偏移 = _CONCEPT_RELAY_BASE + 槽数）；填数字 → 以该值为上界（含）。
+_CONCEPT_BOOST_BOUND: bool = os.environ.get("BRAIN_CONCEPT_BOOST_BOUND", "0") == "1"
+_CONCEPT_BOOST_MAX_ID_ENV: str = os.environ.get(
+    "BRAIN_CONCEPT_BOOST_MAX_ID", "").strip()
 _CONCEPT_RELAY_THRESHOLD = 0.95   # 概念中继阈值（大强度放电）
 _CONCEPT_RELAY_IN_WEIGHT = 0.4    # 概念 → 中继
 _CONCEPT_RELAY_OUT_WEIGHT = 0.25  # 中继 → 既有隐藏层（亚阈值调制，不触发 AND 门）
@@ -637,6 +768,9 @@ class SNNRegion:
                     "(%s) — preserving corrupt archive for recovery",
                     self.save_path,
                 )
+        # 2026-12-28（阶段 2）：启动快照——发版/重启前的状态留档，保留最近 3 份
+        self.snapshot_bin(tag="start")
+
         # 概念区冻结对齐: 概念预训练种子(220+)不参与结构可塑性演化
         self.snn.concept_freeze_start = _CONCEPT_NEURON_BASE
 
@@ -755,9 +889,27 @@ class SNNRegion:
         self.relay_learn_rate: float = 0.01     # 演化速率（极低，防撒网复现）
         self.relay_learn_max_targets: int = 8   # 目标集上限（种子 5 → 最多 8）
         # V1 视觉层（路径A，2026-12-21）：V1 样视网膜拓扑，默认关闭零回归
+        # BRAIN_V1_REVIVE=1 也隐含构造 V1 层（感知桥需要 V1 存在且阈值正确）。
         self._v1_enable: bool = (
             os.environ.get("BRAIN_V1_LAYER", "0") == "1"
         )
+        self._v1_revive_enable: bool = (
+            os.environ.get("BRAIN_V1_REVIVE", "0") == "1"
+        )
+        if self._v1_revive_enable:
+            self._v1_enable = True
+
+        # ── 数学感知通道（BRAIN_MATH_PERCEPTION=1，默认关）──
+        # 算式文本 → 24000+ 的分布式槽位（数字环/运算符/标记）。
+        # 只做感知（字符→放电），不判断「这是加法题」——运算符选择性
+        # 由网络从监督信号里学来（math_trainer），不是查表。
+        self._math_perception_enable: bool = (
+            os.environ.get("BRAIN_MATH_PERCEPTION", "0") == "1")
+        self._last_math_slots: list[int] = []
+        self._last_math_concepts: Optional[Dict[str, float]] = None
+        self._math_circuit_ready = False
+        # V1 感知桥帧序列（28 维感知特征 → V1 nid），_encode_signal 每信号重置
+        self._last_perception_temporal: Optional[List[Dict[int, float]]] = None
         self._v1_initialized: bool = False
         self.relay_learn_min_weight: float = 0.05  # 权重下限（保留核心投射）
         # 隐藏层活动度 EMA（中继放电后跟踪哪些隐藏层被驱动）
@@ -795,6 +947,12 @@ class SNNRegion:
         self.output_registry = OutputRegistry(_registry_path)
         # 概念槽注册器（开放集概念 → 概念输入神经元）
         self.concept_registry = ConceptRegistry(_registry_path)
+        # 概念槽 ID 集合（中继 ID 冲突守卫用，见 _ensure_concept_channel）。
+        # 概念槽已涨到 52 个（220-271），而中继公式 `230 + (nid-220)` 假设
+        # 只有 220-229 这 10 个 —— 270/281 个中继 ID 撞上别的概念槽。
+        # 守卫：目标若已是注册概念槽，就不再把它当中继（连边会把概念连到
+        # 无关业务概念上，WTA 还会写成 -1.8）。
+        self._concept_slot_ids = set(self.concept_registry._neuron_to_concept.keys())
 
         # ── A6: 基线预注册核心概念（概念区 220-232 补齐）──
         # 此前概念通道是信号驱动注册（_ensure_concept_channel 首次激活才建），
@@ -941,9 +1099,12 @@ class SNNRegion:
         audio = getattr(self, "_last_acoustic_temporal", None) \
             or getattr(self, "_last_timbre_temporal", None) or []
         visual = getattr(self, "_last_visual_temporal", None) or []
-        if not audio and not visual:
+        # V1 感知桥（BRAIN_V1_REVIVE=1）：28 维感知特征 → V1 帧序列。
+        # 与扫视时序互斥（_encode_signal 里二选一），不会叠加饱和 V2。
+        perception = getattr(self, "_last_perception_temporal", None) or []
+        if not audio and not visual and not perception:
             return None
-        n = max(len(audio), len(visual))
+        n = max(len(audio), len(visual), len(perception))
         merged: List[Dict[int, float]] = []
         for i in range(n):
             step: Dict[int, float] = {}
@@ -953,8 +1114,48 @@ class SNNRegion:
                 for nid, v in (visual[i] or {}).items():
                     # 视觉概念强度取高（不覆盖声学同 nid，防冲突）
                     step[nid] = max(step.get(nid, 0.0), v)
+            if i < len(perception):
+                for nid, v in (perception[i] or {}).items():
+                    step[nid] = max(step.get(nid, 0.0), v)
             merged.append(step)
         return merged
+
+    def _ensure_math_circuit(self) -> bool:
+        """确保数学感知回路就绪（幂等，只在首次成功时建边）。
+
+        回路 = 数字环/运算符/标记槽 → 饱和中继 → 五个 math 概念槽。
+        由 math_trainer 提供接线（它同时负责把历史存档里
+        DIGIT_TO_RELAY=0.05 时代留下的弱边刷新到当前常量值——旧边若不
+        刷新，中继 13×0.05=0.65 永远越不过阈值 1.0，概念恒不放电）。
+
+        诚实边界：这里只建「感知→中继→概念」的管道，运算符槽到概念的
+        选择性权重（初始 0.15 亚阈值）必须靠 math_trainer.train() 学，
+        本函数不写任何语义权重。
+        """
+        if self._math_circuit_ready:
+            return True
+        try:
+            from services.brain import math_trainer as _mt
+            _mt._ensure_slots(self.snn)
+            _mt._ensure_paths(self.snn, list(_mt.CONCEPT_NID))
+            self._math_circuit_ready = True
+            return True
+        except Exception as exc:
+            logger.debug("math circuit ensure failed: %s", exc)
+            return False
+
+    def _math_perception_neurons(self, text: str) -> List[int]:
+        """算式文本 → 感知槽列表（非算式返回空，不污染网络）。"""
+        if not text:
+            return []
+        try:
+            from services.brain import math_perception as _mp
+            enc = _mp.encode(text, 1.0)
+        except Exception:
+            return []
+        if not enc:
+            return []
+        return sorted(enc)
 
     def _encode_signal(self, signal: NeuralSignal) -> List[int]:
         """将 NeuralSignal 编码为 SNN 输入神经元列表(v2:含 payload 特征)。
@@ -1030,7 +1231,27 @@ class SNNRegion:
         if text and self._has_etymology():
             try:
                 nids = self._etymology_ch.encode_text(text)
+                # ── ID 冲突屏蔽（2026-12-26）──
+                # etymology_channel.py:44 的 `_SHU_TYPE_BASE = 240` 与概念槽
+                # 240-245（math_mul/math_sqrt/math_div/math_sub/
+                # query_weather/query_meeting）是同一批 ID——两处各自动态
+                # 分配，全仓没有统一分配器。后果：字「几」被判六书「象形」
+                # → 槽 241，而 241 就是 math_sqrt 概念槽，于是任何含「几」
+                # 的算式都直接点亮 math_sqrt（实测「3加5等于几」恒判 sqrt）。
+                # 屏蔽这 5 个 ID：数学概念只能经「运算符→概念」学到的边放电，
+                # 不能被字形通道旁路注入。语义上也是对的——六书类型本就
+                # 不该占用概念槽。
+                _math_concept_ids = frozenset()
+                if self._math_perception_enable:
+                    try:
+                        from services.brain.math_trainer import (
+                            CONCEPT_NID as _MC)
+                        _math_concept_ids = frozenset(_MC.values())
+                    except Exception:
+                        _math_concept_ids = frozenset()
                 for nid in nids:
+                    if nid in _math_concept_ids:
+                        continue
                     if nid not in neurons:
                         neurons.append(nid)
                 # ── 音素通道(语音多模态, 2026-12-12) ──
@@ -1369,6 +1590,45 @@ class SNNRegion:
         except Exception:
             pass
 
+        # ── V1 感知桥（BRAIN_V1_REVIVE=1，默认关，零回归）──────────
+        # 诊断（2026-12-25）：V1 在生产推理里 2/999 放电。V1 唯一注入通道是
+        # _visual_scan_temporal（图像/DVS 扫视时序），纯文本信号根本没有该
+        # 字段 → V1 零注入。Layer1 感知层算出的 28 维 TextPerceptionChannel
+        # 特征从未进 V1（roadmap 里 Layer1→Layer2 断链的那一环）。
+        # 这里把 28 维特征稀疏铺到 V1 网格，逐激活维出帧，随
+        # temporal_weights 走 step_with_learning 正规通道（不直写 .membrane）。
+        # 图像信号已有扫视时序时优先扫视（更精确的空间表征），桥只补文本通路。
+        try:
+            self._last_perception_temporal = None
+            if self._v1_revive_enable:
+                has_visual_temporal = bool(
+                    getattr(self, "_last_visual_temporal", None))
+                if not has_visual_temporal:
+                    feats = (signal.payload or {}).get("_perception_features")
+                    frames = _v1_perception_frames_from_features(feats)
+                    if frames:
+                        self._last_perception_temporal = frames
+                        self._stats["v1_revive_frames"] = (
+                            self._stats.get("v1_revive_frames", 0) + 1)
+        except Exception:
+            self._last_perception_temporal = None
+
+        # ── 数学感知（BRAIN_MATH_PERCEPTION=1，默认关）──
+        # 只对 text 信号生效：算式文本 → 数字环/运算符/标记槽。
+        # 非算式不注入（encode 返回空），所以普通对话零影响。
+        # 槽位强度统一走 input_neurons 的 strength，不额外改 gain，
+        # 避免打乱既有 AND 门的阈值算术。
+        self._last_math_slots = []
+        if self._math_perception_enable and sig_type == "text":
+            _mtext = str((signal.payload or {}).get("text", "") or "")
+            if _mtext and self._ensure_math_circuit():
+                _mslots = self._math_perception_neurons(_mtext)
+                if _mslots:
+                    self._last_math_slots = _mslots
+                    for _nid in _mslots:
+                        if _nid not in neurons:
+                            neurons.append(_nid)
+
         _out = neurons or [10]  # 默认 noise
         # 文字流公开摘要：最近一次编码的输入神经元（供看板可视化）
         self._last_text_neurons = list(_out)
@@ -1493,12 +1753,17 @@ class SNNRegion:
         连续通道承载"具体多大/多急",靠 STDP 学权重。
         """
         # 连续通道本身无出边(输入神经元),保证存在
+        _dirty = False
         for nid in (_MAG_NEURON, _URGENCY_CONT_NEURON):
+            if nid >= self.snn.num_neurons:
+                _dirty = True
             self._ensure_dynamic_neuron(nid, NeuronType.INPUT)
 
         # 中继子网:隔离既有 AND 门,靠 STDP/反馈学习收敛
         for i in range(_RELAY_COUNT):
             rid = _RELAY_START + i
+            if rid >= self.snn.num_neurons:
+                _dirty = True
             self._ensure_dynamic_neuron(rid, NeuronType.EXCITATORY)
             if len(self.snn.out_edges.get(rid, ())) == 0:
                 # 中继 → 既有隐藏层(弱调制,不触发 AND 门)
@@ -1509,6 +1774,7 @@ class SNNRegion:
                 # 破坏竞争比较(12 场景硬约束)。中继只调制隐藏层膜电位。
                 # 设定中继阈值
                 self.snn.neurons[rid].threshold = _RELAY_THRESHOLD
+                _dirty = True
 
         # 连续通道 → 各自专属中继层。
         # 饱和控制:注入强度 × 权重 ≤ 中继阈值,膜电位随强度线性变化。
@@ -1524,6 +1790,7 @@ class SNNRegion:
                 targets = [self.snn.neurons[rid].id for rid in relay_ids]
                 for rid in targets:
                     self.snn.connect(nid, rid, weight=_RELAY_IN_WEIGHT, step=1)
+                _dirty = True
                 logger.info(
                     f"snn_region: continuous channel {nid} → relay {targets} "
                     f"(w={_RELAY_IN_WEIGHT}, sub-threshold modulation)"
@@ -1535,7 +1802,12 @@ class SNNRegion:
         # 持续注入(sustain_weights)是关键:感觉输入持续存在,
         # 一次性注入会在传播后衰减,永远到不了阈值。
         self._relay_threshold_applied = True
-        self._auto_save()
+        # 2026-12-26：原来无条件落盘，而这个函数在 reason() 主路径上每轮
+        # 都被 _continuous_weights 调用 → 每轮推理写一次 32MB JSON（~2.9s），
+        # coordinator 的 800ms 预算必然超时。改为只有真正新建了神经元/连接
+        # 时才写盘（首次构建时写一次，之后纯内存幂等）。
+        if _dirty:
+            self._auto_save()
 
     def _apply_concept_wta(self) -> None:
         """概念区相互 WTA（2026-12-21，概念区全响应根因修复）。
@@ -1678,10 +1950,18 @@ class SNNRegion:
         经独立中继（216-221）连输出层（不连隐藏层，不破坏 AND 门）。
         感受→决策靠 STDP/反馈学习收敛，非人工语义映射。
         """
+        # 2026-12-26：原来末尾无条件 _auto_save()，而这个函数在 reason() 主路径
+        # 上每轮都被 _continuous_weights 调用 → 每轮写一次 32MB JSON（实测 5.4s，
+        # 是 coordinator 800ms 预算超时的第二个根因，第一个是 _ensure_concept_channel）。
+        _dirty = False
         for i, dim in enumerate(_SENTIENCE_DIM_ORDER):
             nid = _SENTIENCE_BASE + i
+            if nid >= self.snn.num_neurons:
+                _dirty = True
             self._ensure_dynamic_neuron(nid, NeuronType.INPUT)
             rid = _SENTIENCE_RELAY_BASE + i
+            if rid >= self.snn.num_neurons:
+                _dirty = True
             self._ensure_dynamic_neuron(rid, NeuronType.EXCITATORY)
             if len(self.snn.out_edges.get(rid, ())) == 0:
                 # 受体分化（Phase 4）：同一调质信号对不同输出边产生分化效应。
@@ -1698,9 +1978,12 @@ class SNNRegion:
                         self.snn.connect(rid, out_nid, weight=_SENTIENCE_RELAY_OUT_WEIGHT, step=1,
                                          receptor_type=rec)
                 self.snn.neurons[rid].threshold = _SENTIENCE_RELAY_THRESHOLD
+                _dirty = True
             if len(self.snn.out_edges.get(nid, ())) == 0:
                 self.snn.connect(nid, rid, weight=_SENTIENCE_RELAY_IN_WEIGHT, step=1)
-        self._auto_save()
+                _dirty = True
+        if _dirty:
+            self._auto_save()
 
     def _continuous_weights(self, signal: NeuralSignal) -> Dict[int, float]:
         """提取连续强度调制(v4 核心:去硬编码分档)。
@@ -2437,12 +2720,20 @@ class SNNRegion:
                 # 计入 score → 槽 147「我来查查这个」恒得 1.585+2.856=4.441
                 # 恒胜槽 119「什么」2.795 → 所有输入回「我来查查这个」。
                 score = 0.0
+                # 上界提到循环外：每个输出槽一次，避免 4 万+ 次重复取
+                _bmax = self._concept_boost_max_id()
                 for src_nid, conns in self.snn.out_edges.items():
                     conn = conns.get(nid)
                     if conn is None:
                         continue
                     if src_nid >= _CONCEPT_RELAY_BASE:
                         # 只计窗口内放电的概念中继（与 active 判定一致）
+                        # 缺陷 B（2026-12-26）：原判据 `src_nid >= 230` 会把
+                        # 全网 99.5% 的神经元当概念中继（230 以上有 42552 个
+                        # nid，真中继只有 11 个）。这里与 _legacy_drive 共用
+                        # 同一个上界（BRAIN_CONCEPT_BOOST_BOUND=1 时生效）。
+                        if _bmax is not None and src_nid > _bmax:
+                            continue
                         if src_nid < len(self.snn.neurons):
                             _src_lft = self.snn.neurons[src_nid].last_fire_time
                             if not (_src_lft >= 0 and (cur_time - _src_lft) <= 10):
@@ -2767,8 +3058,15 @@ class SNNRegion:
         try:
             nid = self.output_registry.get(action)
             if nid is None:
+                # P2（2026-12-26）：告诉 registry 槽耗尽后的新 ID 起点。
+                # 旧行为耗尽时 fallback 到 32+hash%6 正面污染业务决策区；
+                # 现在 registry 从 num_neurons 起分配，32-37 永不被改写。
+                try:
+                    self.output_registry._output_floor = self.snn.num_neurons
+                except Exception:
+                    pass
                 nid = self.output_registry.register(action)
-                # 槽满 fallback 到业务区（32-37）：改分配新 ID（num_neurons 起）
+                # 兜底（registry 未设 floor 时仍可能返回业务区 nid）
                 if nid < 100:
                     new_nid = self.snn.num_neurons
                     # 确保不与已存神经元冲突（防御：跳过已存 ID）
@@ -3112,18 +3410,41 @@ class SNNRegion:
                 nid = self.concept_registry.register(concept)
             # 幂等：无论新注册还是已注册，都确保概念输入 + 中继 + 连接存在
             # （旧网络可能注册表有映射但神经元未建，如 216 神经元旧版网络）
-            self._ensure_dynamic_neuron(nid, NeuronType.INPUT)
+            #
+            # 2026-12-26 修复：原来每次调用都无条件 _auto_save()（整网 32MB
+            # JSON 写盘 ~4.6s）。本函数在 reason() 主路径上对每个概念调用一次，
+            # 于是**每轮推理都在写盘**，实测 reason 耗时 3.07s 里有 2.9s 是它，
+            # 导致 coordinator 给 snn 的 800ms 预算必然超时、生产决策 100% 降级
+            # 成 LLM。改为只在**确实新建了东西**时才落盘（首次出现该概念时才
+            # 写，之后每轮纯内存幂等检查）。
+            _dirty = False
+            if nid >= self.snn.num_neurons:
+                _dirty = True
+            # ── 中继 ID 冲突守卫（2026-12-26）──
+            # `relay = 230 + (nid - 220)` 假设概念槽只有 220-229 这 10 个，
+            # 但概念槽已涨到 52 个（220-271），中继区被概念槽自己吃掉：
+            # math_add(239) -> 249 = city:北京，等等（270/281 个中继 ID 撞车）。
+            # 撞车时若照常连边，就是把概念连到无关业务概念上（WTA 还会把它
+            # 写成 -1.8）。守卫：目标若已是注册概念槽，就不再把它当中继。
             relay_nid = _CONCEPT_RELAY_BASE + (nid - _CONCEPT_NEURON_BASE)
-            self._ensure_dynamic_neuron(relay_nid, NeuronType.EXCITATORY)
-            self.snn.neurons[relay_nid].threshold = _CONCEPT_RELAY_THRESHOLD
-            # 概念 → 中继
-            if len(self.snn.out_edges.get(nid, ())) == 0:
-                self.snn.connect(nid, relay_nid, weight=_CONCEPT_RELAY_IN_WEIGHT, step=1)
-            # 中继 → 既有隐藏层（亚阈值调制，不触发 AND 门）
-            if len(self.snn.out_edges.get(relay_nid, ())) == 0:
-                for hid in self.relay_hidden_targets:
-                    if hid < self.snn.num_neurons:
-                        self.snn.connect(relay_nid, hid, weight=_CONCEPT_RELAY_OUT_WEIGHT, step=1)
+            if relay_nid in getattr(self, "_concept_slot_ids", set()):
+                relay_nid = -1
+            if relay_nid >= self.snn.num_neurons:
+                _dirty = True
+            self._ensure_dynamic_neuron(nid, NeuronType.INPUT)
+            if relay_nid >= 0:
+                self._ensure_dynamic_neuron(relay_nid, NeuronType.EXCITATORY)
+                self.snn.neurons[relay_nid].threshold = _CONCEPT_RELAY_THRESHOLD
+                # 概念 → 中继
+                if len(self.snn.out_edges.get(nid, ())) == 0:
+                    self.snn.connect(nid, relay_nid, weight=_CONCEPT_RELAY_IN_WEIGHT, step=1)
+                    _dirty = True
+                # 中继 → 既有隐藏层（亚阈值调制，不触发 AND 门）
+                if len(self.snn.out_edges.get(relay_nid, ())) == 0:
+                    for hid in self.relay_hidden_targets:
+                        if hid < self.snn.num_neurons:
+                            self.snn.connect(relay_nid, hid, weight=_CONCEPT_RELAY_OUT_WEIGHT, step=1)
+                    _dirty = True
             # P3 概念预训练种子：新概念首次出现即预置目标输出连接，
             # 让概念第一次就能引导正确决策方向（而非依赖反馈积累）。
             self._apply_pretrain_seed(concept, relay_nid)
@@ -3131,7 +3452,9 @@ class SNNRegion:
             # 概念中继→语块槽连接。语块从概念名派生（lexeme:<concept>），
             # 让任何开放集概念首次激活即有自己的回复语块（SNN 自己学，
             # 非外部 LLM）。已有意图概念（query/approval 等）复用种子。
-            self._ensure_concept_lexeme_connection(concept, relay_nid)
+            # 语块槽/连接新建时也算 dirty（2026-12-26：只在首次出现时落盘）
+            if self._ensure_concept_lexeme_connection(concept, relay_nid):
+                _dirty = True
             # need_info 污染治理：所有概念中继统一削弱→need_info 误导连接。
             # 概念是语义记忆直接激活，不应驱动"信息请求"输出（need_info
             # 是信息不足而非业务结论）。历史反馈可能强化概念中继→need_info
@@ -3139,14 +3462,18 @@ class SNNRegion:
             # 每次调用都执行（不只新建），覆盖历史强化。
             self._suppress_concept_need_info(relay_nid)
             # 立即持久化：概念槽 + 神经元 + 连接不丢失
-            self._auto_save()
+            # 2026-12-26：只在本次确实新建了神经元/连接/语块槽时才写盘。
+            # 幂等重入（每轮推理对已存在概念）不再触发 32MB JSON 落盘，
+            # 这是 reason() 从 3.07s 降到 ~0.09s 的关键。
+            if _dirty:
+                self._auto_save()
             logger.info(f"snn_region: concept channel {concept} → {nid} (relay {relay_nid})")
             return nid
         except Exception as e:
             logger.warning(f"snn_region: concept channel failed for '{concept}': {e}")
             return None
 
-    def _ensure_concept_lexeme_connection(self, concept: str, relay_nid: int) -> None:
+    def _ensure_concept_lexeme_connection(self, concept: str, relay_nid: int) -> bool:
         """开放集概念 → 语块槽连接（P1）。
 
         新概念（无 _intent_lexemes 种子）首次激活时，自动建立
@@ -3157,37 +3484,53 @@ class SNNRegion:
         语义：概念是 SNN 认知的"语义单元"，语块是"字符表达"。
         新概念首次激活时，概念名是最自然的第一个语块候选——
         之后 SNN 在线学习（train_from_lexeme_feedback）微调选择。
+
+        返回 True 表示本次确实新建了语块槽/连接（调用方据此决定是否落盘）。
         """
         if self.lexeme is None or not concept:
-            return
+            return False
         try:
             # 已有意图概念（_intent_lexemes 有种子）→ 复用种子（幂等）
             if concept in self.lexeme._intent_lexemes:
                 self._seed_lexeme_concept_connections()
-                return
+                return False
             # 开放集新概念：注册概念名为语块（lexeme:<concept>）
             lexeme_id = self.lexeme.register(concept, source="open_set_concept")
             if lexeme_id is None:
-                return
+                return False
             # 确保语块输出槽存在（注册为 SNN 动态输出动作）
             out_nid = self._ensure_dynamic_output_slot(lexeme_id)
             if out_nid is None:
-                return
+                return False
             # 建立概念中继 → 语块槽连接（预训练权重）
             conn = self.snn.out_edges.get(relay_nid, {}).get(out_nid)
+            created = False
             if conn is None:
                 self.snn.connect(relay_nid, out_nid,
                                  weight=_CONCEPT_PRETRAIN_CONN_WEIGHT, step=1)
+                created = True
             elif conn.weight < _CONCEPT_PRETRAIN_CONN_WEIGHT:
                 conn.weight = _CONCEPT_PRETRAIN_CONN_WEIGHT
+                created = True
             # 登记到 _intent_lexemes（后续 seed 复用）
-            self.lexeme._intent_lexemes.setdefault(concept, []).append(lexeme_id)
-            self._auto_save()
+            # 2026-12-28 修复：原来无条件 append，导致两个后果：
+            #  (1) 列表每次推理都增长（运行时不落盘的 _intent_lexemes 无限膨胀）；
+            #  (2) created 恒为 True → _dirty 恒为真 → 每轮推理都触发
+            #      _auto_save()（整网 58MB 写盘实测 2.2s），在事件循环里同步
+            #      执行，既让 coordinator 的 500ms 预算失效（snn 区记录
+            #      "timeout after 2195ms"），又把同轮 semantic 区一起拖成
+            #      "超时降级"，端到端从 ~50ms 涨到 6~8s。
+            _lex_list = self.lexeme._intent_lexemes.setdefault(concept, [])
+            if lexeme_id not in _lex_list:
+                _lex_list.append(lexeme_id)
+                created = True
             logger.info(
                 f"snn_region: open-set concept '{concept}' → lexeme {lexeme_id} "
                 f"(relay {relay_nid}→{out_nid})")
+            return created
         except Exception as e:
             logger.warning(f"snn_region: open-set concept lexeme failed for '{concept}': {e}")
+            return False
 
     def _suppress_concept_need_info(self, relay_nid: int) -> None:
         """need_info 污染治理：削弱概念中继→need_info 误导连接。
@@ -3549,6 +3892,220 @@ class SNNRegion:
         except Exception:
             return 0.0
 
+    def _concept_boost_max_id(self) -> Optional[int]:
+        """概念中继加成的 id 上界（含）；None = 无上界（旧行为）。
+
+        BRAIN_CONCEPT_BOOST_BOUND=0（默认）→ 恒返回 None，零回归。
+        开启后：
+          1. BRAIN_CONCEPT_BOOST_MAX_ID 显式给值 → 用它（环境变量优先，
+             便于离线实验扫描上界，不必改 registry）；
+          2. 否则从 ConceptRegistry 推导：概念输入槽 nid ∈ [220, 上限)，
+             中继 nid = 230 + (nid - 220)，故中继上界
+             = _CONCEPT_RELAY_START + (_MAX_CONCEPT_SLOTS - _CONCEPT_START)
+             = 230 + (540 - 220) = 550（不硬编码 260）。
+          3. registry 不可用时退回"已注册概念中继的最大 id"，仍不可用则
+             退回 _CONCEPT_RELAY_BASE + 已注册槽数，最后退回 None。
+        注意：这里不查"当前已注册到第几号"（next_slot），因为那是会随
+        学习增长的活值——用它会引入运行期漂移；用容量上限（静态）才是
+        稳定的语义边界：>=551 的 id 不可能是概念中继。
+        """
+        if not _CONCEPT_BOOST_BOUND:
+            return None
+        if _CONCEPT_BOOST_MAX_ID_ENV:
+            try:
+                return int(_CONCEPT_BOOST_MAX_ID_ENV)
+            except (TypeError, ValueError):
+                logger.warning(
+                    "snn_region: invalid BRAIN_CONCEPT_BOOST_MAX_ID=%r, "
+                    "falling back to registry bound", _CONCEPT_BOOST_MAX_ID_ENV)
+        try:
+            from services.brain.neuro_registry import (
+                _CONCEPT_START as _CS, _CONCEPT_RELAY_START as _CRS,
+                _MAX_CONCEPT_SLOTS as _MCS,
+            )
+            return _CRS + (_MCS - _CS)
+        except Exception:
+            pass
+        try:
+            slots = list(self.concept_registry.all_concepts().values())
+            if slots:
+                return _CONCEPT_RELAY_BASE + (max(slots) - _CONCEPT_NEURON_BASE)
+        except Exception:
+            pass
+        logger.warning(
+            "snn_region: concept boost bound unavailable, keeping unbounded")
+        return None
+
+    def _need_info_penalty(self) -> float:
+        """need_info 竞争分惩罚系数（BRAIN_NEED_INFO_PENALTY，默认 0.4）。"""
+        raw = _NEED_INFO_PENALTY_ENV
+        if not raw:
+            return _NEED_INFO_PENALTY
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            logger.warning(
+                "snn_region: invalid BRAIN_NEED_INFO_PENALTY=%r, using %.2f",
+                raw, _NEED_INFO_PENALTY)
+            return _NEED_INFO_PENALTY
+        if not (0.0 < val <= 5.0):
+            logger.warning(
+                "snn_region: BRAIN_NEED_INFO_PENALTY=%r out of (0,5], "
+                "using %.2f", raw, _NEED_INFO_PENALTY)
+            return _NEED_INFO_PENALTY
+        return val
+
+    def _legacy_drive(self, out_nid: int, hidden_source_ids: set) -> float:
+        """legacy 竞争分的 drive 部分（前驱放电 × 权重 × 2.0 + 概念加成）。
+
+        抽成独立方法是为了让 f1/f6 与 legacy **共用同一份** drive 口径：
+        三种模式的唯一差异必须只在「膜电位怎么取」（末帧 / 峰值 / 学习读出），
+        否则 A/B 对比不干净——曾把 drive 在两处各写一遍，f1 模式下 drive 被
+        累加两次，分数虚高一倍。
+        """
+        d = 0.0
+        _boost_max = self._concept_boost_max_id()
+        for src_nid in hidden_source_ids:
+            conn = self.snn.out_edges.get(src_nid, {}).get(out_nid)
+            if conn is None:
+                continue
+            # ── 缺陷 A：抑制源的符号反转（开关默认关）──────────
+            # 动力学（snn.py step）：抑制性源的到达事件走
+            # `_inhibitory_inputs[tgt] += abs(weight)`，
+            # effective = membrane - inhibitory_input → 压制目标。
+            # 解码此前 `score += conn.weight * drive` 却把同一条
+            # 正权边当作「支持」。打开开关后按抑制语义处理。
+            _is_inh_src = False
+            if _DECODE_INH_SIGN:
+                try:
+                    _is_inh_src = (
+                        self.snn.neurons[src_nid].neuron_type
+                        == NeuronType.INHIBITORY)
+                except Exception:
+                    _is_inh_src = False
+                if _is_inh_src and _DECODE_INH_SIGN_MODE != "neg":
+                    continue  # skip 策略：抑制源不计入竞争分
+            drive = 2.0
+            # 概念中继（230+）是语义控制信号，驱动加成
+            # 缺陷 B：上界（默认 None = 不启用，保持旧行为）
+            if src_nid >= _CONCEPT_RELAY_BASE and (
+                    _boost_max is None or src_nid <= _boost_max):
+                drive *= _CONCEPT_DRIVE_BOOST
+                if conn.weight > _CONCEPT_PRETRAIN_CONN_WEIGHT:
+                    drive *= _CONCEPT_LEARNED_DRIVE_BONUS
+            if _is_inh_src:
+                # neg 策略：镜像动力学 effective = membrane - inh，
+                # 用 -abs(w) 计入（权重符号在抑制源上无意义，
+                # 动力学取的就是 abs）。
+                d -= abs(conn.weight) * drive
+            else:
+                d += conn.weight * drive
+        return d
+
+    def _slot_scores(self, fired_outputs: List[int],
+                     hidden_source_ids: set,
+                     window_fires: Optional[Dict[int, int]] = None) -> Dict[int, float]:
+        """按当前读出模式计算各输出槽的竞争分。
+
+        ── 三种模式（BRAIN_READOUT）────────────────────────────────
+        legacy：生产原行为。`membrane[-1]`（末帧）+ 一次性 drive + argmax。
+                默认值，保证零回归。本函数对 legacy 返回 {}（调用方走原路径）。
+        f1    ：连续峰值。`max_t(membrane)` 替代末帧。固定公式、无参数、
+                无训练，可立即上线。唯一改动是「末帧 vs 峰值」这一处口径。
+        f6    ：可学习线性读出。把 6×10 轨迹（+drive）投到 6 个决策分。
+                无权重文件时**自动回退 f1**，所以上线代码不会让未训练
+                的系统变差。
+
+        ── 为什么末帧是错的 ────────────────────────────────────
+        输出层是单次脉冲：放电后 `membrane = 0.0`（snn.py update_firing）。
+        所以 `membrane[-1]` 在决策最确定的时刻读到的恰好是 0，把信号抹掉。
+        峰值保留「曾经冲到多高」= 决策的确定程度。
+
+        ── 数字口径（务必区分）──────────────────────────────────
+        离线 5 类样本内 CV：legacy bal 0.2086 → f1 0.2945 → f6 0.4196。
+        生产 3 类固定公式实测：legacy bal 0.3292 → f1 0.3519（+0.02）。
+        f6 的 +0.211 需要监督训练才能拿到，且是样本内 CV 非泛化。
+        """
+        mode = _readout_mode()
+        if mode == "legacy":
+            return {}  # 调用方走原逻辑，本函数不参与
+
+        traj = getattr(self.snn, "_last_slot_trajectory", None)
+        if not traj:
+            # 未采集轨迹（BRAIN_CAPTURE_TRAJECTORY 未开）：返回 {} 让调用方
+            # 走 legacy 原路径。不返回全零分——那会让所有槽同分，argmax 退化成
+            # 「取列表第一个」，是比不启用更糟的静默错误。
+            return {}
+
+        import numpy as _np
+        from services.brain import trajectory_readout as _tr
+        mat = _tr.trajectory_to_matrix(traj)
+        drives = _np.asarray([self._legacy_drive(o, hidden_source_ids)
+                              for o in fired_outputs], dtype=_np.float64)
+
+        if mode == "f6":
+            ro = _tr.load_readout(_default_brain_config_dir())
+            if ro is not None:
+                out = {}
+                for i, o in enumerate(fired_outputs):
+                    col = _SLOT_INDEX.get(o)
+                    if col is None:
+                        continue
+                    sc = ro.predict_scores(mat, drives[i:i + 1])
+                    if sc is not None:
+                        out[o] = float(sc[0, col])
+                if out:
+                    return out
+            # 无权重文件 → 回退 f1（不是报错：上线代码须能在未训练时工作）
+
+        # f1：峰值膜 + drive，按槽顺序对齐
+        out = {}
+        for i, o in enumerate(fired_outputs):
+            col = _SLOT_INDEX.get(o)
+            if col is None:
+                continue
+            peak = float(_np.max(mat[:, col])) if mat.size else 0.0
+            out[o] = max(0.1, peak) + float(drives[i])
+        return out
+
+    def _fired_math_concepts(self, active: List[int]) -> Optional[Dict[str, float]]:
+        """本次推理里放电的数学概念槽 → {概念名: 归一化强度}。
+
+        只读不写：不改拓扑、不改权重、不触发学习。用于把「SNN 认为
+        这是什么运算」暴露给上层，而不是让上层自己去猜文本。
+
+        归一化强度 = 该槽在本次窗口内的放电次数 / 五个数学槽的最大次数，
+        窗口内只放一次电时全部为 1.0（二值语义）。
+        """
+        if not self._math_perception_enable:
+            return {}
+        try:
+            from services.brain import math_trainer as _mt
+        except Exception:
+            return {}
+        # ── 未训练 = 「不知道」，不是「不是算式」（2026-12-26）──
+        # 运算符→概念的选择性权重从 OP_INIT_WEIGHT(0.15) 亚阈值起步，必须
+        # 由 math_trainer.train() 学上来。若在未训练的网络上传空 dict，
+        # 上层会读成「SNN 说这不是算式」→ 算术功能整个失效（原本正则
+        # solve 是能用的）。所以未训练时返回 None（未知），让上层走老路径。
+        # 判据：任一运算符权重已离开初始值即视为已训练——train() 只改
+        # 这些边的权重，不写额外标记，所以存档本身就是训练状态。
+        try:
+            _w = _mt.op_weights(self.snn) or {}
+            if not any(float(v) > _mt.OP_INIT_WEIGHT + 0.01
+                       for v in _w.values()):
+                return None  # type: ignore[return-value]
+        except Exception:
+            return None  # type: ignore[return-value]
+        if not active:
+            return {}
+        act_set = set(active)
+        fired: Dict[str, float] = {}
+        for cname, nid in _mt.CONCEPT_NID.items():
+            if nid in act_set and nid < len(self.snn.neurons):
+                fired[cname] = 1.0
+        return fired
+
     def _decode_output(self, outputs: Dict[int, bool],
                         active: List[int],
                         window_fires: Optional[Dict[int, int]] = None) -> Optional[CognitionResult]:
@@ -3594,24 +4151,29 @@ class SNNRegion:
         # 若概念中继（>=_CONCEPT_RELAY_BASE）明确驱动某输出，不应被
         # 档位槽 escalate 路径压制——概念槽特异性学习（如 banana→reject）
         # 必须能胜出隐藏层主导。
+        #
+        # BRAIN_DECODE_INH_SIGN=1（默认关）：抑制性源的边不再给竞争分加分。
+        # BRAIN_CONCEPT_BOOST_BOUND=1（默认关）：概念加成判据加上界。
+        # drive 计算统一在 _legacy_drive（f1/f6 与 legacy 共用同一份口径）。
+
+        # ── f1/f6 读出模式：整体替换竞争分计算 ──────────────────
+        # 语义差异只在「膜电位怎么取」（末帧 vs 峰值 vs 学习读出），
+        # drive 口径由 _legacy_drive 与 legacy 逐项一致。
+        # 模式为 legacy 或未采集轨迹时返回空 dict → 走下面原逻辑。
+        _slot_scores = self._slot_scores(fired_outputs, hidden_source_ids,
+                                         window_fires=window_fires)
+
         for out_nid in fired_outputs:
             n = self.snn.neurons[out_nid]
-            score = max(0.1, float(n.membrane or 0.0))
-            for src_nid in hidden_source_ids:
-                conn = self.snn.out_edges.get(src_nid, {}).get(out_nid)
-                if conn is not None:
-                    drive = 2.0
-                    # 概念中继（230+）是语义控制信号，驱动加成
-                    if src_nid >= _CONCEPT_RELAY_BASE:
-                        drive *= _CONCEPT_DRIVE_BOOST
-                        # 预训练 vs 学习区分：预训练连接（权重≤基线）是
-                        # 语义先验引导，给完整 drive（×1.0）；已学习的
-                        # 特异性知识（权重>基线）给额外加成，确保学习
-                        # 能覆盖预训练（如 banana 学习 reject 后应胜
-                        # unlearned approval）。
-                        if conn.weight > _CONCEPT_PRETRAIN_CONN_WEIGHT:
-                            drive *= _CONCEPT_LEARNED_DRIVE_BONUS
-                    score += conn.weight * drive
+            if _slot_scores:
+                # f1/f6：_slot_scores 已含 drive，直接取分不再累加。
+                score = float(_slot_scores.get(out_nid, 0.1))
+            else:
+                # legacy：末帧膜电位 + drive。
+                # 末帧的语义问题（放电后清零，读到 0）保留不动——
+                # 这是生产基线，改它就不是基线了。
+                score = max(0.1, float(n.membrane or 0.0)) + \
+                    self._legacy_drive(out_nid, hidden_source_ids)
             if score <= 0.1:
                 for src in self.snn.neurons:
                     if src.last_fire_time >= 0 and src.id < 16:
@@ -3624,7 +4186,7 @@ class SNNRegion:
             # 使其 score 碾压正确决策。施加结构惩罚（×0.6），
             # 让 need_info 只在信息真正不足且其他输出较弱时胜出。
             if self._decision_for_output(out_nid) == "need_info":
-                score *= _NEED_INFO_PENALTY
+                score *= self._need_info_penalty()
             # 决策窗口（速率编码）：感受中继持续注入时输出层周期放电，
             # window_fires 记录窗口内放电次数。fires>=2 表示该输出被
             # 稳定激活（速率编码），给予竞争加成——感受中继驱动的
@@ -3671,6 +4233,11 @@ class SNNRegion:
                 "snn_outputs": outputs,
                 "snn_competition": competition,
                 "snn_selected": top_nid,
+                # 数学概念槽放电（BRAIN_MATH_PERCEPTION=1 时才有内容）。
+                # 这是 SNN 自己对「算式属于哪类运算」的判断，供上层
+                # （chat 路由）决定是否采信——不是算术引擎的结果。
+                # 空 dict = 本次推理没有数学概念放电（普通对话）。
+                "math_concepts": self._fired_math_concepts(active),
             },
         )
 
@@ -3913,7 +4480,19 @@ class SNNRegion:
             sig_type_l = (signal.type or "").lower()
             if sig_type_l == "text":
                 text = str((signal.payload or {}).get("text", ""))
-                if _text_is_snn_business_scope(text):
+                # 算式放行（BRAIN_MATH_PERCEPTION=1）：数学感知通道给了 SNN
+                # 一个**它自己拥有的**表征（数字环/运算符槽），不再是
+                # 「没有文字概念表征」——死区拦截的前提已不成立。
+                # 这是本开关唯一的行为改变：算式不再被声明为不负责，
+                # 非算式文本（无 encode 结果）仍走原拦截，零回归。
+                _math_pass = False
+                if self._math_perception_enable and text:
+                    try:
+                        from services.brain import math_perception as _mp_gate
+                        _math_pass = _mp_gate.parse_expression(text) is not None
+                    except Exception:
+                        _math_pass = False
+                if not _math_pass and _text_is_snn_business_scope(text):
                     # 图化记忆放行（2026-12-17）：若图里已存该细粒度概念的
                     # 结构知识，SNN 具备概念表征，不必声明不负责。
                     # 让图记忆成为细粒度概念的"知识来源"，绕过死区拦截。
@@ -3938,7 +4517,23 @@ class SNNRegion:
                         )
 
             # 编码输入
-            input_neurons = self._encode_signal(signal)
+            _tr0 = time.time()
+            if (os.environ.get("BRAIN_SNN_PROFILE_ENCODE", "").strip() == "1"
+                    and not getattr(self, "_enc_profiled", False)):
+                # 一次性性能剖析（冷启动首问 _encode_signal 7s 定位用）
+                self._enc_profiled = True
+                import cProfile as _cpr
+                import pstats as _pst
+                import io as _io
+                _pr = _cpr.Profile()
+                _pr.enable()
+                input_neurons = self._encode_signal(signal)
+                _pr.disable()
+                _buf = _io.StringIO()
+                _pst.Stats(_pr, stream=_buf).sort_stats("cumulative").print_stats(30)
+                logger.warning("snn: encode profile\n%s", _buf.getvalue())
+            else:
+                input_neurons = self._encode_signal(signal)
             strength = 2.0 + (signal.urgency / 100.0) * 3.0  # 0.0-3.0
 
             # 图化记忆两段式检索第一步（2026-12-17）：
@@ -3947,6 +4542,7 @@ class SNNRegion:
             struct_priors = await self._recall_struct_priors(signal)
             struct_prior_neurons = [n for n, _w in struct_priors]
             input_neurons = list(dict.fromkeys(input_neurons + struct_prior_neurons))
+            _tr1 = time.time()
 
             # 连续调制通道(v4):大小/紧急度不再只分档
             # 档位槽保持二值激活(AND 门条件),连续槽承载"具体多大/多急"
@@ -4002,10 +4598,17 @@ class SNNRegion:
                     nid: min(1.0, t) for nid, t in self._tonic_levels.items()
                 }
                 sustain_weights = {**sustain_weights, **tonic_weights}
+            _tr2 = time.time()
             outputs, boundary_detected, window_fires, activity_trace = self.snn.step_with_learning(
                 input_neurons, strength, weights=cont_weights, sustain_weights=sustain_weights or None
                 , temporal_weights=self._merged_temporal()
             )
+            _tr3 = time.time()
+            if _tr3 - _tr0 > 2.0:
+                logger.warning(
+                    "snn: reason slow total=%.0fms encode=%.0fms priors=%.0fms step=%.0fms",
+                    (_tr3 - _tr0) * 1000, (_tr1 - _tr0) * 1000,
+                    (_tr2 - _tr1) * 1000, (_tr3 - _tr2) * 1000)
 
             # 活动流：最近一次推理的逐帧放电序列（供流式消费/反刍）
             self._last_activity_trace = activity_trace
@@ -4036,6 +4639,13 @@ class SNNRegion:
 
             active = [n.id for n in self.snn.neurons
                       if n.last_fire_time >= 0 and (self.snn.time - n.last_fire_time) <= 10]
+            # 数学概念放电独立于决策槽（2026-12-26）。
+            # 数学是通用结构化逻辑，不该依赖业务决策槽（auto_approve/
+            # escalate…）是否过阈：`math_sub` 概念放电了却因为没点亮任何
+            # 业务槽，`_decode_output` 返回空 → 整个 memory_updates 丢失，
+            # 上层读不到「SNN 认为这是减法」。先在这里记下来，供决策存在
+            # 时写进 memory_updates、决策不存在时写进 context。
+            self._last_math_concepts = self._fired_math_concepts(active)
             result = self._decode_output(outputs, active, window_fires=window_fires)
 
             # ── 实际放电路径（方案E，2026-12-24）──
@@ -4163,6 +4773,7 @@ class SNNRegion:
                     context={
                         "input_neurons": input_neurons,
                         "reason": "SNN 输出未达阈值",
+                        "math_concepts": getattr(self, "_last_math_concepts", None),
                         "scope": "declared_dead_zone" if in_dead_zone else "out_of_scope",
                         "signal_type_known": is_known_type,
                         "stats": self.snn.stats(),
@@ -4178,6 +4789,7 @@ class SNNRegion:
                 context={
                     "input_neurons": input_neurons,
                     "reason": "SNN 输出未达阈值",
+                    "math_concepts": getattr(self, "_last_math_concepts", None),
                     "stats": self.snn.stats(),
                     "exploration_rate": self._stats["exploration_rate"],
                     "health": self.health(),
@@ -5428,28 +6040,36 @@ class SNNRegion:
             import json as _json
             import os as _os
             _cur = getattr(self.snn, "num_neurons", 0) or len(getattr(self.snn, "neurons", []))
-            if _os.path.exists(self.save_path) and _cur > 0:
-                try:
-                    with open(self.save_path, "r", encoding="utf-8") as _f:
-                        _prev = _json.load(_f).get("num_neurons", 0) or 0
-                    if _prev > 0 and _cur < _prev * 0.5:
-                        logger.warning(
-                            "snn: auto_save blocked — neuron drop %d -> %d "
-                            "(<50%% of on-disk %d), preserving archive",
-                            _prev, _cur, _prev,
-                        )
-                        return
-                except Exception:
-                    # 存档损坏/不可读时不阻断保存
-                    pass
+            if _cur > 0:
+                _prev = _on_disk_num_neurons(self.save_path)
+                if _prev > 0 and _cur < _prev * 0.5:
+                    logger.warning(
+                        "snn: auto_save blocked — neuron drop %d -> %d "
+                        "(<50%% of on-disk %d), preserving archive",
+                        _prev, _cur, _prev,
+                    )
+                    return
             self.snn.save(self.save_path)
             if hasattr(self, "_stats"):
                 self._save_stats()
+            # 2026-12-26：语义域 save 已被节流（见 semantic_domain._SAVE_MIN_INTERVAL），
+            # 网络落盘时顺带强制冲刷一次，保证不丢域统计。
+            self._flush_semantic_domain()
         except Exception as e:
             logger.warning("snn_auto_save_failed: %s", str(e))
 
-    def save(self) -> bool:
-        """手动保存。"""
+    def _flush_semantic_domain(self) -> None:
+        """语义域统计落盘（只在 dirty 时，且忽略节流窗口）。"""
+        sd = getattr(self, "_semantic_domain", None)
+        if sd is None or not getattr(sd, "_save_dirty", False):
+            return
+        try:
+            sd.save(force=True)
+        except Exception as e:
+            logger.warning("semantic_domain flush failed: %s", e)
+
+    def save(self, force_json: bool = False) -> bool:
+        """手动保存。force_json=True 时在 write 模式下也强制写一次 JSON 快照。"""
         # 探针只读模式：拦截任何显式写盘（2026-12-21）
         if self.probe_readonly:
             return False
@@ -5459,7 +6079,30 @@ class SNNRegion:
             self.consolidate_lexeme_connections()
         except Exception as e:
             logger.warning(f"snn_region: consolidate before save failed: {e}")
-        return self.snn.save(self.save_path)
+        self._flush_semantic_domain()
+        return self.snn.save(self.save_path, force_json=force_json)
+
+    def snapshot_bin(self, tag: str = "", keep: int = 5):
+        """二进制存档快照（启动 / 关闭 / 发版前各一份，保留最近 keep 份）。
+
+        2026-12-28（阶段 2）：事件驱动快照——不在每次写盘时复制，只在
+        启动、关闭、发版前各留一份 13MB 的副本；回档：
+          python -m services.brain.netstore rollback <snn_network.bin>
+        探针只读模式下不产生快照。
+        """
+        if getattr(self, "probe_readonly", False):
+            return None
+        try:
+            from services.brain import netbin as _netbin
+            from services.brain import netstore as _netstore
+            bp = _netbin.bin_path_for(self.save_path)
+            if not os.path.exists(bp):
+                return None
+            return _netstore.snapshot(bp, keep=keep, tag=tag)
+        except Exception as e:
+            logger.warning("snn: snapshot_bin failed (%s)", e)
+            return None
+
     # ── 管理接口 ────────────────────────────────────────────
 
     def reset(self):
@@ -6524,11 +7167,32 @@ class ShadowSNNRegion(SNNRegion):
         config_dir = _default_brain_config_dir()
         shadow_path = os.path.join(config_dir, "snn_shadow_network.json")
         main_path = os.path.join(config_dir, "snn_network.json")
-        if os.path.exists(shadow_path) or not os.path.exists(main_path):
+        if os.path.exists(shadow_path):
+            return
+        # 主网络读取走与 load_snn 相同的双读口径（阶段 2）：写盘启用 bin 后
+        # snn_network.json 可能滞后，这里若直读 JSON 会把过期拓扑派生给 shadow。
+        _bin_main = None
+        if os.environ.get("BRAIN_SNN_BIN", "").strip().lower() in ("read", "rw", "write"):
+            try:
+                from services.brain import netbin as _netbin
+                _p = _netbin.bin_path_for(main_path)
+                if os.path.exists(_p):
+                    _bin_main = _p
+            except Exception as _e:
+                logger.warning("shadow: bin probe failed (%s)", str(_e))
+        if not os.path.exists(main_path) and not _bin_main:
             return
         try:
-            with open(main_path, "r", encoding="utf-8") as f:
-                main = _json.load(f)
+            main = None
+            if _bin_main:
+                try:
+                    main = _netbin.read_bin(_bin_main, verify=False)
+                except Exception as _e:
+                    logger.warning("shadow: bin read failed (%s), fallback json", str(_e))
+                    main = None
+            if main is None:
+                with open(main_path, "r", encoding="utf-8") as f:
+                    main = _json.load(f)
             shadow = _json.loads(_json.dumps(main))  # 深拷贝，不污染源文件
             shadow["ewc_importance"] = {}
             for e in shadow.get("edges", []):

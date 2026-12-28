@@ -181,6 +181,21 @@ async def lifespan(app: FastAPI):
     except Exception as exc:
         _log.error("brain_core_stop_failed", error=str(exc))
 
+    # 2026-12-28（阶段 2）：关闭前落盘 + 留一份快照（启动/关闭/发版前各一份，
+    # 保留最近 3 份）。回档：python -m services.brain.netstore rollback <bin>
+    try:
+        import time as _t
+        from services.brain.snn_region import snn_region as _snn_singleton
+        _t0 = _t.time()
+        _ok_save = _snn_singleton.save(force_json=True)
+        _t1 = _t.time()
+        _snap = _snn_singleton.snapshot_bin(tag="stop")
+        _t2 = _t.time()
+        _log.info("snn_shutdown_saved", ok=bool(_ok_save), snapshot=str(_snap),
+                  save_ms=int((_t1 - _t0) * 1000), snap_ms=int((_t2 - _t1) * 1000))
+    except Exception as exc:
+        _log.error("snn_shutdown_save_failed", error=str(exc))
+
     client.close()
     _log.info("nebula_pool_closed")
 
