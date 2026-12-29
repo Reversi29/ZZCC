@@ -133,3 +133,8 @@ CLAUDE.md
 .dsh-meow/
 brain_config.json
 services/interface/data/
+
+# 一次性排查/分析脚本（本地诊断用，不进库；输出报告也一并忽略）
+services/interface/_ANALYSIS_*.md
+services/interface/_analyze_*.py
+services/interface/_diag_*.py
