@@ -8146,30 +8146,92 @@ class SNNRegion:
             "text": text_map,
         }
 
-    def connection_graph(self) -> dict:
-        """连接图(供前端可视化)。"""
+    def connection_graph(self, compact: bool = False) -> dict:
+        """连接图(供前端可视化)。
+
+        2026-12-30 性能优化：全量 44610 节点 / 205238 边 → 14.9MB、
+        构建+序列化 ~2s（gzip 后仍 ~940KB、~2.9s）。看板刷新频繁，
+        旧实现每次重算且路由是 async 里直接调同步重函数 → 阻塞事件循环。
+        这里两处改：
+          · compact=True：数组格式（节点 [id, typeCode, fireCount]、
+            边 [src, tgt, weight, step]），去掉重复的 delay 字段，体积
+            约降 60%（前端解包后字段不变）。
+          · TTL 缓存（默认 20s，env BRAIN_GRAPH_CACHE_TTL 覆盖，0 关闭）：
+            看板 3s 轮询/手动刷新命中缓存直接返回。
+        """
+        key = "compact" if compact else "full"
+        ttl = 0.0
+        try:
+            ttl = float(os.environ.get("BRAIN_GRAPH_CACHE_TTL", "20") or 0)
+        except Exception:
+            ttl = 20.0
+        cache = getattr(self, "_graph_cache", None)
+        if ttl > 0 and cache and cache.get("key") == key \
+                and (time.time() - cache.get("ts", 0)) < ttl:
+            return cache["data"]
+
+        # 类型短码表（固定顺序，前端解包时按同一表映射回来）
+        _types = ["input", "exc", "inh", "mod", "output"]
+        _tidx = {t: i for i, t in enumerate(_types)}
         nodes = []
-        for n in self.snn.neurons:
-            nodes.append({
-                "id": n.id,
-                "type": n.neuron_type.value,
-                "fire_count": n.fire_count,
-            })
         edges = []
-        for src in self.snn.out_edges:
-            for tgt, conn in self.snn.out_edges[src].items():
-                edges.append({
-                    "source": src,
-                    "target": tgt,
-                    "weight": round(conn.weight, 4),
-                    "step": conn.step,
-                    "delay": conn.step,  # 兼容旧前端字段
+        if compact:
+            for n in self.snn.neurons:
+                nodes.append([n.id, _tidx.get(n.neuron_type.value, 1),
+                              n.fire_count])
+            for src in self.snn.out_edges:
+                for tgt, conn in self.snn.out_edges[src].items():
+                    edges.append([src, tgt, round(conn.weight, 4), conn.step])
+        else:
+            for n in self.snn.neurons:
+                nodes.append({
+                    "id": n.id,
+                    "type": n.neuron_type.value,
+                    "fire_count": n.fire_count,
                 })
-        return {
+            for src in self.snn.out_edges:
+                for tgt, conn in self.snn.out_edges[src].items():
+                    edges.append({
+                        "source": src,
+                        "target": tgt,
+                        "weight": round(conn.weight, 4),
+                        "step": conn.step,
+                        "delay": conn.step,  # 兼容旧前端字段
+                    })
+        payload: Dict[str, Any] = {
             "nodes": nodes,
             "edges": edges,
             "stats": self.snn.stats(),
         }
+        if compact:
+            payload["compact"] = True
+            payload["types"] = _types
+        if ttl > 0:
+            self._graph_cache = {"key": key, "ts": time.time(), "data": payload}
+        return payload
+
+    def connection_graph_json(self, compact: bool = False) -> str:
+        """connection_graph 的已序列化版本（带 TTL 缓存，2026-12-30）。
+
+        看板每次刷新都要传 4.6MB JSON：路由返回 dict 时 FastAPI 每次都要
+        重新 json.dumps（~0.9s）。这里缓存序列化结果（含 ok 包装），
+        命中时直接返回字符串，路由用 Response 透传。
+        """
+        key = "compact" if compact else "full"
+        ttl = 0.0
+        try:
+            ttl = float(os.environ.get("BRAIN_GRAPH_CACHE_TTL", "20") or 0)
+        except Exception:
+            ttl = 20.0
+        cache = getattr(self, "_graph_json_cache", None)
+        if ttl > 0 and cache and cache.get("key") == key \
+                and (time.time() - cache.get("ts", 0)) < ttl:
+            return cache["data"]
+        body = json.dumps({"ok": True, **self.connection_graph(compact)},
+                          ensure_ascii=False)
+        if ttl > 0:
+            self._graph_json_cache = {"key": key, "ts": time.time(), "data": body}
+        return body
 
     # 全局单例
     global_instance: Optional["SNNRegion"] = None

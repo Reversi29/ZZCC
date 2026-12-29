@@ -116,7 +116,10 @@ def setup_middleware(app: ASGIApp) -> None:
     # 不加这层，管理平台每次进页面都要传输十几 MB 明文 JSON。
     from starlette.middleware.gzip import GZipMiddleware as _GZipMiddleware
 
-    app.add_middleware(_GZipMiddleware, minimum_size=1024)
+    # 2026-12-30：compresslevel 默认 9 → 5.5MB 的 /snn/graph 每次压缩 ~1s
+    # （容器 CPU 受限）。改 1 级：体积 1.13MB vs 0.93MB（差 20%），耗时
+    # 0.03s vs 0.17s（快 5 倍）。看板刷新频繁，速度优先。
+    app.add_middleware(_GZipMiddleware, minimum_size=1024, compresslevel=1)
 
     # CORS — use standard Starlette CORSMiddleware
     from starlette.middleware.cors import CORSMiddleware as _CORSMiddleware

@@ -27,7 +27,7 @@ import asyncio
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, HTTPException, Query, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 
@@ -1470,9 +1470,16 @@ async def brain_graph(
     }
 
 @router.get("/snn/graph")
-async def snn_graph():
-    """SNN 连接图（节点+边，供前端可视化）。"""
-    return {"ok": True, **snn_mod.snn_region.connection_graph()}
+async def snn_graph(compact: int = 0):
+    """SNN 连接图（节点+边，供前端可视化）。
+
+    ?compact=1 返回紧凑数组格式（节点 [id,type,fire] / 边 [s,t,w,step]），
+    体积约降 60%；默认 0 保持旧的对象格式（向后兼容）。
+    2026-12-30：同步重函数（~2s）改走线程池，不再阻塞事件循环。
+    """
+    body = await asyncio.to_thread(
+        snn_mod.snn_region.connection_graph_json, bool(compact))
+    return Response(content=body, media_type="application/json")
 
 
 @router.post("/snn/train")

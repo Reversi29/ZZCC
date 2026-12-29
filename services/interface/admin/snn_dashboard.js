@@ -54,6 +54,16 @@ function loadECharts() {
   });
 }
 
+// 2026-12-30：/snn/graph?compact=1 返回数组格式（节点 [id,type,fire] /
+// 边 [s,t,w,step]，体积 ~60%）。解包成旧对象结构，下游渲染零改动。
+function unpackGraph(g) {
+  if (!g || !g.compact) return g;
+  const T = g.types || ['input', 'exc', 'inh', 'mod', 'output'];
+  const nodes = (g.nodes || []).map(a => ({ id: a[0], type: T[a[1]] || 'exc', fire_count: a[2] }));
+  const edges = (g.edges || []).map(a => ({ source: a[0], target: a[1], weight: a[2], step: a[3] }));
+  return { ...g, nodes, edges, compact: false };
+}
+
 // ── 渲染入口 ──
 async function renderSnnDashboard(container) {
   container.innerHTML = '<div class="loading">加载中...</div>';
@@ -61,11 +71,12 @@ async function renderSnnDashboard(container) {
     await loadECharts();
     const [status, graph, decisions] = await Promise.all([
       apiGet('/brain/snn/status'),
-      apiGet('/brain/snn/graph'),
+      apiGet('/brain/snn/graph?compact=1'),
       apiGet('/brain/decisions', { limit: 30 }),
     ]);
-    snnState = { status, graph, decisions };
-    drawSnn(container, status, graph, decisions);
+    const g = unpackGraph(graph);
+    snnState = { status, graph: g, decisions };
+    drawSnn(container, status, g, decisions);
   } catch (e) {
     container.innerHTML = `<div class="error-box">加载失败：${e.message}</div>`;
   }
