@@ -7111,6 +7111,14 @@ class SNNRegion:
             with open(self._stats_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
             self._stats.update(data)
+            # 2026-12-30：预测误差是「当前网络自洽度」的在线测量，重启后
+            # 磁盘旧值不代表当前状态（实测重启后旧值 0.0 → teacher_aligned
+            # 1.0 假满分）。清掉，等下次推理重算；readiness 会回退 shadow。
+            for _k in ("prediction_error", "prediction_match_prob",
+                       "prediction_top_match", "prediction_n_pos",
+                       "prediction_top_prob", "prediction_second_prob",
+                       "prediction_actual_n", "prediction_concept_relay_fired"):
+                self._stats.pop(_k, None)
         except Exception as e:
             logger.warning("snn: stats load failed: %s", str(e))
 
@@ -7636,16 +7644,10 @@ class SNNRegion:
         # 内存无样本时回退读磁盘 stats（服务重启后仍能恢复），
         # 最后回退 shadow 事后对比（保留旧机制）。
         pred_err = float(s.get("prediction_error", -1.0))
-        if pred_err < 0:
-            # 服务进程可能未触发概念放电，回退读主网络 stats 文件
-            try:
-                main_stats_path = os.path.join(
-                    _default_brain_config_dir(), "snn_network_stats.json")
-                with open(main_stats_path, "r", encoding="utf-8") as f:
-                    main_stats = json.load(f)
-                pred_err = float(main_stats.get("prediction_error", -1.0))
-            except Exception:
-                pred_err = -1.0
+        # 2026-12-30：不再回退读磁盘 —— _stats 启动时已从磁盘加载（_load_stats），
+        # 内存没有就是真的没有新样本。旧实现回退磁盘会把「上次运行的
+        # prediction_error」当当前值（实测重启后旧值 0.0 → teacher_aligned 1.0
+        # 假满分，和 A 之前 0.9974 的假信号同源）。_load_stats 里已清掉该键。
         if pred_err >= 0:
             # 预测误差 0~1，低=自洽。teacher_align = 1 - 预测误差。
             # 加平滑：预测误差 0.5 时 teacher_align=0.5（中性）。
