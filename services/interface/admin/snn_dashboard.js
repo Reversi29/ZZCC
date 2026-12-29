@@ -327,7 +327,7 @@ function drawSnn(container, status, graph, decisions) {
           <tbody>
             ${decs.map(d => `
               <tr>
-                <td>${fmtTime(d.created_at)}</td>
+                <td style="white-space:nowrap">${fmtTime(d.created_at)}</td>
                 <td>${d.signal_type || '-'}</td>
                 <td>${decisionTag(d.decision)}</td>
                 <td>${d.confidence ?? '-'}</td>
@@ -349,6 +349,10 @@ function drawSnn(container, status, graph, decisions) {
 
   // 加载泛化探针（grokking 判据，第三层）
   loadGeneralizationProbe();
+
+  // 2026-12-30 修复：发育状态面板旧代码只在点「刷新」时加载，首次进入
+  // 一直停在「发育状态加载中...」。渲染时主动拉一次。
+  refreshDevPanel();
 
   // 填充 readiness 分量（drawSnn 里未展示的 5 个分量）
   fillReadinessComponents(status);
@@ -427,7 +431,7 @@ function drawTopology(graph) {
   const forceOverride = new URLSearchParams(location.search).get('layout') === 'force';
   const tLayout0 = performance.now();
   if (nodes.length > TOPO_FORCE_MAX && !forceOverride) {
-    layout = layoutNodesGrid(nodes, 1000, 800);
+    layout = layoutNodesGrid(nodes, W, H);
     fromCache = false;
     layoutMode = 'grid';
   } else {
@@ -483,12 +487,15 @@ function drawTopology(graph) {
       W / (maxX - minX + 80),
       H / (maxY - minY + 80),
     );
-    topoView.zoom = Math.max(0.25, Math.min(1.5, fitZoom * 0.95)); // 留 5% 余量
+    // 2026-12-30 修复：网格布局下 4.4 万节点世界宽约 2.5 万，fitZoom≈0.02，
+    // 旧代码下限 0.25 把它钳死 → 鸟瞰只看得到 5% 的神经元（HUD 实测
+    // 「视口 2112/44563」）。网格模式放开下限，真正全览。
+    topoView.zoom = Math.max(topoMinZoom(), Math.min(1.5, fitZoom * 0.95)); // 留 5% 余量
     // ?zoom=N 调试入口：直接设定初始缩放（看节点清晰度用）
     const zp = new URLSearchParams(location.search).get('zoom');
     if (zp) {
       const z = parseFloat(zp);
-      if (z > 0) topoView.zoom = Math.min(6, Math.max(0.25, z));
+      if (z > 0) topoView.zoom = Math.min(6, Math.max(topoMinZoom(), z));
     }
     topoView.viewX = minX - 20;
     topoView.viewY = minY - 20;
@@ -699,93 +706,125 @@ function updateTopoHud() {
 }
 
 // 拓扑交互：拖拽平移 + 滚轮缩放
+// 2026-12-30 修复（两处）：
+//  1. window 级监听（mousemove/mouseup/resize）只能注册一次。旧实现把守卫
+//     挂在 canvas 元素上（canvas._topoInit），但每次 renderSnnDashboard 都重建
+//     容器 DOM → 新 canvas → 守卫失效 → 每刷新一次多一套 window 监听，且每个
+//     监听都会调用全量 renderTopology()（4.4 万节点 + 20 万边）→ 刷新几次后
+//     拖拽/缩放明显卡顿。改为模块级守卫 + 处理函数里动态查当前 canvas。
+//  2. 拖拽/滚轮每次事件都同步全量重绘 → 用 requestAnimationFrame 合并到一帧。
+let topoWindowBound = false;
+let topoRenderPending = false;
+
+function topoMinZoom() {
+  // 网格布局（4.4 万节点）世界宽约 2.5 万，fit 缩放只有 ~0.02；
+  // 力导向/小网络维持 0.25 下限。2026-12-30。
+  return topoView.layoutMode === 'grid' ? 0.02 : 0.25;
+}
+
+function requestTopoRender() {
+  if (topoRenderPending) return;
+  topoRenderPending = true;
+  requestAnimationFrame(() => {
+    topoRenderPending = false;
+    renderTopology();
+  });
+}
+
 function initTopoInteraction() {
   const canvas = document.getElementById('snn-graph');
-  if (!canvas || canvas._topoInit) return;
-  canvas._topoInit = true;
+  if (!canvas) return;
+  if (!canvas._topoInit) {
+    canvas._topoInit = true;
 
-  canvas.addEventListener('mousedown', (ev) => {
-    topoView.dragging = true;
-    topoView.lastX = ev.clientX;
-    topoView.lastY = ev.clientY;
-    canvas.style.cursor = 'grabbing';
-  });
-  window.addEventListener('mousemove', (ev) => {
-    if (!topoView.dragging) return;
-    const rect = canvas.getBoundingClientRect();
-    // 缓冲区宽度（canvas.width）≠ CSS 显示宽度（rect.width），
-    // 鼠标屏幕位移需换算到缓冲区像素，再除 zoom 得世界位移。
-    const scale = canvas.width / (rect.width || canvas.width);
-    const dx = (ev.clientX - topoView.lastX) * scale;
-    const dy = (ev.clientY - topoView.lastY) * scale;
-    topoView.lastX = ev.clientX;
-    topoView.lastY = ev.clientY;
-    topoView.viewX -= dx / topoView.zoom;
-    topoView.viewY -= dy / topoView.zoom;
-    renderTopology();
-  });
-  window.addEventListener('mouseup', () => {
-    topoView.dragging = false;
-    if (canvas) canvas.style.cursor = 'grab';
-  });
-  canvas.style.cursor = 'grab';
-
-  canvas.addEventListener('wheel', (ev) => {
-    ev.preventDefault();
-    const rect = canvas.getBoundingClientRect();
-    const scale = canvas.width / (rect.width || canvas.width);
-    // 鼠标屏幕坐标 → 缓冲区坐标（画布缓冲区与显示尺寸可能不一致）
-    const mx = (ev.clientX - rect.left) * scale;
-    const my = (ev.clientY - rect.top) * scale;
-    // 缩放锚定到鼠标位置（世界坐标固定点）
-    const wx = topoView.viewX + mx / topoView.zoom;
-    const wy = topoView.viewY + my / topoView.zoom;
-    const factor = ev.deltaY < 0 ? 1.2 : 1 / 1.2;
-    const nz = Math.min(4, Math.max(0.3, topoView.zoom * factor));
-    topoView.zoom = nz;
-    topoView.viewX = wx - mx / nz;
-    topoView.viewY = wy - my / nz;
-    renderTopology();
-  }, { passive: false });
-
-  // 重置视图按钮
-  const reset = document.getElementById('topo-reset');
-  if (reset) {
-    reset.addEventListener('click', () => {
-      // 回到 fit 视图（鸟瞰全览）
-      const canvas = document.getElementById('snn-graph');
-      const rect = canvas ? canvas.getBoundingClientRect() : null;
-      const dpr = window.devicePixelRatio || 1;
-      const W = rect ? Math.max(300, Math.round(rect.width * dpr)) : 1400;
-      const H = rect ? Math.max(200, Math.round(rect.height * dpr)) : 500;
-      let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-      for (const id in topoView.layout) {
-        const p = topoView.layout[id];
-        if (p.x < minX) minX = p.x;
-        if (p.y < minY) minY = p.y;
-        if (p.x > maxX) maxX = p.x;
-        if (p.y > maxY) maxY = p.y;
-      }
-      const fitZoom = Math.min(W / (maxX - minX + 80), H / (maxY - minY + 80));
-      topoView.zoom = Math.max(0.25, Math.min(1.5, fitZoom * 0.95));
-      topoView.viewX = minX - 20;
-      topoView.viewY = minY - 20;
-      renderTopology();
+    canvas.addEventListener('mousedown', (ev) => {
+      topoView.dragging = true;
+      topoView.lastX = ev.clientX;
+      topoView.lastY = ev.clientY;
+      canvas.style.cursor = 'grabbing';
     });
+    canvas.addEventListener('wheel', (ev) => {
+      ev.preventDefault();
+      const rect = canvas.getBoundingClientRect();
+      const scale = canvas.width / (rect.width || canvas.width);
+      // 鼠标屏幕坐标 → 缓冲区坐标（画布缓冲区与显示尺寸可能不一致）
+      const mx = (ev.clientX - rect.left) * scale;
+      const my = (ev.clientY - rect.top) * scale;
+      // 缩放锚定到鼠标位置（世界坐标固定点）
+      const wx = topoView.viewX + mx / topoView.zoom;
+      const wy = topoView.viewY + my / topoView.zoom;
+      const factor = ev.deltaY < 0 ? 1.2 : 1 / 1.2;
+      const nz = Math.min(4, Math.max(topoMinZoom(), topoView.zoom * factor));
+      topoView.zoom = nz;
+      topoView.viewX = wx - mx / nz;
+      topoView.viewY = wy - my / nz;
+      requestTopoRender();
+    }, { passive: false });
+    canvas.style.cursor = 'grab';
+
+    // 重置视图按钮
+    const reset = document.getElementById('topo-reset');
+    if (reset) {
+      reset.addEventListener('click', () => {
+        // 回到 fit 视图（鸟瞰全览）
+        const c = document.getElementById('snn-graph');
+        const rect = c ? c.getBoundingClientRect() : null;
+        const dpr = window.devicePixelRatio || 1;
+        const W = rect ? Math.max(300, Math.round(rect.width * dpr)) : 1400;
+        const H = rect ? Math.max(200, Math.round(rect.height * dpr)) : 500;
+        let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+        for (const id in topoView.layout) {
+          const p = topoView.layout[id];
+          if (p.x < minX) minX = p.x;
+          if (p.y < minY) minY = p.y;
+          if (p.x > maxX) maxX = p.x;
+          if (p.y > maxY) maxY = p.y;
+        }
+        const fitZoom = Math.min(W / (maxX - minX + 80), H / (maxY - minY + 80));
+        topoView.zoom = Math.max(topoMinZoom(), Math.min(1.5, fitZoom * 0.95));
+        topoView.viewX = minX - 20;
+        topoView.viewY = minY - 20;
+        renderTopology();
+      });
+    }
   }
 
-  // 窗口尺寸变化时重设 canvas 缓冲区尺寸并重渲染。
-  // CSS `width:100%` 随视口变化，缓冲区必须跟随，否则布局坐标系漂移。
-  if (!canvas._topoResizeInit) {
-    canvas._topoResizeInit = true;
+  if (!topoWindowBound) {
+    topoWindowBound = true;
+    window.addEventListener('mousemove', (ev) => {
+      if (!topoView.dragging) return;
+      const c = document.getElementById('snn-graph');
+      if (!c) return;
+      const rect = c.getBoundingClientRect();
+      // 缓冲区宽度（canvas.width）≠ CSS 显示宽度（rect.width），
+      // 鼠标屏幕位移需换算到缓冲区像素，再除 zoom 得世界位移。
+      const scale = c.width / (rect.width || c.width);
+      const dx = (ev.clientX - topoView.lastX) * scale;
+      const dy = (ev.clientY - topoView.lastY) * scale;
+      topoView.lastX = ev.clientX;
+      topoView.lastY = ev.clientY;
+      topoView.viewX -= dx / topoView.zoom;
+      topoView.viewY -= dy / topoView.zoom;
+      requestTopoRender();
+    });
+    window.addEventListener('mouseup', () => {
+      if (!topoView.dragging) return;
+      topoView.dragging = false;
+      const c = document.getElementById('snn-graph');
+      if (c) c.style.cursor = 'grab';
+    });
+    // 窗口尺寸变化时重设 canvas 缓冲区尺寸并重渲染。
+    // CSS `width:100%` 随视口变化，缓冲区必须跟随，否则布局坐标系漂移。
     let resizeTimer = null;
     window.addEventListener('resize', () => {
       if (resizeTimer) clearTimeout(resizeTimer);
       resizeTimer = setTimeout(() => {
-        const r = canvas.getBoundingClientRect();
+        const c = document.getElementById('snn-graph');
+        if (!c) return;
+        const r = c.getBoundingClientRect();
         const dpr = window.devicePixelRatio || 1;
-        canvas.width = Math.max(300, Math.round(r.width * dpr));
-        canvas.height = Math.max(200, Math.round(r.height * dpr));
+        c.width = Math.max(300, Math.round(r.width * dpr));
+        c.height = Math.max(200, Math.round(r.height * dpr));
         renderTopology();
       }, 120);
     });
@@ -906,10 +945,18 @@ function layoutNodesGrid(nodes, W, H) {
 
   const pad = 30;              // 世界内边距
   const gapY = 11;            // 行间距
-  const rowsPerCol = 40;      // 每列行数（世界坐标，不再受画布高限制）
   const subW = 22;            // 子列间距（节点直径 10 + 间隙）
   const stepY = 10 + gapY;    // 行距
   const colGap = 60;          // 类型列间距（信号流方向留白，便于阅读）
+  // 每列行数：2026-12-30 改为自适应。旧值写死 40 → 4.4 万节点排成
+  // 2.5 万 × 0.9 千 的 27:1 细长条，鸟瞰缩放只剩 2%、整张图被压成
+  // 18px 高的带子（实测 HUD「缩放 2% · 视口 27203/44565」）。
+  // 按画布长宽比反解：宽/高 = (n/R*subW)/(R*stepY) ≈ W/H
+  //   → R = sqrt(n * subW / (aspect * stepY))
+  const _n = Math.max(1, nodes.length);
+  const _aspect = (W && H) ? Math.max(0.3, Math.min(4, W / H)) : 1.25;
+  const rowsPerCol = Math.max(8, Math.min(400,
+    Math.round(Math.sqrt(_n * subW / (_aspect * stepY)))));
 
   // 预计算各类型列宽 = 其占用的子列总宽（避免跨列重叠）。
   // 2026-12-12 踩过的坑：固定 colW=120 但 exc 有 1095 个节点→子列 28×22=616px，
@@ -1368,7 +1415,10 @@ function fillReadinessComponents(status) {
 function drawDecisionChart(decs) {
   const el = document.getElementById('decision-chart');
   if (!el || !window.echarts) return;
+  // 2026-12-30：旧实例不 dispose 会在每次刷新后泄漏（刷新按钮修好后刷新变频繁）
+  if (el._echart) { el._echart.dispose(); el._echart = null; }
   const chart = echarts.init(el);
+  el._echart = chart;
   const sorted = [...decs].reverse().slice(0, 20);
   chart.setOption({
     backgroundColor: 'transparent',
@@ -1454,6 +1504,17 @@ function drawEmergenceCharts() {
   drawEmergenceLine('emergence-crit-chart', h.map(x => x.crit), '#3fb950', '临界性');
 }
 
+// 十六进制颜色 → rgba（ECharts 的 areaStyle 不接受「rgb() 再补 alpha」的写法）
+function hexToRgba(hex, alpha) {
+  const h = String(hex || '').replace('#', '');
+  if (h.length !== 3 && h.length !== 6) return hex;
+  const full = h.length === 3 ? h.split('').map(c => c + c).join('') : h;
+  const n = parseInt(full, 16);
+  if (isNaN(n)) return hex;
+  const r = (n >> 16) & 255, g = (n >> 8) & 255, b = n & 255;
+  return `rgba(${r},${g},${b},${alpha})`;
+}
+
 function drawEmergenceLine(elId, values, color, name) {
   const el = document.getElementById(elId);
   if (!el || !window.echarts) return;
@@ -1490,7 +1551,9 @@ function drawEmergenceLine(elId, values, color, name) {
       symbolSize: 4,
       lineStyle: { color, width: 2 },
       itemStyle: { color },
-      areaStyle: { color: color.replace(')', ', 0.1)').replace('rgb', 'rgba') },
+      // 2026-12-30：旧代码对十六进制颜色做 replace(')', ', 0.1)') 是空操作，
+      // 面积填充变成全不透明色块盖住网格线。改为显式 hex→rgba。
+      areaStyle: { color: hexToRgba(color, 0.12) },
     }],
   });
 }

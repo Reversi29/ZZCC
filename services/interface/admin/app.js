@@ -94,7 +94,16 @@ function fmtNumber(n) {
 
 function fmtTime(iso) {
   if (!iso) return '-';
-  const d = new Date(iso);
+  // 后端 created_at 等字段是无时区 UTC（如 "2026-12-29T15:47:51.840"），
+  // 容器时区也是 UTC。ES 规范把「无偏移的 date-time」按【本地时间】解析，
+  // 于是东八区浏览器显示的时间会早 8 小时（实测 15:47 vs 实际 23:47）。
+  // 这里对「无时区后缀」的 ISO 串显式按 UTC 解析。
+  let s = String(iso).trim();
+  if (/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}/.test(s) && !/[zZ]$|[+-]\d{2}:?\d{2}$/.test(s)) {
+    s = s.replace(' ', 'T') + 'Z';
+  }
+  const d = new Date(s);
+  if (isNaN(d.getTime())) return String(iso);
   return d.toLocaleString('zh-CN', { hour12: false });
 }
 
@@ -116,8 +125,15 @@ function decisionTag(decision) {
 let lastRefresh = null;
 function refreshAll() {
   const page = PAGES[currentPage()];
-  if (page && page.refresh) {
-    page.refresh();
+  const content = document.getElementById('content');
+  if (page) {
+    if (page.refresh) {
+      page.refresh();
+    } else if (page.render && content) {
+      // 未注册 refresh 的页面（SNN 看板 / Brain Core / 决策历史 / 图谱…）
+      // 旧实现什么都不做，点「刷新」只更新时间戳、数据不重拉。回退为整页重渲染。
+      page.render(content);
+    }
   }
   lastRefresh = new Date();
   document.getElementById('last-refresh').textContent =

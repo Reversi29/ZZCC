@@ -1496,6 +1496,54 @@ async def snn_train(request: dict):
     return {"ok": True, "steps": steps, "stats": snn_mod.snn_region.status()}
 
 
+@router.post("/snn/lexeme_retrain")
+async def snn_lexeme_retrain(request: dict):
+    """手动触发一次「语块竞争 → 对比重训」（方向① B 的调试/补样本入口）。
+
+    B 在生产里只在两种情况下触发：语块竞争闸门拒绝（p1<0.5 或 margin<0.2）
+    或 cv_intent 冲突覆盖——实测稀有（301 次放电里 12 次拒绝，一轮复合句探针
+    0 次）。这里提供一个不走推理路径的入口，直接把
+    「概念 → 中继 → 目标语块槽」的对比反馈跑一遍，用于验证闭环 / 补样本。
+
+    body:
+        {"concept": "chitchat", "target": "你好", "rejected": ["再见"],
+         "act": 1.0, "reason": "manual"}
+    """
+    concept = str(request.get("concept") or "chitchat").strip()
+    target = str(request.get("target") or "").strip()
+    if not target:
+        return {"ok": False, "error": "target required"}
+    if not target.startswith("lexeme:"):
+        target = f"lexeme:{target}"
+    rejected = request.get("rejected") or []
+    if isinstance(rejected, str):
+        rejected = [rejected]
+    rejected = [r if str(r).startswith("lexeme:") else f"lexeme:{r}" for r in rejected if r]
+    try:
+        act = float(request.get("act", 1.0))
+    except (TypeError, ValueError):
+        act = 1.0
+    signal = NeuralSignal(type="user_request",
+                          payload={"_concept_vector": {concept: act}})
+    try:
+        res = await asyncio.to_thread(
+            snn_mod.snn_region.train_lexeme_competition_feedback,
+            signal, target, rejected, str(request.get("reason") or "manual"),
+        )
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+    st = snn_mod.snn_region._stats
+    return {
+        "ok": True, "result": res,
+        "retrain": {
+            "calls": int(st.get("lexeme_retrain_calls", 0)),
+            "edges": int(st.get("lexeme_retrain_edges", 0)),
+            "weakened": int(st.get("lexeme_retrain_weakened", 0)),
+            "last": st.get("lexeme_retrain_last"),
+        },
+    }
+
+
 @router.get("/snn/connections")
 async def snn_connections(limit: int = Query(0, ge=0, le=100000)):
     """列出连接（含权重和步长）。

@@ -92,7 +92,7 @@ const GROUP_META = {
 function groupMessageHTML(m) {
   const meta = GROUP_META[m.sender] || { avatar: '💬', name: m.sender, side: 'msg-left' };
   const side = meta.side;
-  const time = m.ts ? fmtTime(String(m.ts).replace(' ', 'T')) : '';
+  const time = m.ts ? fmtChatTime(String(m.ts).replace(' ', 'T')) : '';
   let extra = '';
   if (m.sender === 'snn' && m.meta && m.meta.state) {
     const st = m.meta.state;
@@ -330,7 +330,10 @@ function showChatTyping(on) {
 }
 
 // ── 工具 ──
-function fmtTime(ts) {
+// 注意：必须与 app.js 的全局 fmtTime 区分命名——旧代码同名，且本文件在
+// index.html 里后加载，会覆盖 app.js 的 fmtTime，导致 SNN 看板/决策历史
+// 的时间列被换成「月-日 时:分」且丢掉 UTC→本地换算（实测早 8 小时）。
+function fmtChatTime(ts) {
   const d = new Date(ts);
   const now = new Date();
   const sameDay = d.toDateString() === now.toDateString();
@@ -436,7 +439,7 @@ function messageHTML(m) {
   const side = isMe ? 'msg-right' : 'msg-left';
   const avatar = isMe ? '🧑' : '🤖';
   const name = isMe ? '我' : (chatState.bot.display_name || 'SNN 智能体');
-  const time = fmtTime(m.timestamp);
+  const time = fmtChatTime(m.timestamp);
 
   let contentHTML = '';
   const mt = m.msgtype || 'm.text';
