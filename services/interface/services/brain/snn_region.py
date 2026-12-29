@@ -3357,6 +3357,20 @@ class SNNRegion:
                             else str(_gate_rejected_reason))
                     except Exception as _rt:
                         logger.debug("snn: lexeme competition retrain failed: %s", _rt)
+            # ── 方向① B 补样本（2026-12-29）：成功样本也做对比 ──
+            # 拒绝样本稀少（393 次 inner 调用只 12 次拒，单槽 p1=1.0 恒过闸），
+            # 只等闸门拒绝 B 永远没数据。SNN 自己成功说出的语块（src=snn）
+            # 同样是样本：胜出槽当正样本强化，同意图兄弟槽（竞争分靠前的
+            # k 个）当隐式负样本抑制 → 权重分化、下次 margin 更大。
+            elif lexeme_id and src == "snn":
+                if os.environ.get("BRAIN_LEXEME_RETRAIN", "1") != "0":
+                    try:
+                        _peers = self._lexeme_peer_actions(
+                            locals().get("intent"), lexeme_id, k=1)
+                        self.train_lexeme_competition_feedback(
+                            signal, lexeme_id, _peers, "snn_win")
+                    except Exception as _rt:
+                        logger.debug("snn: lexeme competition win-retrain failed: %s", _rt)
             # 记录本轮说出的语块（习惯化用：下次同句降权）
             self._note_lexeme_used(lexeme_id)
             self._record_inner(_comp, text, src)
@@ -3546,6 +3560,47 @@ class SNNRegion:
         except Exception as e:
             return {"ok": False, "reason": str(e)}
 
+    def _lexeme_peer_actions(self, intent: Optional[str], target_lexeme: str,
+                             k: int = 2) -> List[str]:
+        """同意图兄弟语块槽（除目标外），按当前「中继→槽」权重降序取前 k。
+
+        方向① B 补样本（2026-12-29）：拒绝样本极稀少（393 次 inner 调用只
+        12 次拒——单槽放电 p1=1.0 恒过闸，只有多槽混战才拒），B 的数据源
+        必须从「闸门拒绝」扩展到「成功」：胜出语块当正样本，同意图其余
+        语块槽当隐式负样本（对比：赢家强化、兄弟抑制）。没有这一步，
+        train_lexeme_competition_feedback 的 weakened 计数永远是 0。
+        """
+        try:
+            if self.lexeme is None:
+                return []
+            peers = list(self.lexeme._intent_lexemes.get(intent or "chat", []) or [])
+            if not peers:
+                return []
+            nids: Dict[str, int] = {}
+            for a in peers:
+                if (not a or a == target_lexeme
+                        or not str(a).startswith(LEXEME_ACTION_PREFIX)):
+                    continue
+                nid = self.output_registry.get(a)
+                if nid is not None:
+                    nids[a] = int(nid)
+            if not nids:
+                return []
+            rev = {v: a for a, v in nids.items()}
+            wmap = {a: 0.0 for a in nids}
+            for r in self._concept_relay_ids:
+                oe = self.snn.out_edges.get(r)
+                if not oe:
+                    continue
+                for tgt, conn in oe.items():
+                    act = rev.get(tgt)
+                    if act is not None:
+                        wmap[act] += float(conn.weight)
+            ranked = sorted(wmap.items(), key=lambda kv: (-kv[1], kv[0]))
+            return [a for a, _ in ranked[:max(0, int(k))]]
+        except Exception:
+            return []
+
     def train_lexeme_competition_feedback(self, signal: Any, target_lexeme: str,
                                           rejected_actions: Optional[List[str]] = None,
                                           reason: str = "low_prob") -> dict:
@@ -3583,6 +3638,13 @@ class SNNRegion:
                 eta = float(os.environ.get("BRAIN_LEXEME_RETRAIN_ETA", "0.12") or 0.12)
             except Exception:
                 eta = 0.12
+            # 2026-12-29：snn_win（成功样本）比闸门拒绝常见两个数量级
+            # （每问 1 条 vs 3% 的拒绝率）。幅度减半、抑制系数降到 0.3，
+            # 否则权重几次就到 max_weight 饱和，兄弟槽被压到 floor 0.05。
+            _supp = 0.5
+            if reason == "snn_win":
+                eta = eta * 0.5
+                _supp = 0.3
             try:
                 act_floor = float(os.environ.get("BRAIN_LEXEME_LEARN_ACT", "0.2") or 0.2)
             except Exception:
@@ -3641,7 +3703,7 @@ class SNNRegion:
                 for cn in comp_nids:
                     c3 = self.snn.out_edges.get(relay, {}).get(cn)
                     if c3 is not None and c3.weight > 0.05:
-                        c3.weight = max(0.05, c3.weight - eta * act * 0.5)
+                        c3.weight = max(0.05, c3.weight - eta * act * _supp)
                         weakened += 1
             if strengthened or weakened:
                 try:

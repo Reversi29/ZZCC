@@ -41,7 +41,7 @@ def test_concept_relay_to_output_predicts(region):
     # 建概念通道（建中继 230+）
     nid = region._ensure_concept_channel("apple")
     assert nid is not None
-    relay_nid = _CONCEPT_RELAY_BASE + (nid - _CONCEPT_NEURON_BASE)
+    relay_nid = region._concept_relay_nid(nid)
     # 概念中继 → 输出 32 连接
     if (relay_nid, 32) not in [(s, t) for s, d in region.snn.out_edges.items() for t in d]:
         region.snn.connect(relay_nid, 32, weight=1.5, step=1)
@@ -57,7 +57,7 @@ def test_concept_relay_to_output_predicts(region):
 def test_prediction_error_low_when_top_matches(region):
     """预测 top-1 与实际放电一致 → 误差低（<0.5）"""
     nid = region._ensure_concept_channel("banana")
-    relay_nid = _CONCEPT_RELAY_BASE + (nid - _CONCEPT_NEURON_BASE)
+    relay_nid = region._concept_relay_nid(nid)
     # 概念中继 → 输出 33 强连接（预测指向 33）
     if (relay_nid, 33) not in [(s, t) for s, d in region.snn.out_edges.items() for t in d]:
         region.snn.connect(relay_nid, 33, weight=2.0, step=1)
@@ -73,7 +73,7 @@ def test_prediction_error_low_when_top_matches(region):
 def test_concept_no_output_connection(region):
     """概念中继放电但无到输出连接 → 预测可算（均匀分布）"""
     nid = region._ensure_concept_channel("quark")
-    relay_nid = _CONCEPT_RELAY_BASE + (nid - _CONCEPT_NEURON_BASE)
+    relay_nid = region._concept_relay_nid(nid)
     region.snn.neurons[relay_nid].last_fire_time = region.snn.time
     # 清理该中继到输出的连接（保留到隐藏层）
     for tgt in list(region.snn.out_edges.get(relay_nid, {}).keys()):

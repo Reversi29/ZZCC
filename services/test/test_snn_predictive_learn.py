@@ -32,7 +32,7 @@ def region(tmp_path):
 def _setup_concept_to_output(region, concept="apple", out=32, weight=1.0):
     """建概念中继→输出连接，返回 (概念输入, 中继)"""
     nid = region._ensure_concept_channel(concept)
-    relay = _CONCEPT_RELAY_BASE + (nid - _CONCEPT_NEURON_BASE)
+    relay = region._concept_relay_nid(nid)
     # 清掉中继现有到输出的连接，重建测试连接
     for tgt in list(region.snn.out_edges.get(relay, {}).keys()):
         if 32 <= tgt <= 37 or tgt >= 100:
