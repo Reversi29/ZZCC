@@ -29,12 +29,15 @@
 """
 from __future__ import annotations
 
+import asyncio
+import functools
 import json
 import logging
 import math
 import os
+import threading
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from models.brain import Action, CognitionResult, NeuralSignal, _now_iso
 from services.brain.snn import SNN, NeuronType
@@ -45,8 +48,55 @@ from services.brain.neuro_registry import (
 )
 from services.brain.cognitive_coder import _text_to_concepts
 from services.brain import bitcode as _bitcode
+from services.brain.compute_budget import snn_budget_ms as _snn_budget_ms
 
 logger = logging.getLogger("brain.snn_region")
+
+# ── SNN 图访问互斥锁（2026-12-29）────────────────────────────
+# 发育循环（development_tick，实测 8.3s）原先在事件循环线程里同步执行，
+# 整块阻塞 asyncio：SSE/HTTP/coordinator 全部停摆，同轮 reasoning 被拖长，
+# 表现为"encode+step 只要 50ms 却记录 3~4s"。现由 core._development_tick
+# 用 asyncio.to_thread 挪到工作线程——但工作线程与事件循环线程会并行读写
+# 同一张 SNN 图（out_edges / neurons / 边数组），并发插入会触发
+# "dictionary changed size during iteration"、边数组越界。
+# 因此用 RLock 串行化所有图访问：reason / snn_iterate / development_tick。
+# 锁只在单线程同步段内持有（reason 内唯一的 await 都在入口早段），
+# 不会跨协程长期持有。
+_GRAPH_LOCK = threading.RLock()
+# 有推理正在等图锁（发育线程据此在让出点释放图锁，见 development._yield_point）
+_REASON_WAITING = threading.Event()
+
+
+def _graph_serialized_sync(fn):
+    """同步图访问方法串行化装饰器。"""
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        with _GRAPH_LOCK:
+            return fn(*args, **kwargs)
+    return wrapper
+
+
+def _graph_serialized_async(fn):
+    """异步图访问方法串行化装饰器（协程整体持锁）。
+
+    竞争时（后台发育线程正持有图锁，一次约 3s，优化前 9s）分片等待并让出
+    事件循环：否则事件循环线程会在 acquire 上被堵满整段发育时长，SSE/HTTP 全部停摆。
+    """
+    @functools.wraps(fn)
+    async def wrapper(*args, **kwargs):
+        if not _GRAPH_LOCK.acquire(blocking=False):
+            _REASON_WAITING.set()
+            try:
+                while not _GRAPH_LOCK.acquire(timeout=0.05):
+                    await asyncio.sleep(0)
+            finally:
+                _REASON_WAITING.clear()
+        try:
+            return await fn(*args, **kwargs)
+        finally:
+            _GRAPH_LOCK.release()
+    return wrapper
+
 
 def _default_brain_config_dir() -> str:
     configured = os.environ.get("BRAIN_CONFIG_DIR", "/app/config_data")
@@ -2670,9 +2720,9 @@ class SNNRegion:
             logger.debug(f"snn_region: acoustic profile failed: {e}")
             return None
 
-    def _fired_lexeme_ids(self, outputs: Dict[int, bool],
-                           intent: Optional[str] = None) -> List[str]:
-        """从放电输出中提取语块动作 ID（按竞争强度排序）。
+    def _fired_lexeme_scores(self, outputs: Dict[int, bool],
+                             intent: Optional[str] = None) -> List[Tuple[float, str]]:
+        """从放电输出中提取语块动作 ID + 竞争分（按竞争强度降序）。
 
         all_actions() 返回 {action_name: neuron_id}，键是动作名。
         语块输出神经元也在输出层竞争，这里找出放电的语块。
@@ -2687,7 +2737,7 @@ class SNNRegion:
         跨推理的放电残留必须排除——用 10 步窗口（与 _decode_output 的 active
         判定一致）只含最近推理的放电，避免上次推理的语块误判为本次放电。
         """
-        ids = []
+        fired_with_score: List[Tuple[float, str]] = []
         try:
             # 当前推理窗口：最近 10 步内的放电（与 active 判定一致）
             cur_time = getattr(self.snn, "time", 0)
@@ -2699,7 +2749,6 @@ class SNNRegion:
             intent_lexemes = None
             if intent and self.lexeme is not None:
                 intent_lexemes = set(self.lexeme._intent_lexemes.get(intent, []))
-            fired_with_score = []
             for action, nid in self.output_registry.all_actions().items():
                 if not isinstance(action, str) or not action.startswith(LEXEME_ACTION_PREFIX):
                     continue
@@ -2742,13 +2791,125 @@ class SNNRegion:
                         if conn.weight > _CONCEPT_PRETRAIN_CONN_WEIGHT:
                             drive *= _CONCEPT_LEARNED_DRIVE_BONUS
                         score += conn.weight * drive
+                # 习惯化：刚说过的语块降权（读出层等价物，不改边）
+                score *= self._recency_penalty(action)
                 fired_with_score.append((score, action))
             # 降序：竞争强度最高的语块优先（同分按 action 名稳定排序）
             fired_with_score.sort(key=lambda t: (-t[0], t[1]))
-            ids = [action for _, action in fired_with_score]
         except Exception:
             pass
-        return ids
+        return fired_with_score
+
+    def _fired_lexeme_ids(self, outputs: Dict[int, bool],
+                           intent: Optional[str] = None) -> List[str]:
+        """兼容旧接口：只要 ID 序列（竞争分见 `_fired_lexeme_scores`）。"""
+        return [action for _, action in self._fired_lexeme_scores(outputs, intent)]
+
+    def _lexeme_competition(self, scored: List[Tuple[float, str]]) -> Dict[str, Any]:
+        """语块读出竞争：softmax 相对阈值 + margin（侧抑制的读出层等价物）。
+
+        生物对应：输出层多个语块槽同时放电时靠侧抑制形成 winner-take-all；
+        读出层用「p1 占比 + 领先幅度 margin」近似，避免把噪声竞争当 utterance。
+
+        阈值从环境变量读（2026-12-29 实测后定的默认值）：
+          BRAIN_LEXEME_TEMP      softmax 温度（默认 1.0）
+          BRAIN_LEXEME_MIN_PROB  p1 下限（默认 0.5）
+          BRAIN_LEXEME_MARGIN    p1-p2 下限（默认 0.2）
+
+        实测（41 次 chat 回复，6 次语块槽放电）：p1/margin 呈双峰——
+        单槽放电时 p1=1.00 / margin=1.00（5 次），4 槽同时放电时
+        p1=0.18 / margin=0.00（1 次，噪声竞争）。阈值 0.5/0.2 正好把
+        噪声竞争挡在门外、放行干净的单槽放电。
+        """
+        out: Dict[str, Any] = {
+            "n": len(scored), "p1": 0.0, "p2": 0.0, "margin": 0.0,
+            "entropy": 0.0, "gate": False, "reason": "no_fire",
+            "top": None, "top_score": 0.0, "probs": [],
+        }
+        if not scored:
+            return out
+        try:
+            temp = float(os.environ.get("BRAIN_LEXEME_TEMP", "1.0") or 1.0)
+        except Exception:
+            temp = 1.0
+        if temp <= 0:
+            temp = 1.0
+        mx = max(s for s, _ in scored)
+        exps = [math.exp((s - mx) / temp) for s, _ in scored]
+        z = sum(exps) or 1.0
+        probs = [e / z for e in exps]
+        p1 = probs[0]
+        p2 = probs[1] if len(probs) > 1 else 0.0
+        ent = -sum(p * math.log(p) for p in probs if p > 0)
+        try:
+            min_p = float(os.environ.get("BRAIN_LEXEME_MIN_PROB", "0.5") or 0.5)
+            margin = float(os.environ.get("BRAIN_LEXEME_MARGIN", "0.2") or 0.2)
+        except Exception:
+            min_p, margin = 0.5, 0.2
+        gate = (p1 >= min_p) and ((p1 - p2) >= margin)
+        reason = "ok"
+        if p1 < min_p:
+            reason = "low_prob"
+        elif (p1 - p2) < margin:
+            reason = "small_margin"
+        out.update({
+            "p1": p1, "p2": p2, "margin": p1 - p2, "entropy": ent,
+            "gate": gate, "reason": reason,
+            "top": scored[0][1], "top_score": scored[0][0],
+            "probs": [(a, round(p, 4)) for p, (_, a) in zip(probs, scored)][:4],
+        })
+        return out
+
+    @staticmethod
+    def _hist_bucket(v: float, step: float = 0.1) -> str:
+        try:
+            k = int(max(0.0, min(0.999999, float(v))) / step)
+        except Exception:
+            k = 0
+        return f"{k * step:.1f}-{(k + 1) * step:.1f}"
+
+    def _record_inner(self, comp: Dict[str, Any], text: Optional[str],
+                      src: str) -> None:
+        """心声层观测：统计 inner/gate/src 分布，并打一行日志。
+
+        src 区分「SNN 自己诉说的」与「先验补的」：
+          snn  = 语块槽放电竞争胜出（SNN 自己的 utterance）
+          bit  = 位编码层读出（SNN 位模式）
+          seed = 意图种子候选（先验，不是 SNN 说的）
+          frag = 位编码字让位给语块（仍属读出层决策）
+          compose = 字根组合兜底
+        """
+        try:
+            st = self._stats
+            st["inner_calls"] = int(st.get("inner_calls", 0)) + 1
+            if comp.get("n"):
+                st["inner_fires"] = int(st.get("inner_fires", 0)) + 1
+                ph = st.setdefault("inner_p1_hist", {})
+                k = self._hist_bucket(comp.get("p1", 0.0))
+                ph[k] = ph.get(k, 0) + 1
+                mh = st.setdefault("inner_margin_hist", {})
+                k2 = self._hist_bucket(comp.get("margin", 0.0))
+                mh[k2] = mh.get(k2, 0) + 1
+                st["inner_entropy_sum"] = round(
+                    float(st.get("inner_entropy_sum", 0.0))
+                    + float(comp.get("entropy", 0.0)), 4)
+            if comp.get("gate"):
+                st["inner_gate_pass"] = int(st.get("inner_gate_pass", 0)) + 1
+            elif comp.get("n"):
+                r = comp.get("reason") or "reject"
+                key = f"inner_gate_reject_{r}"
+                st[key] = int(st.get(key, 0)) + 1
+            srcc = st.setdefault("inner_src", {})
+            srcc[src] = int(srcc.get(src, 0)) + 1
+            _inner = ",".join(
+                f"{a.split(':', 1)[-1]}:{p:.2f}" for a, p in comp.get("probs", []))
+            logger.info(
+                "snn: inner=[%s] gate=%s p1=%.2f margin=%.2f src=%s text=%s",
+                _inner or "-", "PASS" if comp.get("gate") else
+                ("REJECT(%s)" % comp.get("reason")), comp.get("p1", 0.0),
+                comp.get("margin", 0.0), src, text or "-")
+        except Exception as _e:
+            logger.debug("snn: record_inner failed: %s", _e)
 
     def _lexeme_intent(self, lexeme_id: Optional[str]) -> Optional[str]:
         """反查语块 ID 所属意图（lexeme:同意 → approval）。
@@ -2767,9 +2928,71 @@ class SNNRegion:
             pass
         return None
 
+    def _is_speakable_char(self, ch: str) -> bool:
+        """位编码单字是否"说得出"：必须是已注册语块（SNN 学过的字素）。
+
+        位编码层的字来自语义域学到的目标字（谢→请、再见→常、审批→销），
+        它们只是语义邻近的单字，不是可用的回复。只有已注册语块（字源派生
+        的高频字 / LLM 教过的字 / 组合生成的字）才算「能说出口」。
+        """
+        if not ch or self.lexeme is None:
+            return False
+        try:
+            return self.lexeme.lexeme(f"lexeme:{ch}") is not None
+        except Exception:
+            return False
+
+    def _recency_penalty(self, lexeme_id: str) -> float:
+        """习惯化（2026-12-29）：刚说过的语块降权，避免「你好」刷屏。
+
+        生物对应：重复刺激 → 反应衰减（habituation）。工程上不需要真的改
+        突触权重（那会动拓扑/触发视图重建），只在读出竞争里乘一个衰减系数。
+        """
+        d = getattr(self, "_recent_lexemes", None)
+        if not d:
+            return 1.0
+        last = d.get(lexeme_id)
+        if last is None:
+            return 1.0
+        age = int(getattr(self, "_reply_turn", 0)) - int(last)
+        if age <= 2:
+            return 0.35
+        if age <= 5:
+            return 0.7
+        return 1.0
+
+    def _note_lexeme_used(self, lexeme_id: str) -> None:
+        """记录本轮说出的语块（供 _recency_penalty 使用）。"""
+        if not lexeme_id:
+            return
+        d = getattr(self, "_recent_lexemes", None)
+        if d is None:
+            d = {}
+            self._recent_lexemes = d
+        self._reply_turn = int(getattr(self, "_reply_turn", 0)) + 1
+        d[lexeme_id] = self._reply_turn
+
+    def _pick_candidate(self, candidates: List[str]) -> str:
+        """从候选里挑一个：优先没刚说过的，其次信息量更高的（多字优先）。"""
+        def _fresh(cid: str) -> bool:
+            return self._recency_penalty(cid) >= 1.0
+
+        def _multi(cid: str) -> bool:
+            t = self.lexeme.text_of(cid) if self.lexeme else ""
+            return bool(t and len(t) > 1)
+
+        for cid in candidates:
+            if _fresh(cid) and _multi(cid):
+                return cid
+        for cid in candidates:
+            if _fresh(cid):
+                return cid
+        return candidates[0]
+
     def _attach_lexeme_reply(self, result: Any, outputs: Dict[int, bool],
                               signal: Any = None,
-                              window_fires: Optional[Dict[int, int]] = None) -> None:
+                              window_fires: Optional[Dict[int, int]] = None,
+                              low_confidence: bool = False) -> None:
         """把放电语块解码为 chat_reply action（意图→语块→字符）。
 
         语块放电 = SNN 选中了该语块作为回复。
@@ -2808,7 +3031,10 @@ class SNNRegion:
                 _INTENT_CONCEPTS = _BIZ_PRIORITY + (
                     "urgency", "chitchat", "hello", "greeting",
                     "approval", "danger", "rejection", "query",
-                    "escalation", "novelty", "familiarity", "confused")
+                    "escalation", "novelty", "familiarity", "confused",
+                    # 2026-12-29：chitchat 子概念（谢谢/再见）进白名单，
+                    # 否则 cv_intent=None 恒落到 chitchat 第一候选「你好」
+                    "thanks", "farewell")
                 intent_cv = [(k, float(v or 0)) for k, v in cv.items()
                              if k in _INTENT_CONCEPTS]
                 if intent_cv:
@@ -2828,7 +3054,12 @@ class SNNRegion:
                         if strongest is None:
                             strongest = max(biz, key=lambda kv: kv[1])
                     else:
-                        strongest = max(intent_cv, key=lambda kv: kv[1])
+                        # 2026-12-29：chitchat 子概念（thanks/farewell/greeting）
+                        # 优先于泛化 chitchat。否则「谢谢」的 cv 里 chitchat 强度
+                        # 更高 → 恒回「你好」。与上面 query 子类型同一思路。
+                        _sub = [kv for kv in intent_cv
+                                if kv[0] in ("thanks", "farewell", "greeting")]
+                        strongest = max(_sub or intent_cv, key=lambda kv: kv[1])
                     cv_intent = strongest[0]
                 # else: cv 只有业务名词（无标准意图）→ cv_intent=None →
                 # 回退全网络竞争（_fired_lexeme_ids intent=None）
@@ -2838,14 +3069,106 @@ class SNNRegion:
             # 位输出无放电 → 回退现有语块逻辑（零回归）。
             # 用 window_fires（窗口累积放电）而非瞬时 outputs：位输出放电
             # 发生在推理中间帧，最后一帧 outputs 可能已不含它们（膜电位清零）。
-            bit_char = None
+            #
+            # 2026-12-29：改为「候选 + 距离」读出（心声层雏形）。
+            # 旧实现任意 1 位放电就出字 → 噪声位凑出合法汉字（线上 22% 的
+            # chat 回复是单字，其中 泾/峞/晴 等并非已学模式）。现在把
+            # 「放到位与已学模式的汉明距离」算出来交给闸门：
+            #   dist=0 完全匹配已学模式；dist 越大越像噪声。
+            # BRAIN_BITCODE_MAX_DIST 未设置(-1) 时不做门槛，只记分布（测量期）；
+            # 设了才按阈值过滤（见 /snn/status 的 bitcode_dist_hist）。
+            # 2026-12-29：先把「fired 语块」算出来——多字语块（「你好」）优先于
+            # 单字位编码（「好」）。位编码只解一个字，语块是整句；位编码退为
+            # 「没有多字语块时才说话」。fired 在此算一次，后面直接复用。
+            fired_scored: List[Tuple[float, str]] = []
             try:
-                if getattr(self.snn, "bit_groups", None):
+                fired_scored = self._fired_lexeme_scores(outputs, cv_intent)
+            except Exception:
+                fired_scored = []
+            _comp = self._lexeme_competition(fired_scored)
+            fired = [a for _, a in fired_scored]
+            # 竞争闸门（2026-12-29）：SNN 自己诉说必须过阈值——
+            #   p1 >= BRAIN_LEXEME_MIN_PROB 且 (p1 - p2) >= BRAIN_LEXEME_MARGIN
+            # 不过闸 = SNN 没有明确要说的话（多槽同时放电、领先幅度小），
+            # 不能把噪声竞争当 utterance；清空 fired 退回位编码/种子通路。
+            if fired and not _comp["gate"]:
+                self._stats["lexeme_gate_reject"] = int(
+                    self._stats.get("lexeme_gate_reject", 0)) + 1
+                fired = []
+            _pre_lex_text = None
+            if fired and self.lexeme is not None:
+                _pre_lex_text = self.lexeme.text_of(fired[0])
+            _prefer_lexeme = bool(_pre_lex_text and len(_pre_lex_text) > 1)
+
+            bit_char = None
+            _bit_meta = None
+            try:
+                if _prefer_lexeme:
+                    self._stats["bitcode_yield_lexeme"] = int(
+                        self._stats.get("bitcode_yield_lexeme", 0)) + 1
+                elif not low_confidence and getattr(self.snn, "bit_groups", None):
                     bit_src = window_fires if window_fires else outputs
                     prefer = getattr(self, "_last_active_domains", None)
-                    bit_char = _bitcode.decode_fired_bits(self.snn, bit_src, prefer_order=prefer)
+                    _cands = _bitcode.decode_candidates(
+                        self.snn, bit_src, prefer_order=prefer)
+                    if _cands:
+                        _top0 = _cands[0]
+                        _h = self._stats.setdefault("bitcode_dist_hist", {})
+                        _hk = str(_top0["dist"])
+                        _h[_hk] = _h.get(_hk, 0) + 1
+                        _dh = self._stats.setdefault("bitcode_domain_hist", {})
+                        _dk = str(_top0["domain"])
+                        _dh[_dk] = _dh.get(_dk, 0) + 1
+                        self._stats["bitcode_candidates"] = int(
+                            self._stats.get("bitcode_candidates", 0)) + len(_cands)
+                        # 闸门（2026-12-29）：位编码单字要说出口，必须同时满足
+                        #  ① 与已学模式匹配（dist <= BRAIN_BITCODE_MAX_DIST，默认 0）
+                        #  ② 这个字是已注册语块（SNN 真的"学过这个字素"）
+                        # 实测（21 次位解码）：19 次 dist=0——放到位忠实地复现了
+                        # 该域学到的字，但那个字往往只是语义邻近的单字
+                        # （谢→请、再见→常、审批→销、几点→存），不是一句回复。
+                        # 所以「像不像学过的」这一关不够，还要「能不能说出口」。
+                        _maxd = int(os.environ.get("BRAIN_BITCODE_MAX_DIST", "0") or 0)
+                        _n0 = len(_cands)
+                        _cands = [c for c in _cands if c["dist"] <= _maxd]
+                        if len(_cands) < _n0:
+                            self._stats["bitcode_gated_out"] = int(
+                                self._stats.get("bitcode_gated_out", 0)) + 1
+                        _n1 = len(_cands)
+                        _cands = [c for c in _cands if self._is_speakable_char(c["char"])]
+                        if len(_cands) < _n1:
+                            self._stats["bitcode_reject_unknown"] = int(
+                                self._stats.get("bitcode_reject_unknown", 0)) + 1
+                        if _cands:
+                            _top0 = _cands[0]
+                            bit_char = _top0["char"]
+                            _bit_meta = {
+                                "domain": _top0["domain"],
+                                "dist": _top0["dist"],
+                                "bits_on": _top0["bits_on"],
+                                "canonical_char": _top0.get("canonical_char"),
+                            }
+                            self._stats["bitcode_picks"] = int(
+                                self._stats.get("bitcode_picks", 0)) + 1
             except Exception as e:
                 logger.debug(f"snn_region: bitcode decode failed: {e}")
+            _frag_lexeme = None
+            if bit_char:
+                # 2026-12-29：位编码只能解一个字。若这个字是当前意图某个已注册
+                # 多字语块的字素碎片（「好」∈「你好」，「呀」∈「你好呀」），
+                # 说完整语块比说单字信息量更高 → 让位给语块通路。
+                try:
+                    _intent0 = cv_intent or (result.decision if result else "chat")
+                    for _cand in self.lexeme.intent_candidates(_intent0):
+                        _t = self.lexeme.text_of(_cand)
+                        if _t and len(_t) > 1 and bit_char in _t:
+                            self._stats["bitcode_yield_lexeme"] = int(
+                                self._stats.get("bitcode_yield_lexeme", 0)) + 1
+                            _frag_lexeme = _cand
+                            bit_char = None
+                            break
+                except Exception:
+                    pass
             if bit_char:
                 # 位编码字作为表达（SNN 学会的字素），直接创建 chat_reply
                 result.decision = "chat"
@@ -2857,6 +3180,7 @@ class SNNRegion:
                         "lexeme_id": None,
                         "bitcode": True,
                         "bit_char": bit_char,
+                        "bit_meta": _bit_meta,
                         "expression_mode": self._decide_expression_mode(outputs, window_fires),
                         # 2026-12-15：神经音频流——SNN 放电率 → 声学参数
                         "acoustic_profile": self._acoustic_profile_from_fires(
@@ -2864,11 +3188,14 @@ class SNNRegion:
                     },
                 )]
                 self._stats["lexeme_replies"] = self._stats.get("lexeme_replies", 0) + 1
+                self._record_inner(_comp, bit_char, "bit")
                 return
 
             # 优先：SNN 真实放电的语块（按 cv_intent 过滤竞争）
-            fired = self._fired_lexeme_ids(outputs, cv_intent)
-            lexeme_id = fired[0] if fired else None
+            # fired 已在上方位编码分支之前算过（多字语块优先需要它），这里直接复用
+            lexeme_id = _frag_lexeme or (fired[0] if fired else None)
+            src = "snn" if (fired and not _frag_lexeme) else (
+                "frag" if _frag_lexeme else "seed")
             text = None
             if lexeme_id:
                 text = self.lexeme.text_of(lexeme_id)
@@ -2886,6 +3213,22 @@ class SNNRegion:
                     # fired 语块与概念意图不一致 → 用 cv 意图
                     lexeme_id = None
                     text = None
+                    src = "seed"
+            # 2026-12-29：fired 语块只有单字（如审批场景的「好」）而该意图
+            # 还有更完整的多字候选（「同意」）时，说多字语块（信息量更高）。
+            if text and len(text) <= 1:
+                try:
+                    _intent1 = cv_intent or (result.decision if result else "chat")
+                    for _cand in self.lexeme.intent_candidates(_intent1):
+                        _t = self.lexeme.text_of(_cand)
+                        if (_t and len(_t) > 1
+                                and self._recency_penalty(_cand) >= 1.0):
+                            lexeme_id = _cand
+                            text = _t
+                            src = "seed"
+                            break
+                except Exception:
+                    pass
             # 降级：SNN 未学会语块时，用意图先验候选（仍标 lexeme_id 供学习）。
             # 意图优先取 signal 的概念向量（v2 注入 _concept_vector，如 approval），
             # 而非 result.decision（chat 泛化）——审批500 应回「同意」非「你好」。
@@ -2905,8 +3248,11 @@ class SNNRegion:
                     # 概念名未直接匹配语块意图（如 approval）→ 回退 chitchat
                     candidates = self.lexeme.intent_candidates("chitchat")
                 if candidates:
-                    lexeme_id = candidates[0]
+                    # 2026-12-29：不再恒取 [0]（会永远回「你好」）——
+                    # 优先没刚说过的候选（习惯化）
+                    lexeme_id = self._pick_candidate(candidates)
                     text = self.lexeme.text_of(lexeme_id)
+                    src = "seed"
                 # 组合生成兜底：SNN 未学会语块、预置候选无法产出文本时，
                 # 用字根按字源结构组合出可解释表达（用户方案「字根组合生成」）。
                 # 既有预置候选优先，仅在兜底时启用 → 零回归。
@@ -2918,6 +3264,7 @@ class SNNRegion:
                         if comp_phrases:
                             p = comp_phrases[0]
                             text = p["text"]
+                            src = "compose"
                             # 组合短语注册为语块（幂等，只增候选不改既有放电）
                             # → SNN 可经 train_from_lexeme_feedback 学会选它
                             #   （主动学习组合的通路：候选→反馈学习→选它）。
@@ -2944,7 +3291,21 @@ class SNNRegion:
                     except Exception as e:
                         logger.debug("snn_region: composition fallback failed(%s)", e)
             if not text:
+                self._record_inner(_comp, None, "none")
                 return
+            # 记录本轮说出的语块（习惯化用：下次同句降权）
+            self._note_lexeme_used(lexeme_id)
+            self._record_inner(_comp, text, src)
+            # 方向① A（2026-12-29）：种子/碎片回复接上学习闭环——
+            # 把这次说出的语块当正反馈，强化「概念输入→中继→语块槽」，
+            # 让 SNN 下次自己放电说出它（status.inner_speech.src_ratio.snn
+            # 的占比就是进度条）。src=snn 时本来就是它自己说的，不重复学。
+            if src in ("seed", "frag", "compose") and lexeme_id:
+                if os.environ.get("BRAIN_LEXEME_LEARN", "1") != "0":
+                    try:
+                        self.learn_lexeme_from_seed(signal, lexeme_id, src)
+                    except Exception as _le:
+                        logger.debug("snn: learn_lexeme_from_seed failed: %s", _le)
             # 语块真实放电 = SNN 学会「意图→语块」= 闲聊意图。
             # 主决策修正为 chat：lexeme 槽只注册 chat_reply 类动作，
             # 放电即闲聊回复（无业务审批风险），不应被 escalate 等
@@ -3022,6 +3383,101 @@ class SNNRegion:
             was_correct=was_correct,
             eta=eta,
         )
+
+    def learn_lexeme_from_seed(self, signal: Any, lexeme_id: str,
+                               src: str = "seed") -> dict:
+        """种子回复的轻量学习闭环（2026-12-29，方向① A）。
+
+        背景（观测实测）：52 次 chat 回复里 src=seed 占 81%、语块槽只放电 15%
+        —— SNN 还没学会「这个概念 → 这个语块」。这里把这次实际说出的语块
+        当作正反馈，只补/强化这一条通路（成本 ~ms，不重放推理）：
+            概念输入(220+) → 概念中继(230+) → 语块槽
+        等价于 train_from_feedback 的 _learn_concept_drives_output，但不动
+        全图、不跑 _encode_signal（全量 2.7s），因此可以挂在每轮回复上。
+
+        为什么必须补「概念输入→中继」这一段：_ensure_concept_channel 里
+        `if len(out_edges.get(nid)) == 0: connect(nid, relay)`，概念已有出边
+        （如 thanks 502 → 8547/36/37）时这条边永远不建，中继恒不放电——
+        实测 502 的 outbound 里没有 512，512 的 inbound 只有 0.437/0.382
+        两个弱边（阈值 0.95）→ 整条链路断在第一段。
+        """
+        try:
+            if self.lexeme is None or not lexeme_id:
+                return {"ok": False, "reason": "no_lexeme"}
+            cv = (getattr(signal, "payload", None) or {}).get("_concept_vector")
+            if not isinstance(cv, dict) or not cv:
+                return {"ok": False, "reason": "no_concept_vector"}
+            if not lexeme_id.startswith(LEXEME_ACTION_PREFIX):
+                lexeme_id = f"{LEXEME_ACTION_PREFIX}{lexeme_id}"
+            target = self._ensure_dynamic_output_slot(lexeme_id)
+            if target is None:
+                return {"ok": False, "reason": "no_slot"}
+            try:
+                eta = float(os.environ.get("BRAIN_LEXEME_LEARN_ETA", "0.06") or 0.06)
+            except Exception:
+                eta = 0.06
+            try:
+                act_floor = float(os.environ.get("BRAIN_LEXEME_LEARN_ACT", "0.2") or 0.2)
+            except Exception:
+                act_floor = 0.2
+            touched = 0
+            _slots = getattr(self, "_concept_slot_ids", set()) or set()
+            for cname, act in cv.items():
+                if not isinstance(cname, str) or not cname:
+                    continue
+                try:
+                    act = float(act or 0)
+                except Exception:
+                    continue
+                if act <= act_floor:
+                    continue
+                key = cname.lower()
+                nid = self.concept_registry.get(key)
+                if nid is None:
+                    nid = self.concept_registry.get(cname)
+                if nid is None:
+                    nid = self._ensure_concept_channel(key)
+                if nid is None or nid >= self.snn.num_neurons:
+                    continue
+                relay = _CONCEPT_RELAY_BASE + (nid - _CONCEPT_NEURON_BASE)
+                if relay in _slots or relay >= self.snn.num_neurons:
+                    continue
+                # ① 概念输入 → 概念中继（缺失则建，然后加强）
+                conn = self.snn.out_edges.get(nid, {}).get(relay)
+                if conn is None:
+                    self.snn.connect(nid, relay,
+                                     weight=_CONCEPT_RELAY_IN_WEIGHT, step=1)
+                    conn = self.snn.out_edges.get(nid, {}).get(relay)
+                if conn is not None and conn.weight < self.snn.max_weight:
+                    conn.weight = min(self.snn.max_weight,
+                                      conn.weight + eta * act)
+                    touched += 1
+                # ② 概念中继 → 语块槽（缺失则建，然后加强）
+                conn2 = self.snn.out_edges.get(relay, {}).get(target)
+                if conn2 is None:
+                    self.snn.connect(relay, target,
+                                     weight=_CONCEPT_RELAY_OUT_WEIGHT, step=1)
+                    conn2 = self.snn.out_edges.get(relay, {}).get(target)
+                if conn2 is not None and conn2.weight < self.snn.max_weight:
+                    conn2.weight = min(self.snn.max_weight,
+                                       conn2.weight + eta * act)
+                    touched += 1
+            if touched:
+                # 只改了权重 → 让边视图刷新 weight/rec（不整表重建）
+                try:
+                    self.snn._view_w_dirty = True
+                except Exception:
+                    pass
+            st = self._stats
+            st["lexeme_learn_calls"] = int(st.get("lexeme_learn_calls", 0)) + 1
+            st["lexeme_learn_edges"] = int(st.get("lexeme_learn_edges", 0)) + touched
+            st["lexeme_learn_last"] = {
+                "lexeme": lexeme_id, "src": src,
+                "edges": touched, "eta": eta,
+            }
+            return {"ok": True, "edges": touched}
+        except Exception as e:
+            return {"ok": False, "reason": str(e)}
 
     def _connect_dynamic_exploration(self, input_nid: int):
         """新输入神经元 → 广泛连接到兴奋性隐藏神经元(探索连接)。
@@ -3567,7 +4023,12 @@ class SNNRegion:
         连接存在时不覆盖（尊重已学习权重）；不存在时以初始权重预置。
         """
         try:
-            if not concept or relay_nid >= self.snn.num_neurons:
+            # 2026-12-29 修复：relay_nid < 0 表示中继 ID 撞车（_ensure_concept_channel
+            # 置 -1，中继区已被概念槽占用），此时既没有中继神经元也没有中继边。
+            # 原来只查了上界，于是每次推理都对 -1 调 connect(-1, 37)（snn.connect
+            # 对 src<0 直接返回 False）→ 白算 + 每次刷 "concept pretrain seed
+            # 'chitchat' → chat (relay -1→37)" 日志 + concept_pretrain_applied 虚增。
+            if not concept or relay_nid < 0 or relay_nid >= self.snn.num_neurons:
                 return
             c = concept.lower()
             target_decision = None
@@ -4446,6 +4907,7 @@ class SNNRegion:
             logger.debug("struct_recall_priors_failed: %s", exc)
             return []
 
+    @_graph_serialized_async
     async def reason(
         self,
         signal: NeuralSignal,
@@ -4599,10 +5061,45 @@ class SNNRegion:
                 }
                 sustain_weights = {**sustain_weights, **tonic_weights}
             _tr2 = time.time()
+            # ── 预算 → 软截止（2026-12-29）──
+            # 给 encode / 读出留 15% 余量，到点由 SNN 自己提前读出（带已累计的
+            # window_fires），而不是让协调器 wait_for 抛超时把结果整块丢掉。
+            # 预算因此是「限时器」，不再是「丢弃开关」。
+            _deadline_s = None
+            _tick_budget = None
+            try:
+                _bms = float(getattr(budget, "time_ms", 0) or 0)
+            except Exception:
+                _bms = 0.0
+            if _bms > 0:
+                _remain = _bms / 1000.0 * 0.85 - (time.time() - _tr0)
+                # 已超预算也必须给一个极短截止（~1 tick）：否则会跑满 10 tick
+                # 再被协调器丢弃，白烧 CPU 还阻塞事件循环（其它脑区一起超时）。
+                _deadline_s = max(0.02, _remain)
+            try:
+                _tb = int(os.environ.get("BRAIN_SNN_TICK_BUDGET", "0") or 0)
+                _tick_budget = _tb if _tb > 0 else None
+            except Exception:
+                _tick_budget = None
             outputs, boundary_detected, window_fires, activity_trace = self.snn.step_with_learning(
                 input_neurons, strength, weights=cont_weights, sustain_weights=sustain_weights or None
-                , temporal_weights=self._merged_temporal()
+                , temporal_weights=self._merged_temporal(),
+                deadline_s=_deadline_s, tick_budget=_tick_budget,
             )
+            _es_info = getattr(self.snn, "_last_early_stop_info", None) or {}
+            if _es_info.get("reason") in ("time_budget", "tick_budget"):
+                self._stats["budget_early_readout"] = int(
+                    self._stats.get("budget_early_readout", 0)) + 1
+                self._stats["budget_early_readout_last"] = {
+                    "reason": _es_info.get("reason"),
+                    "step": _es_info.get("step"),
+                    "budget_ms": _bms,
+                    "elapsed_ms": round((time.time() - _tr0) * 1000, 1),
+                }
+                logger.info(
+                    "snn: budget early readout reason=%s step=%s budget=%.0fms elapsed=%.0fms",
+                    _es_info.get("reason"), _es_info.get("step"), _bms,
+                    (time.time() - _tr0) * 1000)
             _tr3 = time.time()
             if _tr3 - _tr0 > 2.0:
                 logger.warning(
@@ -4757,6 +5254,104 @@ class SNNRegion:
                     },
                     elapsed_ms=elapsed,
                 )
+
+            # ── P2（2026-12-29）：无决策也尝试语块读出 ────────────────────
+            # 实测「会议安排」偶发 result=None（没有任何输出神经元放电），
+            # 旧逻辑直接 no_action → 前端拿到 concepts JSON。
+            # 但语块神经元可能已经放电——「心声层」仍能说出学过的语块，
+            # 只是没有输出层决策背书，故合成一个 confidence=0 的 chat 结果，
+            # 并且同样被 low_confidence 守卫挡住位编码。
+            if result is None and (signal.type or "").lower() == "chat":
+                _syn = CognitionResult(
+                    reasoning_level=1,
+                    confidence=0.0,
+                    decision="chat",
+                    reasoning="snn: lexeme-only readout (no output neuron fired)",
+                    signal_id=signal.id,
+                    actions=[],
+                )
+                try:
+                    self._attach_lexeme_reply(
+                        _syn, outputs, signal,
+                        window_fires=window_fires, low_confidence=True)
+                except Exception as _e:
+                    logger.debug("snn: lexeme-only attach failed: %s", _e)
+                logger.info(
+                    "snn: chat result=None → lexeme-only readout: actions=%d "
+                    "lexeme=%s window_fires=%d",
+                    len(_syn.actions), self.lexeme is not None,
+                    len(window_fires or {}))
+                if _syn.actions:
+                    self._stats["reason_hits"] += 1
+                    self._stats["lexeme_only_replies"] = int(
+                        self._stats.get("lexeme_only_replies", 0)) + 1
+                    self._stats["last_decision"] = _syn.decision
+                    self._stats["last_confidence"] = _syn.confidence
+                    self._stats["total_fires"] = self.snn.stats()["total_fires"]
+                    self._record_healthy()
+                    return RegionResult(
+                        region="snn", ok=True,
+                        result=_syn,
+                        context={
+                            "input_neurons": input_neurons,
+                            "steps_run": self.snn.time,
+                            "boundary_detected": boundary_detected,
+                            "exploration_rate": self._stats["exploration_rate"],
+                            "health": self.health(),
+                            "lexeme_only": True,
+                        },
+                        elapsed_ms=elapsed,
+                    )
+
+            # ── P2（2026-12-29）：低置信度也走语块通路 ────────────────────
+            # 根因 C：谢谢/再见 等输入下 result 存在但 conf<0.3，
+            # 语块通路从未被调用 → 直接掉到 concepts JSON 兜底（线上 11%
+            # chat 无 chat_reply 的来源之一）。
+            # 低置信度时只允许「语块 / 种子」说话（位编码被 low_confidence
+            # 守卫挡掉：低置信度下放出的单字更可能是语义邻近的误命中）。
+            # 只有真的挂上了 chat_reply 才算「有回复」，否则照旧按无决策处理。
+            if result and result.confidence < 0.3:
+                _n_before = len(getattr(result, "actions", None) or [])
+                try:
+                    self._attach_lexeme_reply(
+                        result, outputs, signal,
+                        window_fires=window_fires, low_confidence=True)
+                except Exception as _e:
+                    logger.debug("snn: low-confidence lexeme attach failed: %s", _e)
+                _n_after = len(getattr(result, "actions", None) or [])
+                if _n_after > _n_before:
+                    result.signal_id = signal.id
+                    self._stats["reason_hits"] += 1
+                    self._stats["low_confidence_lexeme"] = int(
+                        self._stats.get("low_confidence_lexeme", 0)) + 1
+                    self._stats["last_decision"] = result.decision
+                    self._stats["last_confidence"] = result.confidence
+                    self._stats["total_fires"] = self.snn.stats()["total_fires"]
+                    self._record_healthy()
+                    return RegionResult(
+                        region="snn", ok=True,
+                        result=result,
+                        context={
+                            "input_neurons": input_neurons,
+                            "steps_run": self.snn.time,
+                            "boundary_detected": boundary_detected,
+                            "exploration_rate": self._stats["exploration_rate"],
+                            "health": self.health(),
+                            "low_confidence_lexeme": True,
+                        },
+                        elapsed_ms=elapsed,
+                    )
+
+                logger.info(
+                    "snn: chat low-confidence(%.3f) → lexeme readout: added=%d",
+                    float(result.confidence or 0.0), _n_after - _n_before)
+
+            if (signal.type or "").lower() == "chat":
+                logger.info(
+                    "snn: chat no reply (result=%s conf=%s) → out_of_scope/no_decision",
+                    result is not None,
+                    round(float(getattr(result, "confidence", 0.0) or 0.0), 3)
+                    if result is not None else 0.0)
 
             # 未产生有效结果——区分“能力边界”与“真故障”（开放集识别）
             # 1) 声明式死区（先验类型 + 缺关键特征）：SNN 显式声明不负责，
@@ -5573,6 +6168,26 @@ class SNNRegion:
         finally:
             self.snn.plasticity_core_freeze = saved_freeze
 
+    def _cooperative_yield(self) -> None:
+        """图锁持有者主动让出（2026-12-29）。
+
+        训练（train_from_feedback ~550ms）与发育（~2.8s）都在后台线程持
+        _GRAPH_LOCK 运行。若有推理正在等锁（_REASON_WAITING），就在这里放锁
+        让推理先跑完——否则推理会等满整个持锁时长，被协调器 2s 预算杀掉
+        退化成 concepts JSON。调用方必须已持有 _GRAPH_LOCK（同一线程）。
+        """
+        if not _REASON_WAITING.is_set():
+            return
+        _GRAPH_LOCK.release()
+        try:
+            _dl = time.monotonic() + 5.0
+            while _REASON_WAITING.is_set() and time.monotonic() < _dl:
+                time.sleep(0.003)
+            time.sleep(0.005)
+        finally:
+            _GRAPH_LOCK.acquire()
+
+    @_graph_serialized_sync
     def train_from_feedback(
         self,
         signal: NeuralSignal,
@@ -5725,6 +6340,7 @@ class SNNRegion:
         if was_correct:
             # 正确决策 → 加强到正确输出的连接
             for _ in range(5):
+                self._cooperative_yield()
                 # 每次循环重置学习状态,确保 last_fire_time 只反映本次放电
                 # (否则历史放电累积,_reward_modulated_strengthen 无差别加强)
                 self.snn.reset_learning_state()
@@ -5819,6 +6435,7 @@ class SNNRegion:
             # 无概念向量时保留传统纠错(全局加强)。
             if not _has_concept:
                 for _ in range(2):
+                    self._cooperative_yield()
                     self.snn.reset_learning_state()
                     self.snn.inject_pattern(input_neurons, strength)
                     self.snn.step()
@@ -6190,6 +6807,7 @@ class SNNRegion:
         self._stats["dyn_grown_total"] = self._stats.get("dyn_grown_total", 0) + cur["dyn_grown"]
         self._stats.update(cur)
 
+    @_graph_serialized_sync
     def sleep_prune(self) -> dict:
         """睡眠大规模修剪：对应人脑睡眠突触稳态（SHY）的集中修剪。
 
@@ -6394,6 +7012,7 @@ class SNNRegion:
             logger.warning("ruminate failed: %s", str(exc))
             return None
 
+    @_graph_serialized_sync
     def snn_iterate(self) -> dict:
         """独立 SNN 迭代：定期驱动一次前向传播（无外部反馈）。
 
@@ -6545,11 +7164,33 @@ class SNNRegion:
         """
         try:
             pressure = self._proliferation_pressure()
-            result = self.dev_driver.run_development_cycle(
-                time=self.snn.time, pressure=pressure)
-            self._stats["development_ticks"] = self._stats.get("development_ticks", 0) + 1
-            self._stats["proliferation_pressure"] = round(pressure, 4)
-            self._auto_save()
+            # 2026-12-29：发育循环在后台线程持图锁运行（≈9s）。装协作让出钩子：
+            # 一旦有推理在等图锁（_REASON_WAITING），就在发育内部的让出点
+            # （development._yield_point）放锁让推理先跑完再继续——否则这段时间
+            # 到达的聊天请求会等满 9s 被协调器 2s 预算杀掉，退化成 concepts JSON。
+            def _yield_hook():
+                if not _REASON_WAITING.is_set():
+                    return
+                _GRAPH_LOCK.release()
+                try:
+                    _dl = time.monotonic() + 5.0
+                    while _REASON_WAITING.is_set() and time.monotonic() < _dl:
+                        time.sleep(0.003)
+                    time.sleep(0.005)
+                finally:
+                    _GRAPH_LOCK.acquire()
+
+            _GRAPH_LOCK.acquire()
+            try:
+                self.dev_driver._yield_hook = _yield_hook
+                result = self.dev_driver.run_development_cycle(
+                    time=self.snn.time, pressure=pressure)
+                self._stats["development_ticks"] = self._stats.get("development_ticks", 0) + 1
+                self._stats["proliferation_pressure"] = round(pressure, 4)
+                self._auto_save()
+            finally:
+                self.dev_driver._yield_hook = None
+                _GRAPH_LOCK.release()
             return {"ok": True, "pressure": round(pressure, 4), **result}
         except Exception as exc:
             logger.warning("development_tick_error: %s", exc)
@@ -6875,14 +7516,61 @@ class SNNRegion:
         # 而实际 EWC 边已由 consolidate_lexeme_connections 固化（数千条）。
         # status() 返回前动态填充真实值，让监控不再误报。
         self._stats["ewc_protected_edges"] = len(getattr(self.snn, "_ewc_importance", {}))
+        # 心声层（inner speech）观测：读出分布 + 闸门 + 回复来源占比。
+        # 与 /brain/snn/status 的 stats 字段同源，这里给一份聚合视图。
+        _inner_stats = {}
+        try:
+            st = self._stats
+            _calls = int(st.get("inner_calls", 0))
+            _fires = int(st.get("inner_fires", 0))
+            _src = st.get("inner_src", {}) or {}
+            _inner_stats = {
+                "calls": _calls,
+                "fires": _fires,
+                "gate_pass": int(st.get("inner_gate_pass", 0)),
+                "gate_reject_low_prob": int(st.get("inner_gate_reject_low_prob", 0)),
+                "gate_reject_small_margin": int(st.get("inner_gate_reject_small_margin", 0)),
+                "p1_hist": st.get("inner_p1_hist", {}),
+                "margin_hist": st.get("inner_margin_hist", {}),
+                "entropy_avg": round(
+                    float(st.get("inner_entropy_sum", 0.0)) / _fires, 3)
+                if _fires else 0.0,
+                "src": dict(_src),
+                "src_ratio": {k: round(v / _calls, 3)
+                              for k, v in _src.items()} if _calls else {},
+                "learn": {
+                    "calls": int(st.get("lexeme_learn_calls", 0)),
+                    "edges": int(st.get("lexeme_learn_edges", 0)),
+                    "last": st.get("lexeme_learn_last"),
+                    "eta": float(os.environ.get("BRAIN_LEXEME_LEARN_ETA", "0.06") or 0.06),
+                    "enabled": os.environ.get("BRAIN_LEXEME_LEARN", "1") != "0",
+                },
+                "thresholds": {
+                    "temp": float(os.environ.get("BRAIN_LEXEME_TEMP", "1.0") or 1.0),
+                    "min_prob": float(os.environ.get("BRAIN_LEXEME_MIN_PROB", "0.5") or 0.5),
+                    "margin": float(os.environ.get("BRAIN_LEXEME_MARGIN", "0.2") or 0.2),
+                },
+            }
+        except Exception as _ie:
+            _inner_stats = {"error": str(_ie)}
         return {
             "ok": True,
             "save_path": self.save_path,
             "stats": self._stats,
+            "inner_speech": _inner_stats,
+            # 预算 → 软截止（2026-12-29）：预算到点由 SNN 自己提前读出，
+            # 不再整块丢弃。budget_ms 是单一来源 compute_budget.snn_budget_ms()。
+            "snn_budget": {
+                "budget_ms": _snn_budget_ms(),
+                "early_readout": int(self._stats.get("budget_early_readout", 0)),
+                "last": self._stats.get("budget_early_readout_last"),
+                "early_stop_info": getattr(self.snn, "_last_early_stop_info", None),
+                "tick_budget": os.environ.get("BRAIN_SNN_TICK_BUDGET", "0"),
+            },
             "network": self.snn.stats(),
             "health": self.health(),
             "homeostatic": homeostatic_info,
-            "readiness": self.readiness_score(),
+            "readiness": self._readiness_cached(),
             # 涌现指标（EI + 临界性）：节流缓存（60s），失败不阻断
             "emergence": self._emergence_cached(),
             # 流输出：最近一次推理/迭代的活动轨迹摘要（逐帧放电序列）
@@ -6894,6 +7582,23 @@ class SNNRegion:
             # 说话计划工作记忆回路
             "plan_attractor": plan_status,
         }
+
+    def _readiness_cached(self, ttl_s: float = 5.0) -> dict:
+        """readiness 评分带 TTL 缓存（2026-12-29）。
+
+        status() 被看板 SSE 每 2s 轮询一次，而 readiness_score() 要遍历全部
+        边（10 万+ 条）算权重 std 与活跃边占比，实测 ~115ms——每次轮询都
+        重算一遍纯属浪费。训练路径（自适应参数）与对外接口仍走无缓存的
+        readiness_score()，保持「算完即准」；只有 status() 用这个缓存。
+        """
+        import time as _t
+        now = _t.time()
+        cache = getattr(self, "_readiness_cache", None)
+        if cache and now - cache.get("_ts", 0) < ttl_s:
+            return cache["data"]
+        data = self.readiness_score()
+        self._readiness_cache = {"_ts": now, "data": data}
+        return data
 
     def _emergence_cached(self) -> dict:
         """涌现指标（EI + 临界性）带 60s 节流缓存。
@@ -7514,3 +8219,30 @@ class ShadowSNNRegion(SNNRegion):
 
 shadow_snn_region = ShadowSNNRegion(save_path=os.path.join(_default_brain_config_dir(), "snn_shadow_network.json"))
 snn_region = SNNRegion()
+
+
+@_graph_serialized_sync
+def warm_semantic_domain() -> dict:
+    """启动预热语义域学习器（2026-12-29）。
+
+    SemanticDomainLearner 是懒加载的：首次 reason() 里 _has_semantic_domain()
+    才构造它 → 读 semantic_domain.json（~570KB）+ _restore_domain_bit_groups()
+    （重建缺失的域神经元/位编码组，恢复成功时还会触发一次整网 save）。
+    这套同步 IO 落在第一次聊天请求的事件循环线程里，把首轮响应拖长。
+    在 lifespan 启动阶段（后台线程）提前做掉，之后首个请求直接命中已缓存实例。
+
+    持 _GRAPH_LOCK 执行：恢复会往 snn.neurons 里加域神经元，不能和推理并发。
+    """
+    t0 = time.monotonic()
+    ok = snn_region._has_semantic_domain()
+    ms = (time.monotonic() - t0) * 1000.0
+    learner = getattr(snn_region, "_semantic_domain", None)
+    domains = 0
+    if learner is not None:
+        try:
+            domains = len(learner._domain_members)
+        except Exception:
+            pass
+    logger.info("semantic_domain_warmup ok=%s domains=%d %.0fms", ok, domains, ms)
+    return {"ok": bool(ok), "domains": domains, "ms": round(ms, 1)}
+

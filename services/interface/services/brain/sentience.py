@@ -481,7 +481,7 @@ class SentienceDrivenBudget:
 
         返回 {region_name: RegionBudget}，与 v1 ComputeBudget 兼容。
         """
-        from services.brain.compute_budget import RegionBudget
+        from services.brain.compute_budget import RegionBudget, snn_budget_ms as _snn_budget_ms
 
         threat = sentiments.get("threat", 0.0)
         confusion = sentiments.get("confusion", 0.0)
@@ -539,7 +539,7 @@ class SentienceDrivenBudget:
         if familiarity > 0.8:
             plan["rule"] = _b(50, 0)
             plan["llm"] = _b(5000, 512)
-            plan["snn"] = _b(500, 0)
+            plan["snn"] = _b(_snn_budget_ms(), 0)
             plan["semantic"] = _b(1500, 0)
             plan["episodic"] = _b(500, 0)
             return plan
@@ -548,7 +548,7 @@ class SentienceDrivenBudget:
         plan["rule"] = _b(50, 0)
         plan["statistical"] = _b(200, 0)
         plan["llm"] = _b(30000, 2048)
-        plan["snn"] = _b(500, 0)
+        plan["snn"] = _b(_snn_budget_ms(), 0)
         plan["semantic"] = _b(1500, 0)
         plan["episodic"] = _b(500, 0)
         plan["shadow:snn_aux"] = _b(300, 0)

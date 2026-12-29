@@ -231,6 +231,13 @@ def train_bit_pattern(snn, concept_id: int, target_char: str,
         fired = _run()
         got = [1 if output[i] in fired else 0 for i in range(BIT_WIDTH)]
         target = char_to_bits(target_char)
+        # 持久化目标字 + 目标位模式：解码闸门靠它判断「放到位是否匹配已学模式」。
+        # canonical 用权重推导（1 位 = 该位连接强到能越过输出阈值），而非直接
+        # 抄 target——权重才是这组真正能放出来的东西（训练未收敛时两者不同）。
+        grp.pop("canonical_bits", None)
+        grp["target_char"] = target_char
+        grp["matched"] = bool(got == target)
+        grp["canonical_bits"] = _canonical(snn, concept_id, grp)
         result = {
             "target": target_char,
             "fired": sorted(fired),
@@ -330,8 +337,115 @@ def train_domain_char(region, domain_nid: int, char: str,
     }
 
 
+def _recompute_canonical(snn, cid: int, grp: dict) -> List[int]:
+    """从权重推导该组的目标位模式。
+
+    组内是 1-1 对角连接（hidden[i] → output[i]），所以某位是否属于
+    「这组学到的字」，等价于该位连接是否强到能越过输出阈值
+    （_BIT_THRESH_OUT=1.0；训练后目标位 1.2、非目标位被惩罚到 0.4）。
+    """
+    edges = getattr(snn, "out_edges", None) or {}
+    hid = grp.get("hidden") or []
+    out = grp.get("output") or []
+    bits: List[int] = []
+    for h, o in zip(hid, out):
+        conns = edges.get(h)
+        conn = conns.get(o) if conns else None
+        w = getattr(conn, "weight", 0.0) if conn is not None else 0.0
+        bits.append(1 if w >= _BIT_THRESH_OUT else 0)
+    return bits
+
+
+def _canonical(snn, cid: int, grp: dict) -> List[int]:
+    """取该组 canonical 位模式；老数据缺失时从权重补算并缓存。"""
+    canon = grp.get("canonical_bits")
+    if isinstance(canon, list) and len(canon) == BIT_WIDTH:
+        return canon
+    canon = _recompute_canonical(snn, cid, grp)
+    grp["canonical_bits"] = canon
+    if not grp.get("target_char"):
+        try:
+            grp["target_char"] = bits_to_char(canon)
+        except ValueError:
+            grp["target_char"] = ""
+    return canon
+
+
+def ensure_canonical(snn) -> int:
+    """为所有位编码组补齐 canonical 模式（老数据迁移：从权重推导）。
+
+    幂等；返回本次补算的组数（迁移进度观测用）。
+    """
+    _ensure_neurons(snn)
+    filled = 0
+    for cid, grp in list(snn.bit_groups.items()):
+        if not isinstance(grp, dict):
+            continue
+        if not isinstance(grp.get("canonical_bits"), list):
+            _canonical(snn, cid, grp)
+            filled += 1
+    return filled
+
+
+def decode_candidates(snn, outputs: Dict[int, bool],
+                      prefer_order: Optional[List[int]] = None,
+                      max_dist: Optional[int] = None) -> List[dict]:
+    """从放电输出解出**候选列表**（含与已学模式的汉明距离）。
+
+    与旧 decode_fired_bits 的区别：旧版「任意 1 位放电就出字」，噪声位
+    也能凑出一个合法汉字（实测 22% 的 chat 回复是这么来的）。本函数把
+    「放到位与已学模式的匹配度」显式算出来交给上层闸门决定，而不是
+    在这里拍板。
+
+    Args:
+        snn: SNN 实例
+        outputs: {神经元ID: 放电}（或 window_fires 计数，非 0 即算放电）
+        prefer_order: 本轮激活语义域顺序（靠前优先）
+        max_dist: 仅返回汉明距离 <= max_dist 的候选（None = 不过滤，观测用）
+
+    Returns:
+        [{"domain","char","dist","bits_on","prio","bits","canonical_char"}, ...]
+        已按 (激活域顺序, 距离升序, 放位数降序) 排序；无候选返回 []
+    """
+    _ensure_neurons(snn)
+    ensure_canonical(snn)
+    allowed_ids = getattr(snn, "bitcode_domain_ids", None)
+    if prefer_order:
+        allowed_ids = set(prefer_order)
+    cands: List[dict] = []
+    for cid, grp in snn.bit_groups.items():
+        if allowed_ids is not None and cid not in allowed_ids:
+            continue
+        output = grp["output"]
+        bits = [1 if outputs.get(output[i], False) else 0 for i in range(BIT_WIDTH)]
+        n_on = sum(bits)
+        if n_on == 0:
+            continue
+        canon = _canonical(snn, cid, grp)
+        dist = sum(1 for i in range(BIT_WIDTH) if bits[i] != canon[i])
+        if max_dist is not None and dist > max_dist:
+            continue
+        try:
+            ch = bits_to_char(bits)
+        except ValueError:
+            continue
+        prio = -prefer_order.index(cid) if (prefer_order and cid in prefer_order) else 0
+        cands.append({
+            "domain": cid,
+            "char": ch,
+            "dist": dist,
+            "bits_on": n_on,
+            "prio": prio,
+            "bits": bits,
+            "canonical_char": grp.get("target_char") or "",
+        })
+    cands.sort(key=lambda c: (c["prio"], -c["dist"], c["bits_on"]), reverse=True)
+    return cands
+
+
 def decode_fired_bits(snn, outputs: Dict[int, bool],
-                     prefer_order: Optional[List[int]] = None) -> Optional[str]:
+                     prefer_order: Optional[List[int]] = None,
+                     max_dist: Optional[int] = None) -> Optional[str]:
     """从放电输出解码出汉字（遍历所有概念位编码组）。
 
     找到有放电的概念位输出组 → 位 → 字。
@@ -340,49 +454,17 @@ def decode_fired_bits(snn, outputs: Dict[int, bool],
     Args:
         snn: SNN 实例（含 bit_groups）
         outputs: 输出层放电状态 {neuron_id: is_firing}
+        max_dist: 汉明距离门槛（None = 不过滤，保持旧行为）
 
     Returns:
         解码出的汉字（单个），无放电或越界返回 None
     """
-    _ensure_neurons(snn)
-    # 多个概念组可能同时放电（多个语义域共现）。选位激活数最多的组
-    # （最强语义域），而非第一个——否则解码取到弱组产生错字。
-    # allowed_ids：可选白名单（语义域 nid 集合）。bit_groups 的 key 空间
-    # 可能混入结构 nid（早期误训的 rad:/sheng: 结构位组，key=490/491），
-    # 与真语义域 nid（492+）重叠在同一数值空间——「江」会同时放电结构
-    # 位组 490(rad:水, 代表字「水」) 与域 496(声符工, 代表字「江」)，
-    # 解码竞争取错 → 说「水」而非「江」。传白名单即逐字区分的落点。
-    allowed_ids = getattr(snn, "bitcode_domain_ids", None)
-    # 关键：本轮激活域优先作为白名单。语义域 nid 与字源结构 nid 数值空间
-    # 重叠（历史域 492-497 与 rad:水=490/sheng:工=491/sheng:可=492/sheng:胡=493/
-    # sheng:每=494 结构 nid 撞车）——「湖」编码注入结构 nid 493(sheng:胡)，而 493
-    # 同时是「河」域 nid，神经元 493 放电会把河 域的位组误激活 → 说「河」而非「湖」。
-    # 只用本轮激活域解码即避免跨域误激活。
-    if prefer_order:
-        allowed_ids = set(prefer_order)
-    scored: List[Tuple[int, int, List[int]]] = []
-    for concept_id, grp in snn.bit_groups.items():
-        if allowed_ids is not None and concept_id not in allowed_ids:
-            continue
-        output = grp["output"]
-        bits = [1 if outputs.get(output[i], False) else 0 for i in range(BIT_WIDTH)]
-        if not any(bits):
-            continue
-        try:
-            bits_to_char(bits)
-        except ValueError:
-            continue
-        # 优先级：激活域顺序（声符域优先）决定；同域内按放位数
-        prio = 0
-        if prefer_order and concept_id in prefer_order:
-            prio = -prefer_order.index(concept_id)  # 靠前 = 更负 = 更优先
-        scored.append((prio, sum(bits), bits))
-    if not scored:
+    cands = decode_candidates(snn, outputs, prefer_order=prefer_order,
+                              max_dist=max_dist)
+    if not cands:
         return None
-    # 优先选激活域排序靠前（声符域）的组，再按放位数，再按位模式数值
-    scored.sort(key=lambda item: (item[0], item[1], sum(1 << i for i, b in enumerate(item[2]) if b)), reverse=True)
     try:
-        return bits_to_char(scored[0][2])
+        return bits_to_char(cands[0]["bits"])
     except ValueError:
         return None
 

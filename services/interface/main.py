@@ -182,7 +182,10 @@ async def lifespan(app: FastAPI):
     # 否则 pre_web_search / web_search_provider 等关键日志全部看不到。
     _brain_handler = _logging.StreamHandler()
     _brain_handler.setFormatter(_logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
-    for _name in ("brain", "brain.reasoning", "brain.web_search", "brain.semantic", "brain.coordinator"):
+    # routers.chat 加进来（2026-12-29）：chat.py 的 logger 是 logging.getLogger(__name__)
+    # = "routers.chat"，不在名单里就走 root WARNING，`chat llm_teach`（教师蒸馏是否
+    # 真的触发）这类 INFO 全被吞掉——排查时会误以为教师没跑。该模块只有这 1 条 INFO。
+    for _name in ("brain", "brain.reasoning", "brain.web_search", "brain.semantic", "brain.coordinator", "routers.chat"):
         _lg = _logging.getLogger(_name)
         _lg.setLevel(_logging.INFO)
         _lg.propagate = False
@@ -246,8 +249,25 @@ async def lifespan(app: FastAPI):
     except Exception as exc:
         _log.error("brain_system_init_failed", error=str(exc))
 
-    yield
+    # 事件循环滞后看门狗（2026-12-29）：抓「await 变慢其实是同步阻塞」的现场
+    try:
+        from services import loop_watchdog
+        loop_watchdog.start()
+    except Exception as exc:
+        _log.error("loop_watchdog_start_failed", error=str(exc))
 
+    # 语义域预热（2026-12-29）：懒加载会在首次 reason() 里读 570KB JSON + 恢复
+    # 位编码组（可能触发整网 save），同步跑在事件循环里会拖慢首轮聊天。这里
+    # 在后台线程提前做掉，首个请求直接命中已缓存实例。
+    try:
+        import asyncio as _aio
+        from services.brain import snn_region as _snn_mod
+        _warm = await _aio.to_thread(_snn_mod.warm_semantic_domain)
+        _log.info("semantic_domain_warmup_ready", **_warm)
+    except Exception as exc:
+        _log.error("semantic_domain_warmup_failed", error=str(exc))
+
+    yield
     try:
         from services.brain import brain_core
         await brain_core.stop()

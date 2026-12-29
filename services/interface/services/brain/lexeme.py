@@ -201,6 +201,10 @@ class LexemeKB:
         "chitchat": ["你好", "好", "在", "嗯", "你好呀", "很高兴见到你"],
         "greeting": ["你好", "嗨", "你好呀"],
         "hello": ["你好"],
+        # 2026-12-29：chitchat 子概念（cognitive_coder 会产出 thanks/farewell），
+        # 之前没有种子 → 谢谢/再见 只能落到 chitchat 第一候选「你好」。
+        "thanks": ["不客气", "不用谢", "没事"],
+        "farewell": ["再见", "拜拜", "回头见"],
         "approval": ["同意", "好", "通过", "已为您提交审批", "好的，马上处理"],
         "approved": ["好", "可以"],
         "ok": ["好", "行"],

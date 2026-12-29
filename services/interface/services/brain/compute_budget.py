@@ -14,10 +14,28 @@
 """
 from __future__ import annotations
 
+import os
 import time
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Dict, Optional
+
+
+def snn_budget_ms(default: float = 2000.0) -> float:
+    """SNN 脑区时间预算的单一来源（2026-12-29）。
+
+    实测单次推理 739~1396ms（25 次「谢谢」中 6 次超时）。旧值 500ms 是
+    2026-10-27 原型期写死在 sentience.SentienceDrivenBudget 里的；ee71801
+    只改了下面 _DEFAULT_BUDGETS 那张表（snn → 8000ms），漏了 sentience 的
+    副本，于是 v2 换成感受预算后 500ms 又活了回来，约 1/4 请求被
+    wait_for 整块丢弃 → 无 chat_reply → 前端拿到 concepts JSON。
+    """
+    raw = os.environ.get("BRAIN_SNN_BUDGET_MS", "")
+    try:
+        v = float(raw) if str(raw).strip() else float(default)
+    except Exception:
+        v = float(default)
+    return v if v > 0 else float(default)
 
 
 class Intent(str, Enum):
@@ -70,7 +88,7 @@ _DEFAULT_BUDGETS: Dict[Intent, Dict[str, Dict[str, float]]] = {
         "llm":         {"time_ms": 0,    "tokens": 0},
         # SNN 是闲聊回复的生成者（意图→语块→字符）。语块输出槽只注册
         # chat_reply 类动作，不会产出 approve/reject，故激活后无业务决策风险。
-        "snn":         {"time_ms": 8000, "tokens": 0},
+        "snn":         {"time_ms": 8000, "tokens": 0},  # v1 表；v2 实际走 snn_budget_ms()
         "semantic":    {"time_ms": 0,    "tokens": 0},  # 闲聊不查语义记忆
         "episodic":    {"time_ms": 300,  "tokens": 0},
         "web_search":  {"time_ms": 0,    "tokens": 0},  # 闲聊不联网

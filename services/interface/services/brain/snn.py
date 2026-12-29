@@ -18,6 +18,7 @@ SNN 基底模块 - 带延迟的结构可塑脉冲神经网络。
 
 from __future__ import annotations
 import random
+import time
 from collections import defaultdict
 import heapq
 from dataclasses import dataclass, field
@@ -2419,6 +2420,8 @@ class SNN:
         weights: Optional[Dict[int, float]] = None,
         sustain_weights: Optional[Dict[int, float]] = None,
         temporal_weights: Optional[List[Dict[int, float]]] = None,
+        deadline_s: Optional[float] = None,
+        tick_budget: Optional[int] = None,
     ) -> tuple[dict[int, bool], bool, dict[int, int]]:
         """融合推理+微学习的单步计算。
 
@@ -2445,6 +2448,12 @@ class SNN:
                 刺激持续）；temporal 每步注入**不同**帧（时序展开，刺激演化）。
                 用于声学帧序列（MFCC 逐帧音色槽）——让 SNN 感知时间轴上的音色变化。
                 默认 None = 零行为变化（纯增量，不破坏既有推理路径）。
+            deadline_s: 墙钟软截止（秒，2026-12-29）。到 tick 边界发现已超时就
+                提前退出，用已累计的 window_fires 读出——预算应当是限时器而
+                不是丢弃开关（此前 SNN 跑完 0.7~1.4s，协调器 wait_for 才抛
+                超时，结果整块被丢，白烧 CPU 还丢回复）。
+            tick_budget: tick 硬上限（确定性，可复现；None/0 = 不限）。
+                与 deadline_s 互补：tick 预算保证跨机器一致，墙钟兜底机器负载。
 
         Returns:
             (outputs, boundary_detected, window_fires)
@@ -2527,6 +2536,9 @@ class SNN:
         self._last_early_stop_info = {"mode": self.early_stop_stable_n, "step": n_steps,
                                       "top": None, "stable": 0}
 
+        # 预算闸门（2026-12-29）：墙钟用 monotonic，避免系统时间跳变干扰
+        _deadline = (time.monotonic() + float(deadline_s)) if deadline_s else None
+
         # 运行多个时间步（信号需要传播）
         for step in range(n_steps):
             # 速率编码：每步重新注入连续通道（感觉输入持续存在）
@@ -2577,6 +2589,22 @@ class SNN:
             for nid, v in outputs.items():
                 if v:
                     window_fires[nid] = window_fires.get(nid, 0) + 1
+
+            # ── 预算闸门（2026-12-29）──
+            # 到点就带着已累计的 window_fires 提前读出，而不是把整次推理丢弃。
+            # 检查点放在累积之后：本 tick 的放电必须计入窗口，否则会白丢一帧。
+            if tick_budget and (step + 1) >= tick_budget:
+                self._last_early_stop_info = {
+                    "mode": self.early_stop_stable_n, "step": step + 1,
+                    "top": None, "stable": 0, "reason": "tick_budget",
+                }
+                break
+            if _deadline is not None and time.monotonic() >= _deadline:
+                self._last_early_stop_info = {
+                    "mode": self.early_stop_stable_n, "step": step + 1,
+                    "top": None, "stable": 0, "reason": "time_budget",
+                }
+                break
 
             # 探索机制
             if active and self._explore(active):
@@ -2728,10 +2756,20 @@ class SNN:
             return {}
         out = {}
         for cid, grp in bg.items():
-            out[str(cid)] = {
+            item = {
                 "hidden": list(grp.get("hidden", [])),
                 "output": list(grp.get("output", [])),
             }
+            # 2026-12-29：目标字 + 目标位模式随组持久化。解码闸门靠它判断
+            # 「放到位是否匹配已学模式」——旧数据缺失时 bitcode._canonical
+            # 会从权重推导并缓存（见 bitcode.ensure_canonical）。
+            if grp.get("target_char"):
+                item["target_char"] = grp["target_char"]
+            if isinstance(grp.get("canonical_bits"), list):
+                item["canonical_bits"] = [int(b) for b in grp["canonical_bits"]]
+            if "matched" in grp:
+                item["matched"] = bool(grp.get("matched"))
+            out[str(cid)] = item
         return out
 
     def _bit_groups_from_dict(self, data: dict) -> None:
@@ -2745,10 +2783,17 @@ class SNN:
                 cid_int = int(cid)
             except (TypeError, ValueError):
                 continue
-            self.bit_groups[cid_int] = {
+            item = {
                 "hidden": [int(x) for x in grp.get("hidden", [])],
                 "output": [int(x) for x in grp.get("output", [])],
             }
+            if grp.get("target_char"):
+                item["target_char"] = str(grp["target_char"])
+            if isinstance(grp.get("canonical_bits"), list):
+                item["canonical_bits"] = [int(b) for b in grp["canonical_bits"]]
+            if "matched" in grp:
+                item["matched"] = bool(grp.get("matched"))
+            self.bit_groups[cid_int] = item
 
     # ── 持久雪崩日志的序列化（2026-12-25）─────────────────────
     # 编码：扁平整数数组 [t0,n0,t1,n1,...]，取尾部 SUSTAINED_LOG_PERSIST_MAX 条。

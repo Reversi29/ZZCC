@@ -1079,7 +1079,12 @@ async def _llm_teacher_task(signal, memory_context, snn_dec, llm_dec=None):
         if not llm_dec:
             return
         _was_correct = (snn_dec == llm_dec)
-        _train = _snn_mod.snn_region.train_from_feedback(
+        # 2026-12-29：train_from_feedback 是同步 CPU（实测 2.7s，含 _auto_save
+        # 的 json.dumps ~400ms）。BackgroundTasks 跑在事件循环线程里，同步调用
+        # 会把整个循环堵死：log_decision / remember / 其它脑区全部被拖到 2~7s，
+        # SNN 区甚至被协调器 2s 预算杀掉退化成 concepts JSON。改到工作线程。
+        _train = await asyncio.to_thread(
+            _snn_mod.snn_region.train_from_feedback,
             signal=signal,
             correct_decision=llm_dec,
             was_correct=_was_correct,

@@ -519,7 +519,9 @@ async def ask(
         raise HTTPException(500, "推理未返回结果")
 
     # LLM 老师：知识蒸馏——用 LLM 决策指导 SNN 学习
-    llm_teach = _llm_teach_snn(signal, cognition)
+    # 2026-12-29：_llm_teach_snn 内部是同步 train_from_feedback（2.7s CPU），
+    # 直接调会堵住事件循环，挪到工作线程。
+    llm_teach = await asyncio.to_thread(_llm_teach_snn, signal, cognition)
 
     return {
         "ok": True,
@@ -895,7 +897,8 @@ async def learn(
                     )
                     # correct=false 时优先用客户端指定的 correct_decision；否则回退到原始决策
                     effective_decision = request.correct_decision or skill.get("decision", "")
-                    snn_result = snn_mod.snn_region.train_from_feedback(
+                    snn_result = await asyncio.to_thread(
+                        snn_mod.snn_region.train_from_feedback,
                         signal=signal_obj,
                         correct_decision=effective_decision,
                         was_correct=request.correct,
@@ -1486,7 +1489,8 @@ async def snn_train(request: dict):
     payload = request.get("payload", {})
     signal = NeuralSignal(type=signal_type, payload=payload, urgency=urgency)
     for _ in range(steps):
-        snn_mod.snn_region.train_from_feedback(
+        await asyncio.to_thread(
+            snn_mod.snn_region.train_from_feedback,
             signal=signal, correct_decision=decision, was_correct=True,
         )
     return {"ok": True, "steps": steps, "stats": snn_mod.snn_region.status()}
@@ -1573,7 +1577,9 @@ async def dev_tick():
     不破坏现有 12/12 决策（test_eval_preserved 已验证）。
     """
     try:
-        result = snn_mod.snn_region.development_tick()
+        # 2026-12-29：发育循环实测 8.9s，同步执行会堵住整个事件循环，
+        # 挪到工作线程（图访问由 snn_region._GRAPH_LOCK 串行化）。
+        result = await asyncio.to_thread(snn_mod.snn_region.development_tick)
         return result
     except Exception as e:
         return {"ok": False, "error": str(e)}

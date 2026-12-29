@@ -448,7 +448,11 @@ class ReasoningEngine:
             history = memory_context.get("history") or []
         except Exception:
             history = []
-        if not history:
+        # 2026-12-29：db 为 None（group_chat._snn_express 群聊无 DB 句柄）时
+        # 直接跳过查询——原先会把 None 传给 mem.get_decisions → 每轮群聊都
+        # 抛 'NoneType' object has no attribute 'execute' 并打 warning。
+        # L2 统计推理没有历史数据可查，返回 None 即可（其余脑区不受影响）。
+        if not history and db is not None:
             try:
                 history = await mem.get_decisions(db, limit=50, signal_type=signal.type)
             except Exception as e:

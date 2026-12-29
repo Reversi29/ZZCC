@@ -309,7 +309,10 @@ class BrainCore:
                             for _res in action_results:
                                 fb_sig = build_action_feedback_signal(
                                     _res.get("action_type", ""), _res, cognition.to_dict())
-                                replay_action_feedback(_snn_region, fb_sig)
+                                # 2026-12-29：replay_action_feedback 内含同步
+                                # train_from_feedback（2.7s CPU），挪工作线程
+                                await asyncio.to_thread(
+                                    replay_action_feedback, _snn_region, fb_sig)
                         except Exception:
                             pass
 
@@ -456,7 +459,8 @@ class BrainCore:
         if phase == "rest":
             try:
                 from services.brain import snn_region as snn_mod
-                sleep_prune_result = snn_mod.snn_region.sleep_prune()
+                sleep_prune_result = await asyncio.to_thread(
+                    snn_mod.snn_region.sleep_prune)
             except Exception as exc:
                 logger.warning("sleep_prune_error: %s", exc)
                 sleep_prune_result = {"ok": False, "error": str(exc)}
@@ -472,7 +476,8 @@ class BrainCore:
             # 保守默认：仅当 development_interval>0 启用。
             if self.development_interval > 0:
                 try:
-                    development_result = snn_mod.snn_region.development_tick()
+                    development_result = await asyncio.to_thread(
+                        snn_mod.snn_region.development_tick)
                 except Exception as exc:
                     logger.warning("development_tick_error: %s", exc)
                     development_result = {"ok": False, "error": str(exc)}
@@ -502,7 +507,7 @@ class BrainCore:
         """
         try:
             from services.brain import snn_region as snn_mod
-            result = snn_mod.snn_region.snn_iterate()
+            result = await asyncio.to_thread(snn_mod.snn_region.snn_iterate)
             self._stats["snn_iterations"] = self._stats.get("snn_iterations", 0) + 1
             self._stats["last_snn_iterate_ts"] = time.time()
             return result
@@ -519,7 +524,11 @@ class BrainCore:
         """
         try:
             from services.brain import snn_region as snn_mod
-            result = snn_mod.snn_region.development_tick()
+            # 2026-12-29：发育循环实测 8.3s/5min，同步调用会把整个事件循环
+            # 堵死（SSE 断流、HTTP 卡死、同轮 reasoning 的 elapsed 被放大成
+            # 3~4s）。挪到工作线程执行，事件循环继续服务其他请求；
+            # 图访问由 snn_region._GRAPH_LOCK 与 reason()/snn_iterate() 串行化。
+            result = await asyncio.to_thread(snn_mod.snn_region.development_tick)
             self._stats["development_ticks"] = self._stats.get("development_ticks", 0) + 1
             self._stats["last_development_ts"] = time.time()
             self._stats["last_development"] = result

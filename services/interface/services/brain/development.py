@@ -61,13 +61,30 @@ _EXPR_MODE_BASE = 2940                     # 表达模式槽起点（紧邻生�
 _EXPR_MODE_END = _EXPR_MODE_BASE + 3       # 表达模式槽终点（2940-2943）
 
 
+_TYPE_VAL_CACHE: dict = {}
+
+
 def _type_val(x) -> str:
     """取神经元类型值（兼容枚举与字符串存储）。
 
     NeuronType 枚举的 .value 是 'exc'/'inh'；部分路径用字符串存储。
+
+    2026-12-29：原实现每次调用都 hasattr(t, "value") + t.value（枚举走
+    DynamicClassAttribute 描述符），发育循环里被调 322 万次 → 3.4s（cProfile）。
+    改为按枚举成员缓存结果（成员是单例、可哈希），字符串分支直接返回。
     """
     t = getattr(x, "neuron_type", None)
-    return t.value if hasattr(t, "value") else t
+    if type(t) is str:
+        return t
+    try:
+        return _TYPE_VAL_CACHE[t]
+    except (KeyError, TypeError):
+        v = t.value if hasattr(t, "value") else t
+        try:
+            _TYPE_VAL_CACHE[t] = v
+        except TypeError:
+            pass
+        return v
 
 
 def _is_expression_mode_zone(nid: int) -> bool:
@@ -1009,6 +1026,19 @@ class DevelopmentDriver:
                 return sub
         return _INH_SUBTYPE_PROPORTION[-1][0]
 
+    def _yield_point(self) -> None:
+        """协作让出点（2026-12-29）。
+
+        发育循环在后台线程持图锁运行（一次约 9s）。推理（reason）等锁时
+        会置位 _REASON_WAITING；此处若检测到有人在等，就放锁让其先跑完，
+        再继续发育。没有等待者时是空操作（一次 is_set 判断）。
+        否则一次发育会让这段时间内到达的聊天请求等满 9s、被协调器
+        2s 预算杀掉 → 退化成 concepts JSON。
+        """
+        hook = getattr(self, "_yield_hook", None)
+        if hook is not None:
+            hook()
+
     def _pick_inh_targets(self, inh_id: int, exclude: set = None,
                           inh_only: bool = False,
                           zone: Optional[tuple] = None) -> list:
@@ -1033,6 +1063,7 @@ class DevelopmentDriver:
             候选 ID 列表（已按活动度降序，无活动时按 ID 距离升序）
         """
         exclude = exclude if exclude is not None else {inh_id}
+        self._yield_point()
         want = ("inh", "INHIBITORY") if inh_only else ("exc", "EXCITATORY", "inh_exc")
         cands = [
             x.id for x in self.snn.neurons
@@ -1531,6 +1562,7 @@ class DevelopmentDriver:
         """
         if budget <= 0 or len(neurons) < 2:
             return 0
+        self._yield_point()
         created = 0
         # 功能区目标池（按功能链方向）
         if zone_name == "input":
@@ -1547,7 +1579,10 @@ class DevelopmentDriver:
         # 死端优先：度0 神经元排前面，每轮先给它们连边，直接解除死端。
         if zone_name == "concept" and len(neurons) > 100:
             dead = [n for n in neurons if not self.snn.out_edges.get(n) and not self._has_incoming(n)]
-            rest = [n for n in neurons if n not in set(dead)]
+            # 2026-12-29：原来 `n not in set(dead)` 每轮重建集合 → O(N²)，
+            # 实测 concept 区这一行独占 5.2s（整个发育周期 8.5s 的一半多）。
+            _dead_set = set(dead)
+            rest = [n for n in neurons if n not in _dead_set]
             random.shuffle(dead)
             random.shuffle(rest)
             neurons = dead + rest
@@ -1555,6 +1590,7 @@ class DevelopmentDriver:
             random.shuffle(neurons)
         attempts = 0
         for src in neurons:
+            self._yield_point()
             if created >= budget:
                 break
             tgt_pool = [t for t in targets if t != src and t not in self.snn.out_edges.get(src, {})]
