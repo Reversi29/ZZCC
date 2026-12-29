@@ -111,7 +111,8 @@ def apply_relay_targets(region, mode):
         # 10 个中继，每组专属 5 个（不重叠）
         n_relays = 10
         group_size = 5
-        for i, rid in enumerate(range(230, 230 + n_relays)):
+        _relays = sorted(region._concept_relay_ids)[:n_relays]   # 2026-12-29 A：真实中继集合
+        for i, rid in enumerate(_relays):
             start = (i * group_size) % len(dyn_exc)
             targets = []
             for j in range(group_size):
@@ -126,7 +127,7 @@ def apply_relay_targets(region, mode):
                 region.snn.connect(rid, t, weight=0.25, step=1)
     elif mode == 'halfoverlap':
         shared = [147, 159]  # 2 枢纽共享
-        for i, rid in enumerate(range(230, 240)):
+        for i, rid in enumerate(sorted(region._concept_relay_ids)[:10]):
             for tgt in list(region.snn.out_edges.get(rid, {}).keys()):
                 if 40 <= tgt <= 199 and tgt not in shared:
                     _cut(region, rid, tgt)

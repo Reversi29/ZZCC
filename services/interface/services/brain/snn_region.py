@@ -544,18 +544,35 @@ def _readout_mode() -> str:
 # 否则 f1/f6 会把 A 槽的峰值算到 B 槽头上（静默错位，无异常可查）。
 _SLOT_INDEX: Dict[int, int] = {32: 0, 33: 1, 34: 2, 35: 3, 36: 4, 37: 5}
 
-# 缺陷 B：概念中继加成无上界。判据 `src_nid >= _CONCEPT_RELAY_BASE(230)`
-#   在网络 id 域 0..18504 上命中 98.8% 神经元，而真实概念中继只有
-#   230..(230+槽数) 一段。打开后给判据加上界：
-#   BRAIN_CONCEPT_BOOST_MAX_ID 留空（默认）→ 用 ConceptRegistry 槽上限
-#   推导（_CONCEPT_NEURON_BASE + _MAX_CONCEPT_SLOTS - _CONCEPT_NEURON_BASE
-#   + 偏移 = _CONCEPT_RELAY_BASE + 槽数）；填数字 → 以该值为上界（含）。
+# 缺陷 B（2026-12-29 A 修复后已根治）：概念中继加成判据曾是
+#   `src_nid >= _CONCEPT_RELAY_BASE(230)`，在 id 域 0..18504 上命中 98.8%
+#   的神经元——因为中继不再住 230..550（那段被概念槽/字源槽占了），
+#   而是**尾部动态分配**（见 ConceptRegistry.register_relay /
+#   SNNRegion._concept_relay_nid）。现在判据是集合成员：
+#   `src_nid in self._concept_relay_ids`。
+#   _CONCEPT_BOOST_BOUND 已废弃（保留常量仅兼容旧测试 monkeypatch）；
+#   BRAIN_CONCEPT_BOOST_MAX_ID 显式给值 → 仅离线扫参：把 [230, 该值] 内
+#   的 id 也按中继计分（等价旧行为）。
 _CONCEPT_BOOST_BOUND: bool = os.environ.get("BRAIN_CONCEPT_BOOST_BOUND", "0") == "1"
 _CONCEPT_BOOST_MAX_ID_ENV: str = os.environ.get(
     "BRAIN_CONCEPT_BOOST_MAX_ID", "").strip()
 _CONCEPT_RELAY_THRESHOLD = 0.95   # 概念中继阈值（大强度放电）
 _CONCEPT_RELAY_IN_WEIGHT = 0.4    # 概念 → 中继
 _CONCEPT_RELAY_OUT_WEIGHT = 0.25  # 中继 → 既有隐藏层（亚阈值调制，不触发 AND 门）
+
+
+def _pred_min_weight() -> float:
+    """P3 预测分布「计权下限」：低于此权重的边不计为预测。
+
+    抑制路径 `_suppress_off_target_drive` 会把非目标输出压到 0.05 下限
+    （保留可塑性），这些是抑制残留而非预测；计入会把概率质量摊到几十个
+    动态槽上（2026-12-29 实测 match_prob 被稀释到 ~0.45）。默认 0.1，
+    env BRAIN_PRED_MIN_WEIGHT 可覆盖（设 0 回退旧口径，仅诊断用）。
+    """
+    try:
+        return float(os.environ.get("BRAIN_PRED_MIN_WEIGHT", "0.1"))
+    except ValueError:
+        return 0.1
 
 # ── 感受认知接入（方向B：底层认知）──────────────────────
 # sentience 6 维连续感受（threat/safety/interest/confusion/urgency/familiarity）
@@ -1003,6 +1020,13 @@ class SNNRegion:
         # 守卫：目标若已是注册概念槽，就不再把它当中继（连边会把概念连到
         # 无关业务概念上，WTA 还会写成 -1.8）。
         self._concept_slot_ids = set(self.concept_registry._neuron_to_concept.keys())
+        # 概念中继 id 集合（2026-12-29 A 修复）：中继改为尾部动态分配后，
+        # 「是不是概念中继」只能按集合成员判定（旧判据 `src_nid >= 230` 命中
+        # 全网 99.5% 的 nid）。集合 = registry 里已持久化的 concept_relays。
+        self._concept_relay_ids: set = set(self.concept_registry.all_relays().values())
+        # 批量建概念通道时抑制逐次 _auto_save（整网 56MB 写盘 ~2s/次）
+        self._batch_save_depth: int = 0
+        self._batch_save_pending: bool = False
 
         # ── A6: 基线预注册核心概念（概念区 220-232 补齐）──
         # 此前概念通道是信号驱动注册（_ensure_concept_channel 首次激活才建），
@@ -1010,12 +1034,29 @@ class SNNRegion:
         # 预注册核心概念确保概念区从网络创建起就存在，不依赖首次信号。
         # 放在 _stats 初始化之后（_ensure_concept_channel 引用 _stats）。
         # 幂等：已注册返回现有 ID，已建神经元跳过，不会重复建。
-        for _c in ("danger", "approval", "urgency", "query",
-                   "escalation", "novelty", "rejection", "familiarity"):
-            try:
-                self._ensure_concept_channel(_c)
-            except Exception as _e:
-                logger.warning("snn_region: baseline concept '%s' failed: %s", _c, _e)
+        #
+        # ── A 修复（2026-12-29）：存量概念中继一次性补齐 ──
+        # 中继改尾部动态分配后，已注册的 283 个概念里 272 个没有中继（旧公式
+        # 撞车被守卫置 -1）。启动时批量补齐（只落盘一次），而不是等每轮推理
+        # 首次激活才建——否则一轮内多个新概念会各写一次整网 JSON。
+        self._batch_save_depth += 1
+        try:
+            for _c in ("danger", "approval", "urgency", "query",
+                       "escalation", "novelty", "rejection", "familiarity"):
+                try:
+                    self._ensure_concept_channel(_c)
+                except Exception as _e:
+                    logger.warning("snn_region: baseline concept '%s' failed: %s", _c, _e)
+            for _c in list(self.concept_registry.all_concepts().keys()):
+                try:
+                    self._ensure_concept_channel(_c, ensure_lexeme=False)
+                except Exception as _e:
+                    logger.warning("snn_region: relay backfill '%s' failed: %s", _c, _e)
+        finally:
+            self._batch_save_depth -= 1
+        if self._batch_save_pending:
+            self._batch_save_pending = False
+            self._auto_save()
 
         # ── 语块输出槽注册（在 output_registry 就绪后）──
         # 仅意图种子语块注册为 SNN 输出动作（控制网络规模，避免 127 语块
@@ -1924,9 +1965,9 @@ class SNNRegion:
 
         # 中继神经元（210-215 感觉中继 + 230+ 概念中继）
         relay_ids = list(range(_RELAY_START, _RELAY_START + _RELAY_COUNT))
-        relay_ids += [
-            r for r in range(_CONCEPT_RELAY_BASE, self.snn.num_neurons)
-        ]
+        # 概念中继（2026-12-29 A 修复）：只遍历真实中继集合，不再扫
+        # [230, num_neurons) 整个区间（那会把 4 万多个无关神经元当中继）。
+        relay_ids += [r for r in self._concept_relay_ids if r < self.snn.num_neurons]
 
         # 1. 更新隐藏层活动度 EMA（基于中继近期放电）
         #    只追踪 16-27（既有隐藏层核心带）
@@ -2400,8 +2441,8 @@ class SNNRegion:
                 c_nid = self.concept_registry.get(concept_name)
                 if c_nid is None:
                     continue
-                relay_nid = _CONCEPT_RELAY_BASE + (c_nid - _CONCEPT_NEURON_BASE)
-                if relay_nid >= self.snn.num_neurons:
+                relay_nid = self._concept_relay_nid(concept_name)
+                if relay_nid < 0:
                     continue
                 for lexeme_id in lexeme_ids:
                     out_nid = self.output_registry.get(lexeme_id)
@@ -2452,8 +2493,8 @@ class SNNRegion:
             c_nid = self.concept_registry.get(concept_name)
             if c_nid is None:
                 continue
-            relay_nid = _CONCEPT_RELAY_BASE + (c_nid - _CONCEPT_NEURON_BASE)
-            if relay_nid >= self.snn.num_neurons:
+            relay_nid = self._concept_relay_nid(concept_name)
+            if relay_nid < 0:
                 continue
             for lexeme_id in lexeme_ids:
                 out_nid = self.output_registry.get(lexeme_id)
@@ -2769,28 +2810,31 @@ class SNNRegion:
                 # 计入 score → 槽 147「我来查查这个」恒得 1.585+2.856=4.441
                 # 恒胜槽 119「什么」2.795 → 所有输入回「我来查查这个」。
                 score = 0.0
-                # 上界提到循环外：每个输出槽一次，避免 4 万+ 次重复取
+                # 候选前驱：只认真实概念中继（集合成员），不再用 `src_nid >= 230`
+                # 区间判据——那会把全网 99.5% 的 nid 当中继（缺陷 B 根因）。
+                # 顺带把循环从「遍历 4 万+ 个 out_edges」缩到「几百个中继」。
                 _bmax = self._concept_boost_max_id()
-                for src_nid, conns in self.snn.out_edges.items():
-                    conn = conns.get(nid)
+                _relay_srcs = [r for r in self._concept_relay_ids
+                               if r < len(self.snn.neurons)]
+                if _bmax is not None:
+                    # 离线扫参兼容：显式上界内的 id 也按中继计（生产不设）
+                    _relay_srcs += [
+                        r for r in range(_CONCEPT_RELAY_BASE,
+                                         min(_bmax + 1, self.snn.num_neurons))
+                        if r not in self._concept_relay_ids
+                    ]
+                for src_nid in _relay_srcs:
+                    conn = self.snn.out_edges.get(src_nid, {}).get(nid)
                     if conn is None:
                         continue
-                    if src_nid >= _CONCEPT_RELAY_BASE:
-                        # 只计窗口内放电的概念中继（与 active 判定一致）
-                        # 缺陷 B（2026-12-26）：原判据 `src_nid >= 230` 会把
-                        # 全网 99.5% 的神经元当概念中继（230 以上有 42552 个
-                        # nid，真中继只有 11 个）。这里与 _legacy_drive 共用
-                        # 同一个上界（BRAIN_CONCEPT_BOOST_BOUND=1 时生效）。
-                        if _bmax is not None and src_nid > _bmax:
-                            continue
-                        if src_nid < len(self.snn.neurons):
-                            _src_lft = self.snn.neurons[src_nid].last_fire_time
-                            if not (_src_lft >= 0 and (cur_time - _src_lft) <= 10):
-                                continue
-                        drive = 2.0 * _CONCEPT_DRIVE_BOOST
-                        if conn.weight > _CONCEPT_PRETRAIN_CONN_WEIGHT:
-                            drive *= _CONCEPT_LEARNED_DRIVE_BONUS
-                        score += conn.weight * drive
+                    # 只计窗口内放电的概念中继（与 active 判定一致）
+                    _src_lft = self.snn.neurons[src_nid].last_fire_time
+                    if not (_src_lft >= 0 and (cur_time - _src_lft) <= 10):
+                        continue
+                    drive = 2.0 * _CONCEPT_DRIVE_BOOST
+                    if conn.weight > _CONCEPT_PRETRAIN_CONN_WEIGHT:
+                        drive *= _CONCEPT_LEARNED_DRIVE_BONUS
+                    score += conn.weight * drive
                 # 习惯化：刚说过的语块降权（读出层等价物，不改边）
                 score *= self._recency_penalty(action)
                 fired_with_score.append((score, action))
@@ -3087,6 +3131,7 @@ class SNNRegion:
                 fired_scored = []
             _comp = self._lexeme_competition(fired_scored)
             fired = [a for _, a in fired_scored]
+            _gate_rejected_reason = None
             # 竞争闸门（2026-12-29）：SNN 自己诉说必须过阈值——
             #   p1 >= BRAIN_LEXEME_MIN_PROB 且 (p1 - p2) >= BRAIN_LEXEME_MARGIN
             # 不过闸 = SNN 没有明确要说的话（多槽同时放电、领先幅度小），
@@ -3094,7 +3139,10 @@ class SNNRegion:
             if fired and not _comp["gate"]:
                 self._stats["lexeme_gate_reject"] = int(
                     self._stats.get("lexeme_gate_reject", 0)) + 1
+                # 方向① B（2026-12-29）：记下拒绝原因，本轮末尾做对比式重训
+                _gate_rejected_reason = _comp.get("reason") or "low_prob"
                 fired = []
+            _intent_conflict = False
             _pre_lex_text = None
             if fired and self.lexeme is not None:
                 _pre_lex_text = self.lexeme.text_of(fired[0])
@@ -3214,6 +3262,7 @@ class SNNRegion:
                     lexeme_id = None
                     text = None
                     src = "seed"
+                    _intent_conflict = True
             # 2026-12-29：fired 语块只有单字（如审批场景的「好」）而该意图
             # 还有更完整的多字候选（「同意」）时，说多字语块（信息量更高）。
             if text and len(text) <= 1:
@@ -3293,6 +3342,21 @@ class SNNRegion:
             if not text:
                 self._record_inner(_comp, None, "none")
                 return
+            # ── 方向① B（2026-12-29）：语块竞争拒绝/冲突 → 对比式重训 ──
+            # 闸门拒绝（p1 不够 / 领先不足）或 cv_intent 冲突覆盖时，本轮竞争
+            # 没选出语义真相该说的语块。把「该说的语块」当目标做对比反馈
+            # （目标槽加强、落选槽抑制），下一轮竞争分更高才能过闸 →
+            # inner_speech.src_ratio 从 seed 走向 snn。
+            if lexeme_id and (_gate_rejected_reason or _intent_conflict):
+                if os.environ.get("BRAIN_LEXEME_RETRAIN", "1") != "0":
+                    try:
+                        self.train_lexeme_competition_feedback(
+                            signal, lexeme_id,
+                            [a for _, a in fired_scored],
+                            "intent_conflict" if _intent_conflict
+                            else str(_gate_rejected_reason))
+                    except Exception as _rt:
+                        logger.debug("snn: lexeme competition retrain failed: %s", _rt)
             # 记录本轮说出的语块（习惯化用：下次同句降权）
             self._note_lexeme_used(lexeme_id)
             self._record_inner(_comp, text, src)
@@ -3439,8 +3503,8 @@ class SNNRegion:
                     nid = self._ensure_concept_channel(key)
                 if nid is None or nid >= self.snn.num_neurons:
                     continue
-                relay = _CONCEPT_RELAY_BASE + (nid - _CONCEPT_NEURON_BASE)
-                if relay in _slots or relay >= self.snn.num_neurons:
+                relay = self._concept_relay_nid(nid)
+                if relay < 0:
                     continue
                 # ① 概念输入 → 概念中继（缺失则建，然后加强）
                 conn = self.snn.out_edges.get(nid, {}).get(relay)
@@ -3471,11 +3535,128 @@ class SNNRegion:
             st = self._stats
             st["lexeme_learn_calls"] = int(st.get("lexeme_learn_calls", 0)) + 1
             st["lexeme_learn_edges"] = int(st.get("lexeme_learn_edges", 0)) + touched
+            if touched == 0:
+                # 空转计数：A 修复前 272/283 个概念中继撞车 → 每次都 0 边。
+                st["lexeme_learn_zero"] = int(st.get("lexeme_learn_zero", 0)) + 1
             st["lexeme_learn_last"] = {
                 "lexeme": lexeme_id, "src": src,
                 "edges": touched, "eta": eta,
             }
             return {"ok": True, "edges": touched}
+        except Exception as e:
+            return {"ok": False, "reason": str(e)}
+
+    def train_lexeme_competition_feedback(self, signal: Any, target_lexeme: str,
+                                          rejected_actions: Optional[List[str]] = None,
+                                          reason: str = "low_prob") -> dict:
+        """P3 语块竞争拒绝 → 对比式重训（方向① B，2026-12-29）。
+
+        触发：`_attach_lexeme_reply` 里语块竞争闸门拒绝（p1 不够 / 领先幅度不足）
+        或 cv_intent 冲突覆盖（SNN 放电的语块与语义真相不一致）。
+
+        此时本轮「该说的语块」已知（语义真相 cv_intent 的候选），但 SNN 的
+        竞争分没让它过闸。这里把该语块当目标做**对比式**反馈，只动
+        「概念输入 → 中继 → 语块槽」这一条通路（成本 ~ms，不重放推理）：
+          · 中继 → 目标语块槽：+eta*act*2.0（比正向种子学习更狠，尽快过闸）
+          · 中继 → 落选语块槽：-eta*act*0.5（竞争抑制，floor 0.05）
+          · 概念输入 → 中继：+eta*act
+        下一轮该语块的竞争分 p1 更高、margin 更大 → 过闸 → src 从 seed 变 snn。
+
+        Args:
+            signal: 本轮信号（需带 _concept_vector，取概念强度）
+            target_lexeme: 该说的语块 action 名（lexeme:xxx）
+            rejected_actions: 本轮放电但没过闸/被覆盖的语块 action 名
+            reason: low_prob / small_margin / intent_conflict（观测用）
+        """
+        try:
+            if self.lexeme is None or not target_lexeme:
+                return {"ok": False, "reason": "no_lexeme"}
+            cv = (getattr(signal, "payload", None) or {}).get("_concept_vector")
+            if not isinstance(cv, dict) or not cv:
+                return {"ok": False, "reason": "no_concept_vector"}
+            if not target_lexeme.startswith(LEXEME_ACTION_PREFIX):
+                target_lexeme = f"{LEXEME_ACTION_PREFIX}{target_lexeme}"
+            target = self._ensure_dynamic_output_slot(target_lexeme)
+            if target is None:
+                return {"ok": False, "reason": "no_slot"}
+            try:
+                eta = float(os.environ.get("BRAIN_LEXEME_RETRAIN_ETA", "0.12") or 0.12)
+            except Exception:
+                eta = 0.12
+            try:
+                act_floor = float(os.environ.get("BRAIN_LEXEME_LEARN_ACT", "0.2") or 0.2)
+            except Exception:
+                act_floor = 0.2
+            # 落选语块槽 nid（排除目标自己）
+            comp_nids: List[int] = []
+            for a in (rejected_actions or []):
+                if not a or a == target_lexeme or not str(a).startswith(LEXEME_ACTION_PREFIX):
+                    continue
+                n = self.output_registry.get(a)
+                if n is not None and int(n) != int(target):
+                    comp_nids.append(int(n))
+            comp_nids = list(dict.fromkeys(comp_nids))
+            strengthened = 0
+            weakened = 0
+            max_w = self.snn.max_weight
+            for cname, act in cv.items():
+                if not isinstance(cname, str) or not cname:
+                    continue
+                try:
+                    act = float(act or 0)
+                except Exception:
+                    continue
+                if act <= act_floor:
+                    continue
+                key = cname.lower()
+                nid = self.concept_registry.get(key)
+                if nid is None:
+                    nid = self.concept_registry.get(cname)
+                if nid is None:
+                    nid = self._ensure_concept_channel(key)
+                if nid is None:
+                    continue
+                relay = self._concept_relay_nid(int(nid))
+                if relay < 0:
+                    continue
+                # ① 概念输入 → 中继
+                conn = self.snn.out_edges.get(int(nid), {}).get(relay)
+                if conn is None:
+                    self.snn.connect(int(nid), relay,
+                                     weight=_CONCEPT_RELAY_IN_WEIGHT, step=1)
+                    conn = self.snn.out_edges.get(int(nid), {}).get(relay)
+                if conn is not None and conn.weight < max_w:
+                    conn.weight = min(max_w, conn.weight + eta * act)
+                    strengthened += 1
+                # ② 中继 → 目标语块槽（加强，×2）
+                conn2 = self.snn.out_edges.get(relay, {}).get(target)
+                if conn2 is None:
+                    self.snn.connect(relay, target,
+                                     weight=_CONCEPT_RELAY_OUT_WEIGHT, step=1)
+                    conn2 = self.snn.out_edges.get(relay, {}).get(target)
+                if conn2 is not None and conn2.weight < max_w:
+                    conn2.weight = min(max_w, conn2.weight + eta * act * 2.0)
+                    strengthened += 1
+                # ③ 中继 → 落选语块槽（对比抑制）
+                for cn in comp_nids:
+                    c3 = self.snn.out_edges.get(relay, {}).get(cn)
+                    if c3 is not None and c3.weight > 0.05:
+                        c3.weight = max(0.05, c3.weight - eta * act * 0.5)
+                        weakened += 1
+            if strengthened or weakened:
+                try:
+                    self.snn._view_w_dirty = True
+                except Exception:
+                    pass
+            st = self._stats
+            st["lexeme_retrain_calls"] = int(st.get("lexeme_retrain_calls", 0)) + 1
+            st["lexeme_retrain_edges"] = int(st.get("lexeme_retrain_edges", 0)) + strengthened
+            st["lexeme_retrain_weakened"] = int(st.get("lexeme_retrain_weakened", 0)) + weakened
+            st["lexeme_retrain_last"] = {
+                "target": target_lexeme, "reason": reason,
+                "edges": strengthened, "weakened": weakened, "eta": eta,
+            }
+            return {"ok": True, "edges": strengthened, "weakened": weakened}
         except Exception as e:
             return {"ok": False, "reason": str(e)}
 
@@ -3542,8 +3723,8 @@ class SNNRegion:
                 # 而非 lazy 永不放电（text 单点固化）。
                 if action.startswith("expr_"):
                     self._connect_expression_mode_exploration(nid)
-                # 立即持久化
-                self._auto_save()
+                # 立即持久化（批量建通道期间合并写盘，见 _maybe_auto_save）
+                self._maybe_auto_save()
             return nid
         except Exception as e:
             logger.warning(f"snn_region: dynamic output slot failed for '{action}': {e}")
@@ -3846,7 +4027,82 @@ class SNNRegion:
 
     # ── 概念认知通道（通用认知学习）────────────────────────
 
-    def _ensure_concept_channel(self, concept: str) -> Optional[int]:
+    # ── 概念中继解析 / 分配（2026-12-29 A 修复）────────────────
+
+    def _concept_relay_nid(self, concept_or_nid) -> int:
+        """概念 → 中继 nid 的统一解析（替代旧公式 `230 + (nid - 220)`）。
+
+        旧公式隐含「概念槽只有 220-229 十个」的假设，槽位涨到 220-503 后
+        272/283 个概念的中继 id 撞上别的概念槽/字源槽（守卫置 -1），
+        「概念→中继→隐藏层/输出」整条通路断掉。现在中继在**网络尾部动态
+        分配**、映射持久化在 neuro_registry.concept_relays，解析一律走这里。
+
+        Args:
+            concept_or_nid: 概念名（str）或概念输入神经元 nid（int）
+        Returns:
+            中继 nid；无映射 / 未建神经元 / 落在概念槽上 → -1
+        """
+        try:
+            if isinstance(concept_or_nid, str):
+                nid = self.concept_registry.get_relay(concept_or_nid)
+            else:
+                nid = self.concept_registry.relay_of_neuron(int(concept_or_nid))
+        except Exception:
+            nid = None
+        if nid is None:
+            return -1
+        try:
+            nid = int(nid)
+        except (TypeError, ValueError):
+            return -1
+        if nid < 0 or nid >= self.snn.num_neurons:
+            return -1
+        if nid in getattr(self, "_concept_slot_ids", set()):
+            return -1
+        return nid
+
+    def _is_concept_relay(self, nid: int) -> bool:
+        """nid 是否真实概念中继（集合成员判定，取代 `nid >= 230`）。"""
+        return int(nid) in self._concept_relay_ids
+
+    def _alloc_concept_relay(self, concept: str) -> int:
+        """为概念分配尾部中继 nid（幂等）并登记到 `_concept_relay_ids`。
+
+        候选下界 = max(网络尾 num_neurons, 各注册表已认领 id 最大值 + 1)，
+        保证新中继落在所有已存在/已登记神经元之外（尾部 44k+，不再是
+        230-550 的概念槽区）。失败返回 -1。
+        """
+        try:
+            used = set()
+            for _d in (
+                self.concept_registry.all_concepts(),
+                self.output_registry.all_actions(),
+                self.input_registry.all_types(),
+            ):
+                for _v in (_d or {}).values():
+                    try:
+                        used.add(int(_v))
+                    except (TypeError, ValueError):
+                        continue
+            used.update(int(r) for r in self._concept_relay_ids)
+            floor = max(self.snn.num_neurons, (max(used) + 1) if used else 0)
+            relay = self.concept_registry.register_relay(concept, floor=floor, used=used)
+            relay = int(relay)
+            self._concept_relay_ids.add(relay)
+            return relay
+        except Exception as e:
+            logger.warning(f"snn_region: alloc concept relay failed for '{concept}': {e}")
+            return -1
+
+    def _maybe_auto_save(self) -> None:
+        """批量构建期间合并写盘（_batch_save_depth > 0 时只记待落盘标记）。"""
+        if getattr(self, "_batch_save_depth", 0) > 0:
+            self._batch_save_pending = True
+            return
+        self._auto_save()
+
+    def _ensure_concept_channel(self, concept: str,
+                                ensure_lexeme: bool = True) -> Optional[int]:
         """确保概念有认知通道：概念输入神经元 + 概念中继子网。
 
         通用认知学习核心：概念向量（开放集）的每个概念动态注册
@@ -3854,6 +4110,8 @@ class SNNRegion:
         - 概念 → 概念中继（权重 _CONCEPT_RELAY_IN_WEIGHT）
         - 概念中继 → 既有隐藏层（亚阈值调制，不触发 AND 门）
         - 概念→决策连接靠 STDP/反馈学习收敛，不硬编码语义映射
+
+        ensure_lexeme=False 只建通道本身（启动期批量补齐用，不注册语块槽）。
 
         返回概念输入神经元 ID；失败返回 None。
         """
@@ -3876,13 +4134,21 @@ class SNNRegion:
             _dirty = False
             if nid >= self.snn.num_neurons:
                 _dirty = True
-            # ── 中继 ID 冲突守卫（2026-12-26）──
-            # `relay = 230 + (nid - 220)` 假设概念槽只有 220-229 这 10 个，
-            # 但概念槽已涨到 52 个（220-271），中继区被概念槽自己吃掉：
-            # math_add(239) -> 249 = city:北京，等等（270/281 个中继 ID 撞车）。
-            # 撞车时若照常连边，就是把概念连到无关业务概念上（WTA 还会把它
-            # 写成 -1.8）。守卫：目标若已是注册概念槽，就不再把它当中继。
-            relay_nid = _CONCEPT_RELAY_BASE + (nid - _CONCEPT_NEURON_BASE)
+            # ── 中继解析（2026-12-29 A 修复）──
+            # 旧公式 `relay = 230 + (nid - 220)` 与概念槽 220-503 大面积重叠：
+            # 272/283 个概念的中继撞上别的概念槽/字源槽 → 守卫置 -1 →
+            # 概念→中继→隐藏层/输出 通路断掉（每轮刷 "relay -1"）。
+            # 现在中继在尾部动态分配（映射持久化于 concept_relays），
+            # 旧守卫只保留作防御（理论上不会再命中）。
+            relay_nid = self.concept_registry.get_relay(concept)
+            if relay_nid is None:
+                relay_nid = self._alloc_concept_relay(concept)
+                if relay_nid >= 0:
+                    _dirty = True
+            try:
+                relay_nid = int(relay_nid)
+            except (TypeError, ValueError):
+                relay_nid = -1
             if relay_nid in getattr(self, "_concept_slot_ids", set()):
                 relay_nid = -1
             if relay_nid >= self.snn.num_neurons:
@@ -3891,9 +4157,17 @@ class SNNRegion:
             if relay_nid >= 0:
                 self._ensure_dynamic_neuron(relay_nid, NeuronType.EXCITATORY)
                 self.snn.neurons[relay_nid].threshold = _CONCEPT_RELAY_THRESHOLD
-                # 概念 → 中继
-                if len(self.snn.out_edges.get(nid, ())) == 0:
-                    self.snn.connect(nid, relay_nid, weight=_CONCEPT_RELAY_IN_WEIGHT, step=1)
+                # 概念 → 中继：无论概念是否已有其它出边都必须存在。
+                # 旧守卫 `if len(out_edges.get(nid)) == 0` 让已有出边的概念
+                # （如 thanks 502 → 8547/36/37）永远连不上中继——这是 A 之前
+                # 连 11 个「有中继」概念也断链的第二段根因。
+                _cin = self.snn.out_edges.get(nid, {}).get(relay_nid)
+                if _cin is None:
+                    self.snn.connect(nid, relay_nid,
+                                     weight=_CONCEPT_RELAY_IN_WEIGHT, step=1)
+                    _dirty = True
+                elif _cin.weight < _CONCEPT_RELAY_IN_WEIGHT:
+                    _cin.weight = _CONCEPT_RELAY_IN_WEIGHT
                     _dirty = True
                 # 中继 → 既有隐藏层（亚阈值调制，不触发 AND 门）
                 if len(self.snn.out_edges.get(relay_nid, ())) == 0:
@@ -3909,7 +4183,7 @@ class SNNRegion:
             # 让任何开放集概念首次激活即有自己的回复语块（SNN 自己学，
             # 非外部 LLM）。已有意图概念（query/approval 等）复用种子。
             # 语块槽/连接新建时也算 dirty（2026-12-26：只在首次出现时落盘）
-            if self._ensure_concept_lexeme_connection(concept, relay_nid):
+            if ensure_lexeme and self._ensure_concept_lexeme_connection(concept, relay_nid):
                 _dirty = True
             # need_info 污染治理：所有概念中继统一削弱→need_info 误导连接。
             # 概念是语义记忆直接激活，不应驱动"信息请求"输出（need_info
@@ -3922,7 +4196,7 @@ class SNNRegion:
             # 幂等重入（每轮推理对已存在概念）不再触发 32MB JSON 落盘，
             # 这是 reason() 从 3.07s 降到 ~0.09s 的关键。
             if _dirty:
-                self._auto_save()
+                self._maybe_auto_save()
             logger.info(f"snn_region: concept channel {concept} → {nid} (relay {relay_nid})")
             return nid
         except Exception as e:
@@ -4137,10 +4411,16 @@ class SNNRegion:
         不改决策，纯观测——记录到 _stats 供 readiness 内生 teacher_aligned。
         """
         try:
-            # 1. 概念中继实际放电（本窗口放过电）
+            # 1. 概念中继实际放电（2026-12-29 A：只认真实中继集合 + 本窗口
+            #    「放过电」。旧扫描区间 [230, num_neurons) 会把概念槽/隐藏层
+            #    全算成中继；且 `last_fire_time >= 0` 是「曾经放过电」，跨轮
+            #    累积 → 预测分布退化成所有概念的混合，误差恒 ~0.6。
+            _cur_t = getattr(self.snn, "time", 0)
             concept_relay_fired = [
-                nid for nid in range(_CONCEPT_RELAY_BASE, self.snn.num_neurons)
-                if self.snn.neurons[nid].last_fire_time >= 0
+                nid for nid in self._concept_relay_ids
+                if nid < self.snn.num_neurons
+                and self.snn.neurons[nid].last_fire_time >= 0
+                and (_cur_t - self.snn.neurons[nid].last_fire_time) <= 10
                 and not _is_expression_mode_slot(nid)
             ]
             if not concept_relay_fired:
@@ -4153,12 +4433,18 @@ class SNNRegion:
                     outputs_list.append(nid)
 
             # 3. 预测强度：概念中继放电经连接权重线性组合
+            #    【2026-12-29 A】只计「真实预测边」（权重 ≥ 阈值）。
+            #    抑制路径 `_suppress_off_target_drive` 会把非目标输出压到
+            #    0.05 下限（保可塑性），这些是抑制残留不是预测——计进去会
+            #    把概率质量摊到几十个动态槽上，match_prob 被稀释到 ~0.45。
+            #    阈值可用 env BRAIN_PRED_MIN_WEIGHT 覆盖（诊断用，设 0 即旧口径）。
+            _pred_min_w = _pred_min_weight()
             predicted: Dict[int, float] = {}
             for out_nid in outputs_list:
                 pred = 0.0
                 for c_nid in concept_relay_fired:
                     conn = self.snn.out_edges.get(c_nid, {}).get(out_nid)
-                    if conn is not None:
+                    if conn is not None and conn.weight >= _pred_min_w:
                         pred += max(0.0, conn.weight)
                 predicted[out_nid] = pred
 
@@ -4168,10 +4454,16 @@ class SNNRegion:
                 return None
             pred_probs = {o: predicted[o] / total_pred for o in predicted}
 
-            # 5. 实际输出放电（one-hot）
+            # 5. 实际输出放电（one-hot，仅本窗口内放电的输出）
+            #    2026-12-29 A 同源缺陷修复：旧判据 `last_fire_time >= 0` 是
+            #    「曾经放过电」，跨轮累积 → actual_fired 越滚越大，match_prob
+            #    被摊薄，误差恒 ~0.55（teacher_aligned 掉到 0.4）。改为与
+            #    中继侧一致的 10 步窗口，只认本轮真实输出。
             actual_fired = [
                 nid for nid in outputs_list
-                if nid < len(self.snn.neurons) and self.snn.neurons[nid].last_fire_time >= 0
+                if nid < len(self.snn.neurons)
+                and self.snn.neurons[nid].last_fire_time >= 0
+                and (_cur_t - self.snn.neurons[nid].last_fire_time) <= 10
             ]
             if not actual_fired:
                 return None  # 无实际输出，预测误差不可算
@@ -4193,6 +4485,12 @@ class SNNRegion:
                 "actual_top": actual_top,
                 "top_match": top_match,
                 "match_prob": round(match_prob, 4),
+                "pred_n_pos": sum(1 for v in predicted.values() if v > 0),
+                "pred_top_prob": round(pred_probs.get(pred_top, 0.0), 4),
+                "pred_second_prob": round(
+                    sorted(pred_probs.values(), reverse=True)[1], 4
+                ) if len(pred_probs) > 1 else 0.0,
+                "actual_n": len(actual_fired),
             }
         except Exception:
             return None
@@ -4214,10 +4512,13 @@ class SNNRegion:
         """
         result = {"ok": False, "updated": 0, "reason": "no_concept_relay"}
         try:
-            # 1. 概念中继实际放电
+            # 1. 概念中继实际放电（2026-12-29 A：只认真实中继集合 + 本窗口）
+            _cur_t = getattr(self.snn, "time", 0)
             concept_relay_fired = [
-                nid for nid in range(_CONCEPT_RELAY_BASE, self.snn.num_neurons)
-                if self.snn.neurons[nid].last_fire_time >= 0
+                nid for nid in self._concept_relay_ids
+                if nid < self.snn.num_neurons
+                and self.snn.neurons[nid].last_fire_time >= 0
+                and (_cur_t - self.snn.neurons[nid].last_fire_time) <= 10
                 and not _is_expression_mode_slot(nid)
             ]
             # 若无放电（训练前无推理或概念未激活），主动用 _text_to_concepts
@@ -4232,8 +4533,8 @@ class SNNRegion:
                         c_nid = self.concept_registry.get(concept)
                         if c_nid is None:
                             continue
-                        relay_nid = _CONCEPT_RELAY_BASE + (c_nid - _CONCEPT_NEURON_BASE)
-                        if relay_nid < self.snn.num_neurons:
+                        relay_nid = self._concept_relay_nid(c_nid)
+                        if relay_nid >= 0:
                             self.snn.neurons[relay_nid].last_fire_time = self.snn.time
                             concept_relay_fired.append(relay_nid)
             if not concept_relay_fired:
@@ -4248,12 +4549,15 @@ class SNNRegion:
                 outputs_list.append(target_output)
 
             # 3. 预测强度（概念中继放电经连接权重线性组合）
+            #    与 _compute_prediction_error 同口径：抑制残留边（0.05 下限）
+            #    不计为预测，否则 teacher_prob 被摊薄、误差恒被高估。
+            _pred_min_w = _pred_min_weight()
             predicted: Dict[int, float] = {}
             for out_nid in outputs_list:
                 pred = 0.0
                 for c_nid in concept_relay_fired:
                     conn = self.snn.out_edges.get(c_nid, {}).get(out_nid)
-                    if conn is not None:
+                    if conn is not None and conn.weight >= _pred_min_w:
                         pred += max(0.0, conn.weight)
                 predicted[out_nid] = pred
 
@@ -4354,47 +4658,22 @@ class SNNRegion:
             return 0.0
 
     def _concept_boost_max_id(self) -> Optional[int]:
-        """概念中继加成的 id 上界（含）；None = 无上界（旧行为）。
+        """概念中继加成的**兼容**上界（仅离线扫参用，默认 None）。
 
-        BRAIN_CONCEPT_BOOST_BOUND=0（默认）→ 恒返回 None，零回归。
-        开启后：
-          1. BRAIN_CONCEPT_BOOST_MAX_ID 显式给值 → 用它（环境变量优先，
-             便于离线实验扫描上界，不必改 registry）；
-          2. 否则从 ConceptRegistry 推导：概念输入槽 nid ∈ [220, 上限)，
-             中继 nid = 230 + (nid - 220)，故中继上界
-             = _CONCEPT_RELAY_START + (_MAX_CONCEPT_SLOTS - _CONCEPT_START)
-             = 230 + (540 - 220) = 550（不硬编码 260）。
-          3. registry 不可用时退回"已注册概念中继的最大 id"，仍不可用则
-             退回 _CONCEPT_RELAY_BASE + 已注册槽数，最后退回 None。
-        注意：这里不查"当前已注册到第几号"（next_slot），因为那是会随
-        学习增长的活值——用它会引入运行期漂移；用容量上限（静态）才是
-        稳定的语义边界：>=551 的 id 不可能是概念中继。
+        2026-12-29 A 修复后，「是不是概念中继」改为集合成员判定
+        （`src_nid in self._concept_relay_ids`），不再需要按 id 区间推导上界
+        ——中继 id 已经不在 230..550，而在网络尾部动态分配。
+        此函数仅为 `BRAIN_CONCEPT_BOOST_MAX_ID` 显式给值时的离线扫参保留：
+        设置后 `_fired_lexeme_scores` / `_legacy_drive` 会把 [230, 该值] 内的
+        id 也按中继计分（等价旧行为）。生产不设 → None → 只认真实中继。
         """
-        if not _CONCEPT_BOOST_BOUND:
-            return None
         if _CONCEPT_BOOST_MAX_ID_ENV:
             try:
                 return int(_CONCEPT_BOOST_MAX_ID_ENV)
             except (TypeError, ValueError):
                 logger.warning(
-                    "snn_region: invalid BRAIN_CONCEPT_BOOST_MAX_ID=%r, "
-                    "falling back to registry bound", _CONCEPT_BOOST_MAX_ID_ENV)
-        try:
-            from services.brain.neuro_registry import (
-                _CONCEPT_START as _CS, _CONCEPT_RELAY_START as _CRS,
-                _MAX_CONCEPT_SLOTS as _MCS,
-            )
-            return _CRS + (_MCS - _CS)
-        except Exception:
-            pass
-        try:
-            slots = list(self.concept_registry.all_concepts().values())
-            if slots:
-                return _CONCEPT_RELAY_BASE + (max(slots) - _CONCEPT_NEURON_BASE)
-        except Exception:
-            pass
-        logger.warning(
-            "snn_region: concept boost bound unavailable, keeping unbounded")
+                    "snn_region: invalid BRAIN_CONCEPT_BOOST_MAX_ID=%r, ignored",
+                    _CONCEPT_BOOST_MAX_ID_ENV)
         return None
 
     def _need_info_penalty(self) -> float:
@@ -4447,10 +4726,13 @@ class SNNRegion:
                 if _is_inh_src and _DECODE_INH_SIGN_MODE != "neg":
                     continue  # skip 策略：抑制源不计入竞争分
             drive = 2.0
-            # 概念中继（230+）是语义控制信号，驱动加成
-            # 缺陷 B：上界（默认 None = 不启用，保持旧行为）
-            if src_nid >= _CONCEPT_RELAY_BASE and (
-                    _boost_max is None or src_nid <= _boost_max):
+            # 概念中继是语义控制信号，驱动加成。
+            # 2026-12-29 A：判据改为「集合成员」——真实中继 id 在尾部
+            # （> num_neurons 起点），旧的 `src_nid >= 230` 区间判据会命中
+            # 全网 99.5% 的 nid。_boost_max 仅为离线扫参的显式上界。
+            if (src_nid in self._concept_relay_ids
+                    or (_boost_max is not None
+                        and _CONCEPT_RELAY_BASE <= src_nid <= _boost_max)):
                 drive *= _CONCEPT_DRIVE_BOOST
                 if conn.weight > _CONCEPT_PRETRAIN_CONN_WEIGHT:
                     drive *= _CONCEPT_LEARNED_DRIVE_BONUS
@@ -4609,12 +4891,12 @@ class SNNRegion:
         )
         # 概念中继驱动加成：概念是语义记忆的直接激活（类似前额叶语义控制），
         # 应比感觉通路（档位槽隐藏层）更有决策话语权。
-        # 若概念中继（>=_CONCEPT_RELAY_BASE）明确驱动某输出，不应被
+        # 若概念中继（`_concept_relay_ids` 集合成员）明确驱动某输出，不应被
         # 档位槽 escalate 路径压制——概念槽特异性学习（如 banana→reject）
         # 必须能胜出隐藏层主导。
         #
         # BRAIN_DECODE_INH_SIGN=1（默认关）：抑制性源的边不再给竞争分加分。
-        # BRAIN_CONCEPT_BOOST_BOUND=1（默认关）：概念加成判据加上界。
+        # 概念加成判据：集合成员（2026-12-29 A），见 _legacy_drive。
         # drive 计算统一在 _legacy_drive（f1/f6 与 legacy 共用同一份口径）。
 
         # ── f1/f6 读出模式：整体替换竞争分计算 ──────────────────
@@ -5133,6 +5415,10 @@ class SNNRegion:
                 self._stats["prediction_top_match"] = pred_info["top_match"]
                 self._stats["prediction_match_prob"] = pred_info["match_prob"]
                 self._stats["prediction_concept_relay_fired"] = pred_info["concept_relay_fired"]
+                self._stats["prediction_n_pos"] = pred_info.get("pred_n_pos")
+                self._stats["prediction_top_prob"] = pred_info.get("pred_top_prob")
+                self._stats["prediction_second_prob"] = pred_info.get("pred_second_prob")
+                self._stats["prediction_actual_n"] = pred_info.get("actual_n")
 
             active = [n.id for n in self.snn.neurons
                       if n.last_fire_time >= 0 and (self.snn.time - n.last_fire_time) <= 10]
@@ -6388,7 +6674,9 @@ class SNNRegion:
                     cnid = self.concept_registry.get(concept_name)
                     if cnid is None:
                         continue
-                    relay_nid = _CONCEPT_RELAY_BASE + (cnid - _CONCEPT_NEURON_BASE)
+                    relay_nid = self._concept_relay_nid(cnid)
+                    if relay_nid < 0:
+                        continue
                     conn = self.snn.out_edges.get(relay_nid, {}).get(penalty_output)
                     if conn is not None and conn.weight > 0:
                         # 只惩罚兴奋性边(概念中继→输出),抑制性边不碰
@@ -6578,8 +6866,8 @@ class SNNRegion:
                     nid = ensured
                 if nid is None:
                     continue
-                relay_nid = _CONCEPT_RELAY_BASE + (nid - _CONCEPT_NEURON_BASE)
-                if relay_nid >= self.snn.num_neurons:
+                relay_nid = self._concept_relay_nid(nid)
+                if relay_nid < 0:
                     continue
                 # 概念中继→目标输出：突触发生 + 加强（概念激活直接驱动输出）
                 # 经多次训练，概念槽能独立触发目标输出（不依赖隐藏层 AND 门）
@@ -7541,9 +7829,19 @@ class SNNRegion:
                 "learn": {
                     "calls": int(st.get("lexeme_learn_calls", 0)),
                     "edges": int(st.get("lexeme_learn_edges", 0)),
+                    "zero": int(st.get("lexeme_learn_zero", 0)),
                     "last": st.get("lexeme_learn_last"),
                     "eta": float(os.environ.get("BRAIN_LEXEME_LEARN_ETA", "0.06") or 0.06),
                     "enabled": os.environ.get("BRAIN_LEXEME_LEARN", "1") != "0",
+                    # 方向① B（2026-12-29）：语块竞争拒绝 → 对比式重训
+                    "retrain": {
+                        "calls": int(st.get("lexeme_retrain_calls", 0)),
+                        "edges": int(st.get("lexeme_retrain_edges", 0)),
+                        "weakened": int(st.get("lexeme_retrain_weakened", 0)),
+                        "last": st.get("lexeme_retrain_last"),
+                        "eta": float(os.environ.get("BRAIN_LEXEME_RETRAIN_ETA", "0.12") or 0.12),
+                        "enabled": os.environ.get("BRAIN_LEXEME_RETRAIN", "1") != "0",
+                    },
                 },
                 "thresholds": {
                     "temp": float(os.environ.get("BRAIN_LEXEME_TEMP", "1.0") or 1.0),

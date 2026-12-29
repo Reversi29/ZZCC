@@ -53,9 +53,11 @@ logger = logging.getLogger(__name__)
 ZONES: Dict[str, Tuple[int, int, str]] = {
     # 核心决策区（不可被任何模块复用）
     "core.decision":     (0,    200,   "决策槽/输入类型/动作槽 0-199，核心区"),
-    # 概念区（220-540，含概念中继 230-550）
+    # 概念区（220-540）；概念中继 2026-12-29 起改为**尾部动态分配**
+    # （映射持久化于 neuro_registry.json 的 concept_relays），不再占 230-550
+    # ——那段被概念槽（220-503）与字源槽（250-732）占满，是 A 类撞车根因。
     "concept.slot":      (220,  540,   "概念输入槽（_CONCEPT_START）"),
-    "concept.relay":     (230,  550,   "概念中继（_CONCEPT_RELAY_START）"),
+    "concept.relay":     (540,  1000000, "概念中继（尾部动态分配，映射见 concept_relays）"),
     # 学到的结构区
     "learn.region":      (2000, 5000,  "learning 区"),
     # 视觉 V1 / V2
@@ -85,9 +87,13 @@ ZONES: Dict[str, Tuple[int, int, str]] = {
     "bitcode.pool":      (600,  620,   "bitcode 池（BIT_POOL_START）"),
 }
 
-# 冲突白名单：某些「重叠」是设计上有意的（中继和输入槽共用起点是
-# 不同层级的映射，不是撞车）。键是 frozenset(zone_a, zone_b)。
-_ALLOWED_OVERLAP: frozenset = frozenset()
+# 冲突白名单：某些「重叠」是设计上有意的。键是 frozenset(zone_a, zone_b)。
+# concept.relay 与 output.region 共享尾部：中继与动态输出槽都从
+# `num_neurons` 起顺序分配（分配即 add_neuron 使 num_neurons+1），
+# 实际 nid 由各自的 registry 映射决定，不会撞车。
+_ALLOWED_OVERLAP: frozenset = frozenset({
+    frozenset(("concept.relay", "output.region")),
+})
 
 
 def _overlap(a: Tuple[int, int, str], b: Tuple[int, int, str]) -> Optional[Tuple[int, int]]:
@@ -101,8 +107,9 @@ def static_conflicts() -> List[Dict[str, object]]:
     """声明层冲突：两个 zone 的区间本身重叠。
 
     注意：**不是所有重叠都是 bug**——`concept.slot`(220-540) 与
-    `etymology.input`(240-250) 重叠是真实撞车；而 `concept.relay`(230-550)
-    与 `etymology.relay`(250-258) 也是真实撞车。这里只报告，不自动修。
+    `etymology.input`(240-250) 重叠是真实撞车（历史遗留）。这里只报告，不自动修。
+    2026-12-29 起 `concept.relay` 改为尾部动态分配（540-1000000），
+    与 `output.region` 的重叠在 `_ALLOWED_OVERLAP` 中声明为有意共享尾部。
     """
     out: List[Dict[str, object]] = []
     names = list(ZONES.keys())
@@ -145,7 +152,8 @@ def find_conflicts(registry_path: Optional[str] = None) -> List[Dict[str, object
         except Exception:
             return {}
         out: Dict[str, int] = {}
-        for key in ("concept_slots", "output_actions", "input_types", "struct_nid"):
+        for key in ("concept_slots", "output_actions", "input_types", "struct_nid",
+                    "concept_relays"):
             v = d.get(key)
             if isinstance(v, dict):
                 for k, nid in v.items():

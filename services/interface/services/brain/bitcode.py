@@ -276,13 +276,13 @@ def train_concept_char(region, concept_name: str, char: str,
     cnid = region.concept_registry.get(concept_name)
     if cnid is None:
         cnid = region.concept_registry.register(concept_name)
-    # 概念中继 = 概念槽 + 10（与 snn_region 的 relay 推导一致）
-    _CONCEPT_RELAY_BASE = 230
-    _CONCEPT_NEURON_BASE = 220
-    relay = _CONCEPT_RELAY_BASE + (cnid - _CONCEPT_NEURON_BASE)
-    # 中继神经元必须存在（概念注册时已建，此处防御）
-    if relay >= snn.num_neurons:
-        return {"ok": False, "reason": f"概念中继不存在: {relay}"}
+    # 概念中继解析（2026-12-29 A）：中继在尾部动态分配，映射在
+    # neuro_registry.concept_relays，不再用 `230 + (cnid - 220)` 公式。
+    relay = region._concept_relay_nid(concept_name)
+    if relay < 0:
+        relay = region._concept_relay_nid(cnid)
+    if relay < 0:
+        return {"ok": False, "reason": f"概念中继不存在: {concept_name}"}
     try:
         result = train_bit_pattern(snn, relay, char, epochs=epochs,
                                    t_start=t_start)

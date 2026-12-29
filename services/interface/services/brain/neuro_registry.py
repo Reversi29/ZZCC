@@ -372,6 +372,10 @@ class ConceptRegistry:
         self._concept_to_neuron: Dict[str, int] = {}
         self._neuron_to_concept: Dict[int, str] = {}
         self._next_slot = _CONCEPT_START
+        # 概念 → 概念中继 nid（2026-12-29 A 修复：尾部动态分配 + 持久化）
+        self._concept_to_relay: Dict[str, int] = {}
+        self._relay_to_concept: Dict[int, str] = {}
+        self._next_relay: int = 0
         self._load()
 
     def _load(self):
@@ -387,6 +391,15 @@ class ConceptRegistry:
                 used = set(self._neuron_to_concept.keys())
                 while self._next_slot in used:
                     self._next_slot += 1
+                raw_relays = data.get("concept_relays", {}) or {}
+                self._concept_to_relay = {
+                    k: int(v) for k, v in raw_relays.items()
+                    if isinstance(v, (int, float)) or (isinstance(v, str) and v.lstrip("-").isdigit())
+                }
+                self._relay_to_concept = {v: k for k, v in self._concept_to_relay.items()}
+                self._next_relay = int(data.get("next_concept_relay", 0) or 0)
+                if self._concept_to_relay:
+                    self._next_relay = max(self._next_relay, max(self._concept_to_relay.values()) + 1)
         except Exception as e:
             logger.warning(f"neuro_registry: concept load failed ({e})")
 
@@ -403,10 +416,76 @@ class ConceptRegistry:
                     existing = {}
             existing["concept_slots"] = self._concept_to_neuron
             existing["next_concept_slot"] = self._next_slot
+            existing["concept_relays"] = self._concept_to_relay
+            existing["next_concept_relay"] = self._next_relay
             with open(self.registry_path, "w", encoding="utf-8") as f:
                 json.dump(existing, f, ensure_ascii=False, indent=2)
         except Exception as e:
             logger.warning(f"neuro_registry: concept save failed ({e})")
+
+    # ── 概念中继映射（2026-12-29 A 修复）────────────────────
+    # 旧实现用公式 `relay = 230 + (concept_nid - 220)` 推导中继，隐含
+    # 「概念槽只有 220-229」的假设；槽位涨到 220-503 后 272/283 个概念的
+    # 中继 id 撞上别的概念槽/字源槽（守卫置 -1），概念→中继→输出 通路断掉。
+    # 现在中继在**网络尾部动态分配**，映射持久化到 neuro_registry.json
+    # 的 concept_relays / next_concept_relay，解析一律走这里。
+
+    def get_relay(self, concept: str) -> Optional[int]:
+        return self._concept_to_relay.get((concept or "").lower())
+
+    def relay_of_neuron(self, neuron_id: int) -> Optional[int]:
+        c = self._neuron_to_concept.get(neuron_id)
+        return self._concept_to_relay.get(c) if c is not None else None
+
+    def all_relays(self) -> Dict[str, int]:
+        return dict(self._concept_to_relay)
+
+    def register_relay(self, concept: str, floor: int = 0,
+                       used: Optional[Set[int]] = None) -> int:
+        """为概念分配中继 nid（幂等，尾部动态分配）。
+
+        分配规则：
+        - 已有映射 → 返回原值；
+        - 候选 = max(floor, next_concept_relay, 已有中继最大值+1)，再跳过
+          used（调用方传入的网络/各注册表已占用 id）与概念槽/中继自身；
+        - 分配后持久化（concept_relays / next_concept_relay）。
+
+        多进程/shadow 共用同一个 registry 文件：分配前先合并磁盘上的映射，
+        避免两边各自分配到同一个尾部 id。
+        """
+        concept = (concept or "").lower()
+        if concept in self._concept_to_relay:
+            return self._concept_to_relay[concept]
+        try:
+            if os.path.exists(self.registry_path):
+                with open(self.registry_path, "r", encoding="utf-8") as f:
+                    disk = json.load(f)
+                for c, n in (disk.get("concept_relays") or {}).items():
+                    try:
+                        n = int(n)
+                    except (TypeError, ValueError):
+                        continue
+                    if c not in self._concept_to_relay:
+                        self._concept_to_relay[c] = n
+                        self._relay_to_concept.setdefault(n, c)
+                self._next_relay = max(
+                    self._next_relay, int(disk.get("next_concept_relay", 0) or 0))
+        except Exception:
+            pass
+        if concept in self._concept_to_relay:
+            return self._concept_to_relay[concept]
+        _used = set(used or ())
+        _used |= set(self._concept_to_neuron.values())
+        _used |= set(self._relay_to_concept.keys())
+        nid = max(int(floor or 0), int(self._next_relay or 0))
+        while nid in _used:
+            nid += 1
+        self._concept_to_relay[concept] = nid
+        self._relay_to_concept[nid] = concept
+        self._next_relay = nid + 1
+        self._save()
+        logger.info(f"neuro_registry: new concept relay {nid} for '{concept}'")
+        return nid
 
     def register(self, concept: str) -> int:
         """注册概念，返回其概念输入神经元 ID。

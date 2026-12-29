@@ -156,7 +156,7 @@ def main():
         r = orig_ensure(self, concept)
         if r is not None:
             # 重连中继→差异化隐藏层
-            relay_nid = _CONCEPT_RELAY_BASE + (r - 220)
+            relay_nid = self._concept_relay_nid(r)   # 2026-12-29 A：尾部动态中继
             targets = extended_targets_for(r)
             # 清掉已有中继出边（避免重复），重连
             self.snn.out_edges[relay_nid] = {}

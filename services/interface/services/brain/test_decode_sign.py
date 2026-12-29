@@ -9,10 +9,12 @@
     （neg：`score -= abs(w) * drive`；skip：抑制源不计入竞争分）。
 
 缺陷 B：概念中继加成无上界
-    `if src_nid >= _CONCEPT_RELAY_BASE` 命中 230..18504 共 98.8% 的 id 域，
-    而真实概念中继区间只有 230..550（= _CONCEPT_RELAY_START +
-    (_MAX_CONCEPT_SLOTS - _CONCEPT_START)，见 neuro_registry.py）。
-    开关 BRAIN_CONCEPT_BOOST_BOUND=1 后加上界。
+    `if src_nid >= _CONCEPT_RELAY_BASE` 命中 230..18504 共 98.8% 的 id 域。
+    2026-12-29 A 修复：概念中继改为**尾部动态分配**（映射持久化在
+    neuro_registry.concept_relays），判据改为集合成员
+    `src_nid in region._concept_relay_ids`——不再按 id 区间猜。
+    本文件的 B 组测试验证：只有注册过的真实中继拿 2.2× 加成；
+    BRAIN_CONCEPT_BOOST_MAX_ID 显式给值时保留旧区间扫参路径。
 
 need_info 惩罚：_NEED_INFO_PENALTY（默认 0.4）改为可由
     BRAIN_NEED_INFO_PENALTY 覆盖。
@@ -41,7 +43,7 @@ from services.brain.snn import NeuronType  # noqa: E402
 from services.brain.snn_region import SNNRegion  # noqa: E402
 
 REGISTRY_RELAY_MAX = _CONCEPT_RELAY_START + (_MAX_CONCEPT_SLOTS - _CONCEPT_START)
-assert REGISTRY_RELAY_MAX == 550, REGISTRY_RELAY_MAX
+assert REGISTRY_RELAY_MAX == 550, REGISTRY_RELAY_MAX  # 常量未动（旧区间已废弃）
 
 # 合成网络里的槽位
 SLOT_PLAIN = 32          # auto_approve：普通槽
@@ -196,46 +198,50 @@ def test_a_inh_source_detectable_from_hidden_source_ids(region, monkeypatch):
 
 # ── 缺陷 B：概念中继加成上界 ─────────────────────────────────
 
-def test_b_default_off_no_bound(region, monkeypatch):
-    """默认关：id=600（远超概念中继上界 550）仍拿 2.2× 加成（旧行为）。"""
+def _alloc_real_relay(region, concept="relay_test"):
+    """分配一个真实概念中继（尾部动态分配）并返回 nid。"""
+    rid = region._alloc_concept_relay(concept)
+    assert rid >= 0 and rid in region._concept_relay_ids
+    assert rid not in region._concept_slot_ids
+    if rid >= region.snn.num_neurons:
+        region.snn.add_neuron(rid, ntype=NeuronType.EXCITATORY)
+    return rid
+
+
+def test_b_default_no_bound_returns_none(region, monkeypatch):
+    """默认：不再按 id 区间推导上界（中继已不在 230..550）→ None。"""
     _set_switches(monkeypatch)
     assert region._concept_boost_max_id() is None
-    snn = region.snn
-    _wire(snn, SRC_BODY_HIGH, SLOT_BOUND_TEST, 0.5)
-    _dec, score = _score(region, SLOT_BOUND_TEST, (SRC_BODY_HIGH,))
-    assert score == pytest.approx(0.1 + 0.5 * 2.0 * 2.2), score
-
-
-def test_b_on_bound_from_registry(region, monkeypatch):
-    """B 开：上界从 neuro_registry 常量推导 = 550（不硬编码 260）。"""
     _set_switches(monkeypatch, bound="1")
-    assert region._concept_boost_max_id() == REGISTRY_RELAY_MAX == 550
+    assert region._concept_boost_max_id() is None  # bound 开关已废弃
 
 
-def test_b_on_non_concept_region_loses_boost(region, monkeypatch):
-    """B 开：id 超出概念中继区间的源失去 2.2× 加成。"""
-    _set_switches(monkeypatch, bound="1")
+def test_b_non_relay_loses_boost(region, monkeypatch):
+    """非中继 id（600，远超旧区间）拿不到 2.2× 加成（集合成员判据）。"""
+    _set_switches(monkeypatch)
     snn = region.snn
     _wire(snn, SRC_BODY_HIGH, SLOT_BOUND_TEST, 0.5)
     _dec, score = _score(region, SLOT_BOUND_TEST, (SRC_BODY_HIGH,))
     assert score == pytest.approx(0.1 + 0.5 * 2.0), score
 
 
-def test_b_on_real_relay_keeps_boost(region, monkeypatch):
-    """B 开：真实概念中继区间内（240）仍保留 2.2× 加成。"""
-    _set_switches(monkeypatch, bound="1")
+def test_b_real_relay_keeps_boost(region, monkeypatch):
+    """真实中继（尾部动态分配）保留 2.2× 加成。"""
+    _set_switches(monkeypatch)
     snn = region.snn
-    _wire(snn, SRC_REAL_RELAY, SLOT_REAL_RELAY, 0.5)
-    _dec, score = _score(region, SLOT_REAL_RELAY, (SRC_REAL_RELAY,))
+    rid = _alloc_real_relay(region)
+    _wire(snn, rid, SLOT_REAL_RELAY, 0.5)
+    _dec, score = _score(region, SLOT_REAL_RELAY, (rid,))
     assert score == pytest.approx(0.1 + 0.5 * 2.0 * 2.2), score
 
 
-def test_b_on_learned_bonus_only_within_bound(region, monkeypatch):
-    """B 开：学习加成（×1.6）也只在上界内生效；区间外连 2.2× 都没有。"""
-    _set_switches(monkeypatch, bound="1")
+def test_b_learned_bonus_only_for_relays(region, monkeypatch):
+    """学习加成（×1.6）只对真实中继生效；非中继连 2.2× 都没有。"""
+    _set_switches(monkeypatch)
     snn = region.snn
-    _wire(snn, SRC_REAL_RELAY, SLOT_REAL_RELAY, 2.0)   # >1.0 → 学习加成
-    _dec, in_bound = _score(region, SLOT_REAL_RELAY, (SRC_REAL_RELAY,))
+    rid = _alloc_real_relay(region)
+    _wire(snn, rid, SLOT_REAL_RELAY, 2.0)   # >1.0 → 学习加成
+    _dec, in_bound = _score(region, SLOT_REAL_RELAY, (rid,))
     assert in_bound == pytest.approx(0.1 + 2.0 * 2.0 * 2.2 * 1.6), in_bound
     _wire(snn, SRC_BODY_HIGH, SLOT_BOUND_TEST, 2.0)
     _dec, out_bound = _score(region, SLOT_BOUND_TEST, (SRC_BODY_HIGH,))
@@ -243,19 +249,19 @@ def test_b_on_learned_bonus_only_within_bound(region, monkeypatch):
 
 
 def test_b_max_id_env_override(region, monkeypatch):
-    """BRAIN_CONCEPT_BOOST_MAX_ID 显式覆盖上界（离线扫参用）。"""
-    _set_switches(monkeypatch, bound="1", max_id="300")
+    """BRAIN_CONCEPT_BOOST_MAX_ID 显式覆盖：离线扫参时 [230, 上界] 也按中继计。"""
+    _set_switches(monkeypatch, max_id="300")
     assert region._concept_boost_max_id() == 300
     snn = region.snn
-    _wire(snn, SRC_REAL_RELAY, SLOT_REAL_RELAY, 0.5)   # 240 <= 300 → 有加成
+    _wire(snn, SRC_REAL_RELAY, SLOT_REAL_RELAY, 0.5)   # 240 ∈ [230,300] → 有加成
     _dec, score = _score(region, SLOT_REAL_RELAY, (SRC_REAL_RELAY,))
     assert score == pytest.approx(0.1 + 0.5 * 2.0 * 2.2), score
 
 
-def test_b_invalid_max_id_falls_back_to_registry(region, monkeypatch):
-    """非法 BRAIN_CONCEPT_BOOST_MAX_ID → 回退到 registry 推导上界。"""
-    _set_switches(monkeypatch, bound="1", max_id="not-an-int")
-    assert region._concept_boost_max_id() == REGISTRY_RELAY_MAX
+def test_b_invalid_max_id_ignored(region, monkeypatch):
+    """非法 BRAIN_CONCEPT_BOOST_MAX_ID → 忽略（不再回退到旧区间上界）。"""
+    _set_switches(monkeypatch, max_id="not-an-int")
+    assert region._concept_boost_max_id() is None
 
 
 # ── need_info 惩罚可配 ──────────────────────────────────────
@@ -315,14 +321,13 @@ def test_ab_combined(region, monkeypatch):
 # ── 缺陷 B 第二处判据：_fired_lexeme_ids ────────────────────
 
 def test_b_lexeme_competition_respects_bound(region, monkeypatch):
-    """`_fired_lexeme_ids` 的竞争分也必须受上界约束（2026-12-26）。
+    """`_fired_lexeme_scores` 的竞争分同样只认真实中继（2026-12-29 A）。
 
-    原实现（snn_region.py:2702）只判 `src_nid >= 230`，与 `_legacy_drive`
-    是两处独立代码。若只修一处，语块竞争仍会被 ≥551 的神经元按 2.2×
-    计分（全网 99.5% 的 nid 都 ≥230，真中继只有 11 个）。
+    原实现只判 `src_nid >= 230`（全网 99.5% 的 nid 都 ≥230，真中继只有
+    11 个）；现改为集合成员判据 `src_nid in region._concept_relay_ids`。
     """
     snn = region.snn
-    # 两个语块槽：一个只有区间内源，一个只有区间外源
+    # 两个语块槽：一个只有真实中继源，一个只有非中继源（600）
     lex_in = 9001
     lex_out = 9002
     for nid in (lex_in, lex_out):
@@ -330,15 +335,15 @@ def test_b_lexeme_competition_respects_bound(region, monkeypatch):
             snn.add_neuron(nid, ntype=NeuronType.OUTPUT)
     region.output_registry.register("lexeme:区间内源")
     region.output_registry.register("lexeme:区间外源")
-    # 注册后拿到真实 nid
     a_in = region.output_registry.get("lexeme:区间内源")
     a_out = region.output_registry.get("lexeme:区间外源")
-    _wire(snn, SRC_REAL_RELAY, a_in, 0.5)     # 240 → 区间内，有 2.2×
-    _wire(snn, SRC_BODY_HIGH, a_out, 0.5)     # 600 → 区间外，无加成
-    _fire(snn, a_in, a_out, SRC_REAL_RELAY, SRC_BODY_HIGH)
-    outs = {a_in: True, a_out: True, SRC_REAL_RELAY: True, SRC_BODY_HIGH: True}
+    rid = _alloc_real_relay(region, "lex_relay_test")
+    _wire(snn, rid, a_in, 0.5)                # 真实中继 → 2.2×
+    _wire(snn, SRC_BODY_HIGH, a_out, 0.5)     # 600 → 无加成
+    _fire(snn, a_in, a_out, rid, SRC_BODY_HIGH)
+    outs = {a_in: True, a_out: True, rid: True, SRC_BODY_HIGH: True}
 
-    _set_switches(monkeypatch, bound="1")
+    _set_switches(monkeypatch)
     on = region._fired_lexeme_ids(outs, intent=None)
-    # 区间内源拿 0.5×2.0×2.2=2.2 > 区间外 0.5×2.0=1.0 → 区间内源优先
+    # 真实中继源 0.5×2.0×2.2=2.2 > 非中继 0.5×2.0=1.0 → 真实中继源优先
     assert on and on[0].endswith("区间内源"), on
