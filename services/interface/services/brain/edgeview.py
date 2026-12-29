@@ -16,10 +16,12 @@
 设计边界（刻意只做「传播读路径 + 瞬态 STP」）
 -------------------------------------------
 1. `weight` / `step` / 受体因子在推理期不变。学习路径（hebbian / iSTDP /
-   结构可塑 / 丰度调控）默认全关，生产 `snn_region.reason()` 也显式置 False；
-   一旦任一学习开关为 True 或结构有变更（`connect/disconnect`、
-   `_micro_learn` 写权重），本视图被整体丢弃并在下次重建——视图里不保留
-   任何可能被学习改写的字段的长期副本。
+   结构可塑 / 丰度调控）默认全关，生产 `snn_region.reason()` 也显式置 False。
+   学习开关为 True 时本视图**不被使用**（回退对象路径），但**不再丢弃**：
+   拓扑未变时只需 `refresh_weights()` 刷 weight/rec 两列（~30ms），
+   拓扑变了（`connect/disconnect/add_neuron`、`set_step`）才置 `_view_dirty`
+   整表重建（~100ms）。2026-12-29 之前是一遇学习就丢弃，导致线上每次推理
+   都在重建（实测迭代后首次推理 211ms，反比 objects 的 188ms 慢）。
 2. STP（`st_dep/st_fac/st_last_fire`）是每推理周期重置的瞬态，不落盘。
    迁到本视图的 numpy 数组后不需要回写 Connection 对象。
 3. `theta_ref / fire_rate_ema / memory_stage` 是**持久**字段，仍由
@@ -35,12 +37,16 @@ STP 的衰减是 `(1 - 1/tau) ** dt`，Python 的 `float.__pow__` 与 numpy 的
 """
 from __future__ import annotations
 
+import operator
 from typing import Dict, Iterable, List, Optional
 
 import numpy as np
 
 # STP 幂表长度：周期内 dt 最大为 step 数（<=10），512 足够覆盖任何正常情况。
 _TBL_MAX = 512
+
+_GET_W = operator.attrgetter("weight")
+_CALL_REC = operator.methodcaller("receptor_factor")
 
 
 class EdgeView:
@@ -182,6 +188,21 @@ class EdgeView:
         for pos in idx.tolist():
             self.conns[pos].update_fire_reference(t, firing=True)
         return int(idx.size)
+
+    # ── 权重刷新 ────────────────────────────────────────────
+
+    def refresh_weights(self) -> None:
+        """拓扑未变时只刷新 weight / rec 两列（学习期结束后调用）。
+
+        学习（hebbian / iSTDP / 微学习 / 探索强化）只改 Connection.weight，
+        不改边集合；此时结构数组（src_sorted / tgt / stepv / conns）仍然有效，
+        从对象读回两列即可（约 10ms），不必整表重建（约 100ms）。
+        """
+        conns = self.conns
+        m = len(conns)
+        # map(attrgetter/methodcaller) 走 C 层，比生成器快 ~15%
+        self.weight = np.fromiter(map(_GET_W, conns), dtype=np.float64, count=m)
+        self.rec = np.fromiter(map(_CALL_REC, conns), dtype=np.float64, count=m)
 
     # ── 瞬态重置 ────────────────────────────────────────────
 

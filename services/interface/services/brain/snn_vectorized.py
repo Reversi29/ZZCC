@@ -116,7 +116,8 @@ class SNNVectorized(SNN):
         # 需惰性构建（首次 _ensure_cache 时）。
         # ── B1 边视图（BRAIN_SNN_RUNTIME=view 时启用）──
         self._edge_view = None
-        self._view_dirty = False
+        self._view_dirty = False     # 拓扑变了（connect/disconnect/add_neuron）→ 重建
+        self._view_w_dirty = False   # 只有权重变了 → 只刷新 weight/rec 两列
         # 事件数组化：用四列 numpy 缓冲替换 heapq 元组堆（见 eventqueue.py）
         self._pending_events = EventQueue()
 
@@ -158,37 +159,60 @@ class SNNVectorized(SNN):
     def _edge_view_ready(self):
         """返回可用边视图；不满足条件返回 None（回退对象路径）。
 
-        视图只在「纯推理」下可用：任一学习开关为 True 就整体丢弃——
-        学习会改写 weight / 拓扑，而视图里的 weight/step/受体因子是快照。
+        视图在「纯推理」下使用。学习开关为 True 时不用视图（回退对象路径），
+        但**不再丢弃**它——学习只改权重、不改边集合，下次推理只需刷新
+        weight/rec 两列（~10ms），不必整表重建（~100ms）。
+        拓扑真变了（connect/disconnect/add_neuron）才置 _view_dirty 重建。
+
+        （2026-12-29 修：此前任一学习开关为 True 就 self._edge_view = None，
+        而后台迭代每 30s 会临时打开 enable_hebbian / structural_plasticity，
+        导致线上每次推理都重建视图——实测迭代后首次推理 211ms 反比 objects
+        的 188ms 慢。）
         """
         if self._runtime() != "view":
+            return None
+        if (self.enable_hebbian or self.enable_istdp
+                or self.enable_structural_plasticity
+                or self.enable_homeostatic_ratio):
+            # 学习期：权重可能被改写 → 标记脏，但保留视图（结构未变）
+            if self._edge_view is not None:
+                self._view_w_dirty = True
             return None
         if self._view_dirty:
             self._view_dirty = False
             self._edge_view = None
-        if (self.enable_hebbian or self.enable_istdp
-                or self.enable_structural_plasticity
-                or self.enable_homeostatic_ratio):
-            self._edge_view = None
-            return None
         if self._edge_view is None:
             from .edgeview import EdgeView
             import time as _t
             _t0 = _t.perf_counter()
             self._edge_view = EdgeView(self)
-            # 构建要遍历全部边（201k 条约 135ms），只在启动后首次推理发生；
+            self._view_w_dirty = False
+            # 构建要遍历全部边（201k 条约 100ms），只在启动后首次推理/拓扑变更时发生；
             # 打一条日志便于在线上确认「没有被反复重建」。
             logging.getLogger("brain.snn").info(
                 "snn: edge view built (%d edges, %.0fms)",
                 len(self._edge_view.conns), (_t.perf_counter() - _t0) * 1000.0)
+        elif self._view_w_dirty:
+            self._view_w_dirty = False
+            import time as _t
+            _t0 = _t.perf_counter()
+            self._edge_view.refresh_weights()
+            logging.getLogger("brain.snn").info(
+                "snn: edge view weights refreshed (%d edges, %.1fms)",
+                len(self._edge_view.conns), (_t.perf_counter() - _t0) * 1000.0)
         return self._edge_view
 
     def reset_stp(self):
-        """STP 瞬态重置。view 模式下由边视图的数组表承担。"""
+        """STP 瞬态重置。view 模式下由边视图的数组表承担。
+
+        2026-12-29 修：view 常驻后，对象路径（学习拍 / 回退）触达的
+        conn.st_* 也必须清——原实现在 view 存在时直接 return，
+        导致 `_stp_touched` 永远不清，学习拍的 STP 会跨周期累积。
+        惰性重置只遍历 _stp_touched（view 常驻时基本为空），开销可忽略。
+        """
         v = self._edge_view
         if v is not None and self._runtime() == "view":
             v.reset_stp()
-            return
         super().reset_stp()
 
     # 结构变更 → 视图失效（CSR 与各列都要重建）
@@ -204,6 +228,22 @@ class SNNVectorized(SNN):
         ok = super().disconnect(source, target)
         if ok:
             self._view_dirty = True
+        return ok
+
+    # 视图常驻后，非 connect/disconnect 的写入也要让视图失效：
+    #   - set_step：结构可塑的步长演化（snn.py:_structural_plasticity_update）
+    #     与 development 的时延调整 → 视图 stepv 列失效，必须重建；
+    #   - set_weight：cognitive_coder 等直接改权重 → 只刷新 weight/rec 列。
+    def set_step(self, source, target, step) -> bool:
+        ok = super().set_step(source, target, step)
+        if ok:
+            self._view_dirty = True
+        return ok
+
+    def set_weight(self, source, target, weight) -> bool:
+        ok = super().set_weight(source, target, weight)
+        if ok:
+            self._view_w_dirty = True
         return ok
 
     # ── get_outputs：预计算加速 ──────────────────────────────
