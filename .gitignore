@@ -138,3 +138,6 @@ services/interface/data/
 services/interface/_ANALYSIS_*.md
 services/interface/_analyze_*.py
 services/interface/_diag_*.py
+
+# 工作区记忆/日志（本地数据，不进库）
+.workbuddy/
