@@ -7711,10 +7711,22 @@ class SNNRegion:
         consistency_score = 0.0
         same = float(self._sig_rep_consistent_ema)
         diff = float(self._sig_rep_inconsistent_ema)
-        if self._sig_rep_consistent_n > 0 or self._sig_rep_inconsistent_n > 0:
+        _cn = int(self._sig_rep_consistent_n)
+        _dn = int(self._sig_rep_inconsistent_n)
+        if _cn > 0 and _dn > 0:
             # 同输入一致 0.5~1.0,异输入判别 0~0.5。相减:同输入高 + 异输入低
             # → 高分;同输入低(全响应)或异输入高(不判别) → 低分。
             consistency_score = max(0.0, min(1.0, same - diff))
+        elif _dn > 0:
+            # 2026-12-30 口径修正：只观测到「异输入」样本（还没出现过重复
+            # 输入）时，same 还是初始先验 0.5 而不是测量值——旧实现直接
+            # 0.5 - diff，导致全不同输入时分数恒 ≤0.5、diff 高就掉到 0
+            # （误判为不自洽）。此时只能用判别力：异输入相似度越低 →
+            # 表征越有区分 → 越自洽。
+            consistency_score = max(0.0, min(1.0, 1.0 - diff))
+        elif _cn > 0:
+            # 只有同输入样本（还没出现过异输入）：直接用可复现性
+            consistency_score = max(0.0, min(1.0, same))
         else:
             # 尚无同类型重复信号样本(生产早期),回退读旧决策日志熵保持有值
             try:
@@ -7781,6 +7793,11 @@ class SNNRegion:
                 "agreement": agree,
                 "disagreement": dis,
                 "ewc_mean": ewc_mean,
+                # 2026-12-30：self_consistent 口径诊断（same/diff 的样本数）
+                "rep_consistent_n": _cn,
+                "rep_inconsistent_n": _dn,
+                "rep_same_ema": round(same, 4),
+                "rep_diff_ema": round(diff, 4),
             },
         }
 

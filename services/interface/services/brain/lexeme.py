@@ -197,8 +197,8 @@ class LexemeKB:
         # 键必须与 SNN 决策名对齐（reason 产出 decision="chat"，非 chitchat）。
         # 同时保留概念名键（chitchat/hello）供概念向量路径使用。
         # P3 短语语块：每个意图加自然短语候选（SNN 学习选择，非硬编码模板）。
-        "chat": ["你好", "好", "在", "嗯", "你好呀"],
-        "chitchat": ["你好", "好", "在", "嗯", "你好呀", "很高兴见到你"],
+        "chat": ["你好", "好", "在", "嗯", "你好呀", "抱歉", "我回来了"],
+        "chitchat": ["你好", "好", "在", "嗯", "你好呀", "很高兴见到你", "抱歉", "我回来了"],
         "greeting": ["你好", "嗨", "你好呀"],
         "hello": ["你好"],
         # 2026-12-29：chitchat 子概念（cognitive_coder 会产出 thanks/farewell），
