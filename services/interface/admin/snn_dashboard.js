@@ -32,6 +32,7 @@ const TOPO_STEP_WORLD = 21;      // 1 step = 21 世界单位（网格行距）
 const TOPO_CELL_AREA = TOPO_CELL_W * TOPO_CELL_H;   // 462 ≈ 1.05 step²
 const TOPO_MIN_NODES_DEFAULT = 8000;   // 最小缩放下视口内目标神经元数
 const TOPO_MIN_NODES_RANGE = [1000, 10000];  // 允许范围（?minnodes= 可调）
+const TOPO_ZOOM_SPAN = 4;              // 最大缩放 = 最小缩放 × 4（随布局密度自适应）
 const TOPO_RING_MIN_PX = 48;     // 预渲染环下限（设备像素）
 
 const topoView = {
@@ -476,7 +477,19 @@ function drawTopology(graph) {
   let layoutMode = '';
   const forceOverride = new URLSearchParams(location.search).get('layout') === 'force';
   const tLayout0 = performance.now();
-  if (nodes.length > TOPO_FORCE_MAX && !forceOverride) {
+  // 2026-12-30：后端随 4 小时快照下发的预计算布局（按边步长做弹簧嵌入，
+  // 神经元距离由边决定，不再钉在网格矩阵上）。前端只读坐标、零成本；
+  // 快照缺失/布局计算失败时回退下面的网格布局。
+  const pre = (graph && Array.isArray(graph.layout)
+    && graph.layout.length === nodes.length) ? graph.layout : null;
+  if (pre) {
+    layout = {};
+    for (let i = 0; i < nodes.length; i++) {
+      layout[nodes[i].id] = { x: pre[i][0], y: pre[i][1] };
+    }
+    fromCache = false;
+    layoutMode = 'pre';
+  } else if (nodes.length > TOPO_FORCE_MAX && !forceOverride) {
     layout = layoutNodesGrid(nodes, W, H);
     fromCache = false;
     layoutMode = 'grid';
@@ -491,6 +504,24 @@ function drawTopology(graph) {
   }
   topoView.layoutMs = Math.round(performance.now() - tLayout0);
   topoView.layoutMode = layoutMode;
+  // 标定（2026-12-30）：1 步长 = step=1 边的平均世界长度；每节点占的世界面积
+  // 由后端 layout_meta.density 给出（网格布局沿用 TOPO_CELL_AREA）。
+  // 最小缩放 = sqrt(W·H / (每节点面积 · TARGET))，见 topoMinZoom。
+  let _lenSum = 0, _lenN = 0;
+  for (const e of edges) {
+    if ((e.step ?? 1) !== 1) continue;
+    const a = layout[e.source], b = layout[e.target];
+    if (!a || !b) continue;
+    _lenSum += Math.hypot(b.x - a.x, b.y - a.y);
+    _lenN++;
+  }
+  topoView.stepLen1 = _lenN ? (_lenSum / _lenN) : TOPO_STEP_WORLD;
+  const _lm = (graph && graph.layout_meta) || {};
+  topoView.densityCurve = Array.isArray(_lm.density_curve) ? _lm.density_curve : null;
+  topoView.cellAreaFallback = (_lm.density > 0) ? _lm.density : TOPO_CELL_AREA;
+  topoView.cellArea = topoCellArea();
+  topoView.nodeScale = Math.max(0.2, Math.min(1,
+    Math.sqrt(topoView.cellArea) / topoView.stepLen1));
   topoView.layout = layout;
   topoView.layoutFromCache = fromCache;
   // 调试/验证钩子：暴露只读布局快照给 CDP（验证边长∝step 用，不干扰渲染）
@@ -500,7 +531,12 @@ function drawTopology(graph) {
     layoutFromCache: topoView.layoutFromCache,
     zoom: topoView.zoom,
     minZoom: topoMinZoom(),
+    maxZoom: topoMaxZoom(),
     minNodes: topoMinNodes(),
+    densityCurve: topoView.densityCurve,
+    stepLen1: topoView.stepLen1,
+    cellArea: topoView.cellArea,
+    nodeScale: topoView.nodeScale,
     visible: topoView.visible,
     bufNodes: topoBuf.nodes,
     bufEdges: topoBuf.edges,
@@ -546,12 +582,12 @@ function drawTopology(graph) {
     // 2026-12-30：网格布局（4.4 万节点）不再鸟瞰全览——最小缩放由「视口
     // 最多显示 TARGET 个神经元」反解（见 topoMinZoom），初始视图 = 下限
     // 缩放并居中到网络中心（旧下限 0.02 会把 4.4 万节点全量绘制）。
-    topoView.zoom = Math.max(topoMinZoom(), Math.min(1.5, fitZoom * 0.95)); // 留 5% 余量
+    topoView.zoom = Math.max(topoMinZoom(), Math.min(topoMaxZoom(), fitZoom * 0.95)); // 留 5% 余量
     // ?zoom=N 调试入口：直接设定初始缩放（看节点清晰度用）
     const zp = new URLSearchParams(location.search).get('zoom');
     if (zp) {
       const z = parseFloat(zp);
-      if (z > 0) topoView.zoom = Math.min(6, Math.max(topoMinZoom(), z));
+      if (z > 0) topoView.zoom = Math.min(topoMaxZoom(), Math.max(topoMinZoom(), z));
     }
     const vw0 = W / topoView.zoom, vh0 = H / topoView.zoom;
     topoView.viewX = (minX + maxX) / 2 - vw0 / 2;
@@ -668,14 +704,19 @@ function paintTopology(ctx, x0, y0, wpx, hpx, z) {
   // 缓冲区矩形内节点集合
   const visibleNodes = [];
   const visibleIds = new Set();
+  let _outCnt = 0;
   for (const n of topoView.nodes) {
     const p = layout[n.id];
     if (!p) continue;
     if (p.x >= x0 && p.x <= x1 && p.y >= y0 && p.y <= y1) {
       visibleNodes.push(n);
       visibleIds.add(n.id);
+      if (n.neuron_type === 'output' || n.type === 'output') _outCnt++;
     }
   }
+  // 输出神经元 id 标签：可见输出神经元 > 60 个时必然互相重叠（4.4 万节点
+  // 的最小缩放下有上千个），此时不画；放大到只剩几十个时再显示。
+  const showOutputLabels = _outCnt <= 60;
 
   // 边渲染（2026-12-13 用户「边也画出来」）
   // 旧实现两个硬伤：
@@ -738,7 +779,12 @@ function paintTopology(ctx, x0, y0, wpx, hpx, z) {
     const type = n.neuron_type || n.type || 'hidden';
     const color = typeColor[type] || '#8b949e';
     // 最小半径 1px：缩放很小时也保证鸟瞰可见（节点数已被最小缩放封顶）。
-    const r = Math.max(1, (type === 'output' ? 8 : type === 'input' ? 6 : 5) * z);
+    // 节点半径：按 nodeScale 缩放，且不超过节点间距的 45%（力导向布局中心
+    // 密到间距 ~2 世界单位，不设上限的话 5·z 会把相邻节点糊在一起）
+    const _sp = Math.sqrt(topoView.cellArea || TOPO_CELL_AREA) * z;
+    const r = Math.max(1, Math.min(
+      (type === 'output' ? 8 : type === 'input' ? 6 : 5) * z * (topoView.nodeScale || 1),
+      _sp * 0.45));
 
     ctx.beginPath();
     ctx.arc(sp.x, sp.y, r, 0, Math.PI * 2);
@@ -758,11 +804,13 @@ function paintTopology(ctx, x0, y0, wpx, hpx, z) {
       ctx.stroke();
     }
 
-    if (type === 'output') {
+    if (type === 'output' && showOutputLabels) {
+      const _dpr = window.devicePixelRatio || 1;
+      const _fs = Math.max(10, Math.min(30, 11 * _dpr));
       ctx.fillStyle = '#e6edf3';
-      ctx.font = `${Math.max(10, 10 * z)}px sans-serif`;
+      ctx.font = `${_fs}px sans-serif`;
       ctx.textAlign = 'center';
-      ctx.fillText(String(n.id), sp.x, sp.y + (r + 12 * z));
+      ctx.fillText(String(n.id), sp.x, sp.y + (r + _fs + 2));
     }
   }
   return { nodes: visibleNodes.length, edges: edgeDrawn, viewEdges: edgeInView };
@@ -780,7 +828,8 @@ function renderTopology() {
 
   // 预渲染环：一圈晶格（22·z 设备像素），下限 48px 保证平移不抖。
   // 缓冲区覆盖「视口 + 四周各一环」；平移时直接贴图，位移超过环才重绘。
-  const ringPx = Math.max(TOPO_RING_MIN_PX, Math.round(TOPO_CELL_W * z));
+  const ringPx = Math.max(TOPO_RING_MIN_PX,
+    Math.round((topoView.stepLen1 || TOPO_CELL_W) * z));
   const wpx = W + 2 * ringPx, hpx = H + 2 * ringPx;
   const need = !topoBuf.valid || topoBuf.layout !== layout || topoBuf.z !== z
     || topoBuf.wpx !== wpx || topoBuf.hpx !== hpx
@@ -818,8 +867,9 @@ function renderTopology() {
 function updateTopoHud() {
   const el = document.getElementById('topo-hud');
   if (!el) return;
-  const pxPerStep = (TOPO_STEP_WORLD * topoView.zoom).toFixed(0);
-  el.textContent = `视口 ${topoView.visible}/${topoView.nodes.length} 节点 · 边 ${topoView.edgeDrawn ?? 0}/${topoView.edgeTotal ?? topoView.edges.length} · 缩放 ${(topoView.zoom * 100).toFixed(0)}%` +
+  const pxPerStep = ((topoView.stepLen1 || TOPO_STEP_WORLD) * topoView.zoom
+    / (window.devicePixelRatio || 1)).toFixed(0);
+  el.textContent = `视口 ${topoView.visible}/${topoView.nodes.length} 节点 · 边 ${topoView.edgeDrawn ?? 0}/${topoView.edgeTotal ?? topoView.edges.length} · 缩放 ${(topoView.zoom / Math.max(1e-6, topoMinZoom())).toFixed(1)}×` +
     ` · 1步长≈${pxPerStep}px` +
     (topoView.snapshotIso ? ` · 快照 ${topoView.snapshotIso.slice(5, 16).replace('T', ' ')}Z` : '') +
     ` · ${topoView.layoutMode || '?'}` +
@@ -847,19 +897,44 @@ function topoMinNodes() {
   return Math.max(TOPO_MIN_NODES_RANGE[0], Math.min(TOPO_MIN_NODES_RANGE[1], n));
 }
 
+// 每节点占的世界面积：后端 layout_meta.density_curve = [[K, 面积], ...]（离中心
+// 最近的 K 个节点的平均面积）。按当前目标神经元数查表 + 线性插值；缺曲线时
+// 退回 layout_meta.density / TOPO_CELL_AREA（网格布局 / 旧快照）。
+function topoCellArea() {
+  const curve = topoView.densityCurve;
+  const T = topoMinNodes();
+  if (curve && curve.length) {
+    if (T <= curve[0][0]) return curve[0][1];
+    for (let i = 1; i < curve.length; i++) {
+      const k0 = curve[i - 1][0], a0 = curve[i - 1][1];
+      const k1 = curve[i][0], a1 = curve[i][1];
+      if (T <= k1) return a0 + (a1 - a0) * (T - k0) / Math.max(1, k1 - k0);
+    }
+    return curve[curve.length - 1][1];
+  }
+  return topoView.cellAreaFallback || TOPO_CELL_AREA;
+}
+
 // 最小缩放（2026-12-30）：不再允许缩到「看见全部 4.4 万神经元」。
-// 视口 W×H 像素在 zoom z 下覆盖世界面积 W·H/z²，除以网格单元面积
-// （22×21=462 世界单位² ≈ 1.05 步长²）即视口内神经元数：
-//   可见数 ≈ W·H / (462 · z²)  →  令其 = TARGET 反解 z_min
-// 即「1 步长 = 21·z 设备像素」，z_min 由「视口最多 TARGET 个神经元」
-// 决定（?minnodes= 可调，范围 1000–10000）。小网络（力导向）维持 0.25。
+// 视口 W×H 设备像素在 zoom z 下覆盖世界面积 W·H/z²，除以「每节点占的面积」
+// 即视口内神经元数：可见数 ≈ W·H / (cell · z²) → 令其 = TARGET 反解 z_min。
+// cell 由后端按布局实测给出（力导向布局中心密、外围疏，所以是 K 曲线）。
+// 即「1 步长 = 21·z 设备像素」，z_min 由「视口最多 TARGET 个神经元」决定
+// （?minnodes= 可调，范围 1000–10000）。小网络（力导向）维持 0.25。
 function topoMinZoom() {
-  if (topoView.layoutMode !== 'grid') return 0.25;
+  if (topoView.layoutMode !== 'grid' && topoView.layoutMode !== 'pre') return 0.25;
   const c = document.getElementById('snn-graph');
   const W = (c && c.width) || 1400;
   const H = (c && c.height) || 500;
-  const z = Math.sqrt((W * H) / (TOPO_CELL_AREA * topoMinNodes()));
-  return Math.max(0.05, Math.min(2.0, z));
+  const cell = topoCellArea();
+  const z = Math.sqrt((W * H) / (cell * topoMinNodes()));
+  return Math.max(0.05, Math.min(40, z));
+}
+
+// 最大缩放：力导向布局的缩放尺度比网格大一个量级（1 步长 = 21·z 像素），
+// 上限跟着最小缩放走，否则滚轮上限写死 4 会把缩放范围锁死。
+function topoMaxZoom() {
+  return Math.min(80, topoMinZoom() * TOPO_ZOOM_SPAN);
 }
 
 function requestTopoRender() {
@@ -894,7 +969,7 @@ function initTopoInteraction() {
       const wx = topoView.viewX + mx / topoView.zoom;
       const wy = topoView.viewY + my / topoView.zoom;
       const factor = ev.deltaY < 0 ? 1.2 : 1 / 1.2;
-      const nz = Math.min(4, Math.max(topoMinZoom(), topoView.zoom * factor));
+      const nz = Math.min(topoMaxZoom(), Math.max(topoMinZoom(), topoView.zoom * factor));
       topoView.zoom = nz;
       topoView.viewX = wx - mx / nz;
       topoView.viewY = wy - my / nz;
@@ -922,7 +997,7 @@ function initTopoInteraction() {
           if (p.y > maxY) maxY = p.y;
         }
         const fitZoom = Math.min(W / (maxX - minX + 80), H / (maxY - minY + 80));
-        topoView.zoom = Math.max(topoMinZoom(), Math.min(1.5, fitZoom * 0.95));
+        topoView.zoom = Math.max(topoMinZoom(), Math.min(topoMaxZoom(), fitZoom * 0.95));
         // 居中到网络中心（不再贴左上角：网格布局最小缩放只覆盖局部）
         const vw = W / topoView.zoom, vh = H / topoView.zoom;
         topoView.viewX = (minX + maxX) / 2 - vw / 2;

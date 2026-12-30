@@ -8301,6 +8301,17 @@ class SNNRegion:
         try:
             with _GRAPH_LOCK:
                 payload = dict(self.connection_graph(compact=compact))
+            # 2026-12-30：拓扑布局按「边的步长（step）决定距离」离线算（弹簧嵌入，
+            # 见 graph_layout.py），随快照一起下发——4.4 万节点前端算不动力导向，
+            # 之前只能退回网格矩阵（神经元被钉死在格点上）。布局在 _GRAPH_LOCK 之外算。
+            if payload.get("nodes"):
+                try:
+                    from services.brain.graph_layout import compute_layout
+                    _lay = compute_layout(payload["nodes"], payload.get("edges") or [])
+                    payload["layout"] = _lay["coords"]
+                    payload["layout_meta"] = _lay["meta"]
+                except Exception as _le:
+                    logger.warning("snn: graph layout failed: %s", str(_le))
             payload["ok"] = True
             payload["snapshot_ts"] = time.time()
             payload["snapshot_iso"] = time.strftime(
@@ -8318,9 +8329,11 @@ class SNNRegion:
                 "nodes": len(payload.get("nodes", [])),
                 "edges": len(payload.get("edges", [])),
                 "snapshot_ts": payload["snapshot_ts"],
+                "layout_ms": (payload.get("layout_meta") or {}).get("layout_ms"),
             }
-            logger.info("snn: graph snapshot written (%s nodes / %s edges, %s bytes)",
-                        meta["nodes"], meta["edges"], meta["bytes"])
+            logger.info("snn: graph snapshot written (%s nodes / %s edges, %s bytes, layout %sms)",
+                        meta["nodes"], meta["edges"], meta["bytes"],
+                        meta.get("layout_ms"))
             return meta
         except Exception as e:
             logger.warning("snn: graph snapshot failed: %s", str(e))
@@ -8372,6 +8385,10 @@ class SNNRegion:
                 info["edges"] = len(d.get("edges", []))
                 info["snapshot_ts"] = d.get("snapshot_ts")
                 info["snapshot_iso"] = d.get("snapshot_iso")
+                _lm = d.get("layout_meta") or {}
+                info["layout"] = bool(d.get("layout"))
+                info["layout_version"] = _lm.get("version")
+                info["layout_ms"] = _lm.get("layout_ms")
             except Exception:
                 pass
         return info
