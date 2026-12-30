@@ -68,7 +68,29 @@ const topoBuf = {
   wpx: 0, hpx: 0,   // 缓冲区尺寸（设备像素）
   layout: null,     // 布局引用（换了布局必须重绘）
   valid: false,
+  outCnt: 0,        // 缓冲区内输出神经元数（决定是否画 id 标签）
+  reanchors: 0,     // 增量重定位次数（自动巡视/拖拽时）
+  fullMs: 0,        // 最近一次整幅重绘耗时
+  bandMs: 0,        // 最近一次增量带区重绘耗时（累计）
+  bandPx: 0,        // 最近一次增量带区宽度（像素）
 };
+
+// 自动视窗（自动巡视，2026-12-30）
+// 视口沿一条平滑闭合曲线（Lissajous，周期 ~4 分钟）缓慢漂移，覆盖整个布局
+// 范围；预渲染环让每帧只是 drawImage 贴图，视口贴近缓冲边缘时只增量重画
+// 一条带区（见 renderTopology）。用户拖拽/滚轮立即暂停，空闲 5s 后继续。
+const topoAuto = {
+  on: false,
+  pausedUntil: 0,   // 交互后暂停到此时刻（performance.now 毫秒）
+  t0: 0,            // 相位起点
+  phx: 0, phy: 0,   // 相位偏移（对齐当前视口，见 resetAutoPhase）
+  resumePending: false,
+  lastT: 0,
+  frames: 0,
+  active: false,
+};
+const AUTO_SPEED = 26;        // 世界单位/秒（z=8.2 时 ≈214 设备像素/秒）
+const AUTO_RESUME_MS = 5000;  // 交互后暂停多久再继续
 
 // 神经元彩色阵列（横向，配原生滚动条当扩展拖拽条）
 const stripState = {
@@ -314,6 +336,7 @@ function drawSnn(container, status, graph, decisions) {
       <div class="snn-canvas-wrap">
         <div class="topo-toolbar">
           <span class="topo-hud" id="topo-hud">…</span>
+          <button class="topo-reset" id="topo-auto" title="视口沿平滑曲线缓慢巡视整个布局；拖拽/滚轮时暂停，空闲 5s 后继续">自动巡视</button>
           <button class="topo-reset" id="topo-reset">重置视图</button>
         </div>
         <canvas id="snn-graph" width="1400" height="500"></canvas>
@@ -601,6 +624,32 @@ function drawTopology(graph) {
   renderTopology();
   renderNeuronStrip();
   initTopoInteraction();
+  // ?autoview=1 深链/调试入口：进入即开启自动巡视
+  const _av = new URLSearchParams(location.search).get('autoview');
+  if (_av === '1' || _av === 'true') {
+    setTopoAuto(true);
+  } else {
+    const btn = document.getElementById('topo-auto');
+    if (btn) {
+      btn.classList.toggle('active', topoAuto.on);
+      btn.textContent = topoAuto.on ? '自动巡视：开' : '自动巡视';
+    }
+  }
+  // 调试/验证钩子：自动视窗 + 增量重绘状态（CDP 用）
+  window.__topoAuto = () => ({
+    on: topoAuto.on,
+    paused: performance.now() < topoAuto.pausedUntil,
+    active: topoAuto.active,
+    frames: topoAuto.frames,
+    viewX: topoView.viewX,
+    viewY: topoView.viewY,
+    zoom: topoView.zoom,
+    reanchors: topoBuf.reanchors,
+    fullMs: topoBuf.fullMs,
+    bandMs: topoBuf.bandMs,
+    bandPx: topoBuf.bandPx,
+    visible: topoView.visible,
+  });
 }
 
 // 神经元彩色阵列（横向）
@@ -692,31 +741,82 @@ function clampTopoView() {
   }
 }
 
+// 节点绘制半径（设备像素）：按 nodeScale 缩放，且不超过节点间距的 45%
+// （力导向布局中心密到间距 ~2 世界单位，不设上限会把相邻节点糊在一起）。
+function nodeRadius(type, z) {
+  const _sp = Math.sqrt(topoView.cellArea || TOPO_CELL_AREA) * z;
+  return Math.max(1, Math.min(
+    (type === 'output' ? 8 : type === 'input' ? 6 : 5) * z * (topoView.nodeScale || 1),
+    _sp * 0.45));
+}
+
 // 预渲染：把世界矩形 [x0, x0+wpx/z] × [y0, y0+hpx/z] 画进离屏画布。
 // 调用方保证画的是「视口 + 一圈晶格」（环），返回矩形内节点/边计数。
-function paintTopology(ctx, x0, y0, wpx, hpx, z) {
+// rect（可选，缓冲像素坐标 {x0,y0,x1,y1}）：只重画该矩形（增量带区）。
+//   · 整个绘制裁剪在带区内：跨带区的长边（最长 6 步 ≈ 1000px）整条重画时，
+//     落在旧区域的那截会被再叠一遍（alpha<1 叠加变亮），裁剪后带区外像素
+//     一律不动，增量缓冲与「同原点整幅重绘」逐像素一致；
+//   · 背景只填带区；节点按「圆（含白圈/标签）与带区是否相交」选——圆心在
+//     带区外但伸进带区的节点也要重画，否则会被带区背景擦掉一半；
+//   · 边按「包围盒与带区相交」选，整条画（裁剪保证只影响带区内）。
+function paintTopology(ctx, x0, y0, wpx, hpx, z, rect) {
   const layout = topoView.layout;
+  const rx0 = rect ? rect.x0 : 0, ry0 = rect ? rect.y0 : 0;
+  const rx1 = rect ? rect.x1 : wpx, ry1 = rect ? rect.y1 : hpx;
+  if (rect) {
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(rx0, ry0, rx1 - rx0, ry1 - ry0);
+    ctx.clip();
+  }
   ctx.fillStyle = '#0d1117';
-  ctx.fillRect(0, 0, wpx, hpx);
+  ctx.fillRect(rx0, ry0, rx1 - rx0, ry1 - ry0);
   const x1 = x0 + wpx / z, y1 = y0 + hpx / z;
+  // 本次要画的区域（世界坐标）：整幅时 = 缓冲区；带区时 = 带区
+  const bx0 = x0 + rx0 / z, by0 = y0 + ry0 / z;
+  const bx1 = x0 + rx1 / z, by1 = y0 + ry1 / z;
   const toScreen = (p) => ({ x: (p.x - x0) * z, y: (p.y - y0) * z });
 
-  // 缓冲区矩形内节点集合
+  // 区域内的节点
   const visibleNodes = [];
   const visibleIds = new Set();
   let _outCnt = 0;
-  for (const n of topoView.nodes) {
-    const p = layout[n.id];
-    if (!p) continue;
-    if (p.x >= x0 && p.x <= x1 && p.y >= y0 && p.y <= y1) {
-      visibleNodes.push(n);
-      visibleIds.add(n.id);
-      if (n.neuron_type === 'output' || n.type === 'output') _outCnt++;
-    }
-  }
   // 输出神经元 id 标签：可见输出神经元 > 60 个时必然互相重叠（4.4 万节点
   // 的最小缩放下有上千个），此时不画；放大到只剩几十个时再显示。
-  const showOutputLabels = _outCnt <= 60;
+  // 带区重绘时按「整幅缓冲区的输出数」判断（topoBuf.outCnt），与整幅一致。
+  let showOutputLabels = (rect ? (topoBuf.outCnt || 0) : 0) <= 60;
+  if (!rect) {
+    for (const n of topoView.nodes) {
+      const p = layout[n.id];
+      if (!p) continue;
+      if (p.x >= bx0 && p.x <= bx1 && p.y >= by0 && p.y <= by1) {
+        visibleNodes.push(n);
+        visibleIds.add(n.id);
+        if (n.neuron_type === 'output' || n.type === 'output') _outCnt++;
+      }
+    }
+  } else {
+    for (const n of topoView.nodes) {
+      const p = layout[n.id];
+      if (!p) continue;
+      const type = n.neuron_type || n.type || 'hidden';
+      const inBand = p.x >= bx0 && p.x <= bx1 && p.y >= by0 && p.y <= by1;
+      if (!inBand) {
+        // 半径 + 白圈(r·1.35+1) + 描边 + 可选标签的余量
+        const rr = nodeRadius(type, z) * 1.4 + (showOutputLabels ? 44 : 4);
+        if (p.x + rr / z < bx0 || p.x - rr / z > bx1 ||
+            p.y + rr / z < by0 || p.y - rr / z > by1) continue;
+      }
+      visibleNodes.push(n);
+      if (inBand) {
+        visibleIds.add(n.id);
+        if (type === 'output') _outCnt++;
+      }
+    }
+  }
+  if (!rect) {
+    showOutputLabels = _outCnt <= 60;
+  }
 
   // 边渲染（2026-12-13 用户「边也画出来」）
   // 旧实现两个硬伤：
@@ -729,11 +829,21 @@ function paintTopology(ctx, x0, y0, wpx, hpx, z) {
   const _cv = document.getElementById('snn-graph');
   const _vx1 = vx0 + (_cv ? _cv.width : wpx) / z;
   const _vy1 = vy0 + (_cv ? _cv.height : hpx) / z;
+  // 边选中规则（整幅与带区统一）：包围盒与「本次绘制区域」相交即画（线宽余量
+  // 3px）。不能用「两端都在缓冲区内」——那样贴着缓冲区边界的边在整幅重绘里
+  // 被跳过，而增量缓冲里它还留着平移前画好的那截，增量与整幅就对不上。
+  const _em = 3 / z;
   for (const e of topoView.edges) {
     const a = layout[e.source];
     const b = layout[e.target];
     if (!a || !b) continue;
-    if (!visibleIds.has(e.source) || !visibleIds.has(e.target)) continue;
+    if (Math.max(a.x, b.x) < x0 - _em || Math.min(a.x, b.x) > x1 + _em ||
+        Math.max(a.y, b.y) < y0 - _em || Math.min(a.y, b.y) > y1 + _em) continue;
+    if (rect) {
+      // 带区重绘：包围盒与带区相交才重画（整条画，裁剪保证只影响带区内）
+      if (Math.max(a.x, b.x) < bx0 - _em || Math.min(a.x, b.x) > bx1 + _em ||
+          Math.max(a.y, b.y) < by0 - _em || Math.min(a.y, b.y) > by1 + _em) continue;
+    }
     const pa = toScreen(a), pb = toScreen(b);
     const w = e.weight || 0;
     const step = e.step ?? e.delay ?? 1;
@@ -783,12 +893,7 @@ function paintTopology(ctx, x0, y0, wpx, hpx, z) {
     const type = n.neuron_type || n.type || 'hidden';
     const color = typeColor[type] || '#8b949e';
     // 最小半径 1px：缩放很小时也保证鸟瞰可见（节点数已被最小缩放封顶）。
-    // 节点半径：按 nodeScale 缩放，且不超过节点间距的 45%（力导向布局中心
-    // 密到间距 ~2 世界单位，不设上限的话 5·z 会把相邻节点糊在一起）
-    const _sp = Math.sqrt(topoView.cellArea || TOPO_CELL_AREA) * z;
-    const r = Math.max(1, Math.min(
-      (type === 'output' ? 8 : type === 'input' ? 6 : 5) * z * (topoView.nodeScale || 1),
-      _sp * 0.45));
+    const r = nodeRadius(type, z);
 
     ctx.beginPath();
     ctx.arc(sp.x, sp.y, r, 0, Math.PI * 2);
@@ -820,7 +925,8 @@ function paintTopology(ctx, x0, y0, wpx, hpx, z) {
       ctx.fillText(String(n.id), sp.x, sp.y + (r + _fs + 2));
     }
   }
-  return { nodes: visibleNodes.length, edges: edgeDrawn, viewEdges: edgeInView };
+  if (rect) ctx.restore();
+  return { nodes: visibleNodes.length, edges: edgeDrawn, viewEdges: edgeInView, outCnt: _outCnt };
 }
 
 function renderTopology() {
@@ -838,11 +944,9 @@ function renderTopology() {
   const ringPx = Math.max(TOPO_RING_MIN_PX,
     Math.round((topoView.stepLen1 || TOPO_CELL_W) * z));
   const wpx = W + 2 * ringPx, hpx = H + 2 * ringPx;
-  const need = !topoBuf.valid || topoBuf.layout !== layout || topoBuf.z !== z
-    || topoBuf.wpx !== wpx || topoBuf.hpx !== hpx
-    || topoView.viewX < topoBuf.x0 || topoView.viewX + vw > topoBuf.x0 + wpx / z
-    || topoView.viewY < topoBuf.y0 || topoView.viewY + vh > topoBuf.y0 + hpx / z;
-  if (need) {
+  const full = !topoBuf.valid || topoBuf.layout !== layout || topoBuf.z !== z
+    || topoBuf.wpx !== wpx || topoBuf.hpx !== hpx;
+  if (full) {
     if (!topoBuf.canvas) {
       topoBuf.canvas = document.createElement('canvas');
       topoBuf.ctx = topoBuf.canvas.getContext('2d');
@@ -852,17 +956,62 @@ function renderTopology() {
     topoBuf.x0 = topoView.viewX - ringPx / z;
     topoBuf.y0 = topoView.viewY - ringPx / z;
     topoBuf.z = z; topoBuf.wpx = wpx; topoBuf.hpx = hpx; topoBuf.layout = layout;
+    const _t0 = performance.now();
     const stats = paintTopology(topoBuf.ctx, topoBuf.x0, topoBuf.y0, wpx, hpx, z);
+    topoBuf.fullMs = Math.round(performance.now() - _t0);
     topoBuf.nodes = stats.nodes;
     topoBuf.edges = stats.edges;
+    topoBuf.outCnt = stats.outCnt;
     topoView.edgeDrawn = stats.viewEdges;
     topoBuf.valid = true;
+  } else {
+    // 增量平移（2026-12-30 自动视窗）：整幅重绘 4.4 万节点/17 万边要 ~430ms，
+    // 视口每挪过预渲染环就卡一下，自动巡视根本跑不顺。改为：视口仍在缓冲区
+    // 内就直接贴图；贴到边缘时把旧像素整体平移复用，只重画新露出的带区
+    // （48px 宽 ≈ 10ms）。带区总是「新」世界区域——带内的边整条画（含落在
+    // 旧区域的尾部）不会重复叠加：那时它的另一端点还在缓冲区外、之前没画过。
+    let dx = Math.round((topoView.viewX - topoBuf.x0) * z);
+    let dy = Math.round((topoView.viewY - topoBuf.y0) * z);
+    const MARGIN = 16, SHIFT = 48;
+    let sx = 0, sy = 0;
+    if (dx < MARGIN) sx = dx - (MARGIN + SHIFT);
+    else if (dx + W > wpx - MARGIN) sx = dx - (wpx - W - MARGIN - SHIFT);
+    if (dy < MARGIN) sy = dy - (MARGIN + SHIFT);
+    else if (dy + H > hpx - MARGIN) sy = dy - (hpx - H - MARGIN - SHIFT);
+    if (Math.abs(sx) >= wpx || Math.abs(sy) >= hpx) {
+      topoBuf.valid = false;      // 跳太远（快速拖拽）→ 整幅重绘
+      return renderTopology();
+    }
+    if (sx || sy) {
+      topoBuf.ctx.drawImage(topoBuf.canvas, -sx, -sy);
+      topoBuf.x0 += sx / z;
+      topoBuf.y0 += sy / z;
+      dx -= sx; dy -= sy;
+      const bands = [];
+      if (sx > 0) bands.push({ x0: wpx - sx, y0: 0, x1: wpx, y1: hpx });
+      else if (sx < 0) bands.push({ x0: 0, y0: 0, x1: -sx, y1: hpx });
+      const xa = sx > 0 ? 0 : -sx, xb = sx > 0 ? wpx - sx : wpx;
+      if (sy > 0) bands.push({ x0: xa, y0: hpx - sy, x1: xb, y1: hpx });
+      else if (sy < 0) bands.push({ x0: xa, y0: 0, x1: xb, y1: -sy });
+      const _t0 = performance.now();
+      for (const b of bands) {
+        const st = paintTopology(topoBuf.ctx, topoBuf.x0, topoBuf.y0, wpx, hpx, z, b);
+        topoBuf.nodes += st.nodes;
+        topoBuf.edges += st.edges;
+        // outCnt 取最大值而非累加：它只用来判断「要不要画输出 id 标签」（≤60），
+        // 累加会随巡视次数单调变大，放大到几十个输出时标签反而不显示了。
+        if (st.outCnt > (topoBuf.outCnt || 0)) topoBuf.outCnt = st.outCnt;
+      }
+      topoBuf.bandMs = Math.round(performance.now() - _t0);
+      topoBuf.bandPx = Math.abs(sx) + Math.abs(sy);
+      topoBuf.reanchors++;
+    }
   }
   // 贴到主画布（整数像素偏移，避免插值模糊）
-  const sx = Math.round((topoView.viewX - topoBuf.x0) * z);
-  const sy = Math.round((topoView.viewY - topoBuf.y0) * z);
+  const sx2 = Math.round((topoView.viewX - topoBuf.x0) * z);
+  const sy2 = Math.round((topoView.viewY - topoBuf.y0) * z);
   ctx.clearRect(0, 0, W, H);
-  ctx.drawImage(topoBuf.canvas, sx, sy, W, H, 0, 0, W, H);
+  ctx.drawImage(topoBuf.canvas, sx2, sy2, W, H, 0, 0, W, H);
 
   topoView.visible = countNodesInRect(topoView.viewX, topoView.viewY,
     topoView.viewX + vw, topoView.viewY + vh);
@@ -880,7 +1029,111 @@ function updateTopoHud() {
     ` · 1步长≈${pxPerStep}px` +
     (topoView.snapshotIso ? ` · 快照 ${topoView.snapshotIso.slice(5, 16).replace('T', ' ')}Z` : '') +
     ` · ${topoView.layoutMode || '?'}` +
-    (topoView.layoutMs ? `（${topoView.layoutMs}ms）` : '');
+    (topoView.layoutMs ? `（${topoView.layoutMs}ms）` : '') +
+    (topoAuto.on ? (performance.now() < topoAuto.pausedUntil
+      ? ' · 自动巡视（已暂停，拖拽/滚轮后空闲 5s 继续）' : ' · 自动巡视中') : '');
+}
+
+// ── 自动视窗：巡视路径（2026-12-30）──────────────────────────
+// 视口中心沿 Lissajous 闭合曲线缓慢漂移：
+//   x = cx + Ax·sin(ωx·t)，y = cy + Ay·sin(ωy·t + 1.1)
+// Ax/Ay = 布局半宽/半高 − 半个视口（保证视口不出布局范围）× 0.92；
+// ωx/ωy = AUTO_SPEED / Ax(Ay) → 两轴最大线速度都 ≈ AUTO_SPEED 世界单位/秒，
+// 两轴周期不同（≈4 分钟）→ 路径不重复、不走直线。
+function autoGeometry() {
+  const c = document.getElementById('snn-graph');
+  const z = topoView.zoom || 1;
+  const vw = ((c && c.width) || 1400) / z;
+  const vh = ((c && c.height) || 500) / z;
+  const cx = (topoView.worldMinX + topoView.worldMaxX) / 2;
+  const cy = (topoView.worldMinY + topoView.worldMaxY) / 2;
+  const ax = Math.max(0, (topoView.worldMaxX - topoView.worldMinX) / 2 - vw / 2) * 0.92;
+  const ay = Math.max(0, (topoView.worldMaxY - topoView.worldMinY) / 2 - vh / 2) * 0.92;
+  return {
+    cx, cy, ax, ay, vw, vh,
+    wx: ax > 1 ? AUTO_SPEED / ax : 0,
+    wy: ay > 1 ? AUTO_SPEED / ay : 0,
+  };
+}
+
+// 相位对齐：让巡视曲线在 t=0 时正好经过当前视口中心（开启/暂停恢复时
+// 从当前视野自然起步，不跳、不快速「飞回」曲线）。
+function resetAutoPhase() {
+  const g = autoGeometry();
+  const ux = g.ax > 1 ? Math.max(-1, Math.min(1,
+    (topoView.viewX + g.vw / 2 - g.cx) / g.ax)) : 0;
+  const uy = g.ay > 1 ? Math.max(-1, Math.min(1,
+    (topoView.viewY + g.vh / 2 - g.cy) / g.ay)) : 0;
+  topoAuto.phx = Math.asin(ux);
+  topoAuto.phy = Math.asin(uy) - 1.1;   // 抵消 y 轴的 +1.1 相位偏移
+  topoAuto.t0 = performance.now();
+}
+
+function autoTargetCenter(now) {
+  const t = Math.max(0, (now - topoAuto.t0) / 1000);
+  const g = autoGeometry();
+  return {
+    x: g.cx + g.ax * Math.sin(g.wx * t + (topoAuto.phx || 0)),
+    y: g.cy + g.ay * Math.sin(g.wy * t + 1.1 + (topoAuto.phy || 0)),
+  };
+}
+
+function autoTick(now) {
+  if (!topoAuto.on) { topoAuto.active = false; return; }
+  const canvas = document.getElementById('snn-graph');
+  if (!canvas || !topoView.layout || !canvas.isConnected) {
+    topoAuto.active = false;       // 页面切走/重渲染 → 停止循环
+    return;
+  }
+  topoAuto.active = true;
+  const dt = Math.min(0.1, Math.max(0, (now - (topoAuto.lastT || now)) / 1000));
+  topoAuto.lastT = now;
+  if (now < topoAuto.pausedUntil || document.hidden) {
+    topoAuto.resumePending = true;
+    requestAnimationFrame(autoTick);
+    return;
+  }
+  if (topoAuto.resumePending) {
+    // 暂停结束：从用户留下的位置重新对齐相位，接着巡视
+    topoAuto.resumePending = false;
+    resetAutoPhase();
+  }
+  const tgt = autoTargetCenter(now);
+  const z = topoView.zoom || 1;
+  const vw = canvas.width / z, vh = canvas.height / z;
+  // 指数平滑（时间常数 0.6s）追目标 + 限速（≤3×AUTO_SPEED）：平滑跟随曲线，
+  // 稳态滞后 ≈ 速度×0.6s（约 16 世界单位）。
+  const k = 1 - Math.exp(-dt / 0.6);
+  const ccx = topoView.viewX + vw / 2, ccy = topoView.viewY + vh / 2;
+  let mx = (tgt.x - ccx) * k, my = (tgt.y - ccy) * k;
+  const maxStep = AUTO_SPEED * 3 * dt;
+  const mlen = Math.hypot(mx, my);
+  if (mlen > maxStep) { mx *= maxStep / mlen; my *= maxStep / mlen; }
+  if (mlen > 1e-4) {
+    topoView.viewX = ccx + mx - vw / 2;
+    topoView.viewY = ccy + my - vh / 2;
+    clampTopoView();
+    requestTopoRender();
+  }
+  topoAuto.frames++;
+  requestAnimationFrame(autoTick);
+}
+
+function setTopoAuto(on) {
+  topoAuto.on = !!on;
+  if (topoAuto.on) {
+    topoAuto.lastT = 0;
+    topoAuto.pausedUntil = 0;
+    topoAuto.resumePending = false;
+    resetAutoPhase();
+    if (!topoAuto.active) requestAnimationFrame(autoTick);
+  }
+  const btn = document.getElementById('topo-auto');
+  if (btn) {
+    btn.classList.toggle('active', topoAuto.on);
+    btn.textContent = topoAuto.on ? '自动巡视：开' : '自动巡视';
+  }
+  requestTopoRender();
 }
 
 // 拓扑交互：拖拽平移 + 滚轮缩放
@@ -964,9 +1217,14 @@ function initTopoInteraction() {
       topoView.lastX = ev.clientX;
       topoView.lastY = ev.clientY;
       canvas.style.cursor = 'grabbing';
+      // 自动巡视：用户接管 → 暂停，空闲 5s 后继续
+      topoAuto.pausedUntil = performance.now() + AUTO_RESUME_MS;
+      requestTopoRender();
     });
     canvas.addEventListener('wheel', (ev) => {
       ev.preventDefault();
+      topoAuto.pausedUntil = performance.now() + AUTO_RESUME_MS;
+      requestTopoRender();
       const rect = canvas.getBoundingClientRect();
       const scale = canvas.width / (rect.width || canvas.width);
       // 鼠标屏幕坐标 → 缓冲区坐标（画布缓冲区与显示尺寸可能不一致）
@@ -985,6 +1243,11 @@ function initTopoInteraction() {
     }, { passive: false });
     canvas.style.cursor = 'grab';
 
+    // 自动巡视开关
+    const autoBtn = document.getElementById('topo-auto');
+    if (autoBtn) {
+      autoBtn.addEventListener('click', () => setTopoAuto(!topoAuto.on));
+    }
     // 重置视图按钮
     const reset = document.getElementById('topo-reset');
     if (reset) {
@@ -1019,6 +1282,7 @@ function initTopoInteraction() {
     topoWindowBound = true;
     window.addEventListener('mousemove', (ev) => {
       if (!topoView.dragging) return;
+      topoAuto.pausedUntil = performance.now() + AUTO_RESUME_MS;
       const c = document.getElementById('snn-graph');
       if (!c) return;
       const rect = c.getBoundingClientRect();

@@ -370,6 +370,11 @@ canvas#snn-graph { display: block; width: 100%; height: 500px; max-width: 100%; 
   transition: background 0.15s;
 }
 .topo-reset:hover { background: rgba(88, 166, 255, 0.1); }
+.topo-reset.active {
+  background: rgba(88, 166, 255, 0.18);
+  border-color: var(--accent);
+  color: var(--text);
+}
 
 /* ── 神经元彩色阵列（横向滚动） ── */
 /* min-width:0 关键：grid/flex 项默认 min-width:auto（不收缩到内容宽度以下），
