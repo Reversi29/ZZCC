@@ -1546,6 +1546,39 @@ async def snn_orphan_pool_recruit(request: dict):
         bool(request.get("dry_run", False)))
 
 
+@router.get("/snn/tools")
+async def snn_tools_status():
+    """工具通道状态（2026-12-30）：运行时队列/计数/老师/账本 + 探针统计。
+
+    SNN 不确定（u >= BRAIN_TOOL_MIN_U）时会把候选字放进后台队列，
+    由 worker 走 查字典 → 问老师 → 蒸馏；这里能看到队列与最近结果。
+    """
+    try:
+        return {"ok": True, "data": await asyncio.to_thread(
+            snn_mod.snn_region.tool_status)}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+@router.post("/snn/tools/explore")
+async def snn_tools_explore(request: dict):
+    """手动把一个字放进探索队列（调试/验证用）。
+
+    body: {"char": "江"}
+    队列里的字由后台 worker 串行处理（查字典 cost=0 → 账本 → 问老师 cost=1
+    → 交叉验证 → 蒸馏）；结果轮询 GET /snn/tools 的 recent 字段。
+    """
+    try:
+        ch = str((request or {}).get("char") or "").strip()
+        if len(ch) != 1:
+            return {"ok": False, "error": "char must be a single character"}
+        # 运行时懒建（字典库加载）放工作线程；入队要在事件循环线程（起 worker）
+        await asyncio.to_thread(snn_mod.snn_region._ensure_tool_runtime)
+        return snn_mod.snn_region.submit_tool_explore(ch)
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
 @router.post("/snn/train")
 async def snn_train(request: dict):
     """手动训练 SNN（注入信号模式并学习）。

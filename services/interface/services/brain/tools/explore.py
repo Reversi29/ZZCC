@@ -27,6 +27,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from typing import Any, Callable, Dict, Iterable, List, Optional, Union
@@ -195,8 +196,11 @@ class ExploreLoop:
         self.ledger.record_answer(q["key"], obs.get("answer"),
                                   raw=str(obs.get("raw") or ""), ok=True, now=now_ts)
         try:
-            dres = self.teacher.distill(self.region, q, obs,
-                                        epochs=self.epochs, ledger=self.ledger)
+            # 2026-12-30：蒸馏是同步图写（train_from_* 持图锁，单次 1~2.7s）。
+            # 放进工作线程，避免在事件循环线程里堵住 SSE/HTTP（线上运行路径）。
+            dres = await asyncio.to_thread(
+                self.teacher.distill, self.region, q, obs,
+                epochs=self.epochs, ledger=self.ledger)
         except Exception as e:      # 蒸馏失败不能打断主流程
             logger.warning("explore: distill failed: %s", e)
             dres = {"ok": False, "reason": f"distill_error: {e}"}
@@ -231,8 +235,9 @@ class ExploreLoop:
             obs = {"ok": True, "question": q, "answer": ans,
                    "raw": str(e.get("raw") or ""), "review": True}
             try:
-                dres = self.teacher.distill(self.region, q, obs,
-                                            epochs=self.epochs, ledger=self.ledger)
+                dres = await asyncio.to_thread(
+                    self.teacher.distill, self.region, q, obs,
+                    epochs=self.epochs, ledger=self.ledger)
             except Exception as ex:
                 logger.warning("explore: review distill failed: %s", ex)
                 continue

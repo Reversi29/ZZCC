@@ -185,7 +185,8 @@ async def lifespan(app: FastAPI):
     # routers.chat 加进来（2026-12-29）：chat.py 的 logger 是 logging.getLogger(__name__)
     # = "routers.chat"，不在名单里就走 root WARNING，`chat llm_teach`（教师蒸馏是否
     # 真的触发）这类 INFO 全被吞掉——排查时会误以为教师没跑。该模块只有这 1 条 INFO。
-    for _name in ("brain", "brain.reasoning", "brain.web_search", "brain.semantic", "brain.coordinator", "routers.chat"):
+    for _name in ("brain", "brain.reasoning", "brain.web_search", "brain.semantic", "brain.coordinator",
+                  "routers.chat", "brain.tools.runtime"):
         _lg = _logging.getLogger(_name)
         _lg.setLevel(_logging.INFO)
         _lg.propagate = False

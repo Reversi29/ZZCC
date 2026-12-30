@@ -894,6 +894,9 @@ class SNNRegion:
             logger.warning("snn: orphan ledger init failed: %s", _e_ol)
         self._recruit_last_ts = 0.0
         self._hidden_reach_cache = (0.0, None)
+        # 2026-12-30：工具层接入运行路径（不确定 → 查字典 → 问老师 → 蒸馏）。
+        # 懒建（首次需要时由 _ensure_tool_runtime 组装）；None = 尚未初始化。
+        self._tool_runtime = None
         # v2 修复：加载现有网络时，把动态区(40-199)已有神经元同步到
         # _proliferated_ids，避免重载后 dev_neurons 只计新增增殖（丢失已形成骨架）。
         # v3（双向闭环）：扩展区(240+)也应回填——否则重启后 used_count=160
@@ -915,6 +918,10 @@ class SNNRegion:
         self._stats = {
             "reason_calls": 0,
             "reason_hits": 0,
+            # 2026-12-30：工具通道计数（探针调用 / 入队次数 / 最近一次入队）
+            "tool_probe_calls": 0,
+            "tool_explore_submitted": 0,
+            "tool_explore_last": None,
             "total_fires": 0,
             "last_decision": "",
             "last_confidence": 0.0,
@@ -3145,6 +3152,12 @@ class SNNRegion:
             # 不确定度探针（services/brain/uncertainty.py）读它决定要不要调工具；
             # 只读外露，不改任何决策逻辑。
             self._last_lexeme_comp = _comp
+            # 2026-12-30：工具通道钩子——语块竞争结果已出 → 探针判「不确定」就入队
+            # （只入队，微秒级；查字典/问老师/蒸馏在后台 worker 里跑）。
+            try:
+                self._maybe_tool_explore(signal)
+            except Exception as _e_tl:
+                logger.debug("snn: tool explore hook failed: %s", _e_tl)
             fired = [a for _, a in fired_scored]
             _gate_rejected_reason = None
             # 竞争闸门（2026-12-29）：SNN 自己诉说必须过阈值——
@@ -5310,6 +5323,10 @@ class SNNRegion:
 
         start = time.time()
         self._stats["reason_calls"] += 1
+        # 2026-12-30：每轮 chat 推理先清空语块竞争记录，避免不确定度探针读到
+        # 上一轮残留（本轮没说话 = 完全不确定，不该沿用上次的「确定」）。
+        if (signal.type or "").lower() == "chat":
+            self._last_lexeme_comp = None
 
         try:
             # 文本业务语义拦截（用户 2026-12-08）：SNN 尚无文字概念表征，
@@ -5746,6 +5763,11 @@ class SNNRegion:
                     result is not None,
                     round(float(getattr(result, "confidence", 0.0) or 0.0), 3)
                     if result is not None else 0.0)
+                # 2026-12-30：完全没读出（连语块都没挂上）= 最该查工具的情形
+                try:
+                    self._maybe_tool_explore(signal)
+                except Exception as _e_tl:
+                    logger.debug("snn: tool explore hook failed: %s", _e_tl)
 
             # 未产生有效结果——区分“能力边界”与“真故障”（开放集识别）
             # 1) 声明式死区（先验类型 + 缺关键特征）：SNN 显式声明不负责，
@@ -7711,6 +7733,116 @@ class SNNRegion:
             logger.info("snn: orphan recruit on no-output (src=%s dst=%s)", src, dst)
         else:
             logger.debug("snn: orphan recruit skipped: %s", res.get("error"))
+
+    # ── 工具层接入（2026-12-30）：不确定 → 查字典 → 问老师 → 蒸馏 ──
+    def _ensure_tool_runtime(self):
+        """懒建工具通道运行时（首次需要时组装；构建失败不影响推理）。"""
+        if self._tool_runtime is not None:
+            return self._tool_runtime
+        try:
+            from services.brain.tools.runtime import build_runtime, runtime_enabled
+            if not runtime_enabled():
+                return None
+            self._tool_runtime = build_runtime(self)
+        except Exception as e:
+            logger.warning("snn: tool runtime init failed: %s", e)
+            self._tool_runtime = None
+        return self._tool_runtime
+
+    def _tool_char_in_kb(self, ch: str) -> bool:
+        """该字在语块库里有槽位吗？蒸馏只能落到已注册的语块槽（lexeme:<字>）上。"""
+        lex = getattr(self, "lexeme", None)
+        if lex is None:
+            return False
+        try:
+            return bool(lex.text_of(f"lexeme:{ch}"))
+        except Exception:
+            return False
+
+    def _tool_explore_candidate(self, text: str):
+        """挑一个「值得查工具」的单字：输入本身是单字 → 它；否则本轮竞争头名是单字 → 它。
+
+        只返回语块库里已有的单字——库里没有槽位的字，老师答了也蒸馏不进去
+        （线上实测「江」：老师答了，distill 报 not_in_lexeme_kb），白花一次 LLM 调用。
+        """
+        t = str(text or "").strip()
+        if len(t) == 1 and self._tool_char_in_kb(t):
+            return t
+        comp = getattr(self, "_last_lexeme_comp", None) or {}
+        top = comp.get("top")
+        if top and self.lexeme is not None:
+            try:
+                txt = self.lexeme.text_of(top)
+            except Exception:
+                txt = None
+            if txt and len(txt) == 1 and self._tool_char_in_kb(txt):
+                return txt
+        return None
+
+    def _maybe_tool_explore(self, signal) -> None:
+        """热路径钩子：探针说「不确定」→ 把候选字放进后台探索队列（只入队，不重活）。
+
+        任何异常都在这里吞掉——工具通道绝不能影响推理主流程。
+        """
+        try:
+            self._tool_explore_impl(signal)
+        except Exception as e:
+            logger.debug("snn: tool explore hook failed: %s", e)
+
+    def _tool_explore_impl(self, signal) -> None:
+        try:
+            payload = (signal.payload or {}) if signal is not None else {}
+            text = str(payload.get("text") or "")
+        except Exception:
+            text = ""
+        if not text.strip():
+            return
+        try:
+            from services.brain import uncertainty as _U
+            p = _U.probe(self)
+        except Exception:
+            return
+        self._stats["tool_probe_calls"] = int(self._stats.get("tool_probe_calls", 0)) + 1
+        if not p.get("need_tool"):
+            return
+        ch = self._tool_explore_candidate(text)
+        if not ch:
+            return
+        rt = self._ensure_tool_runtime()
+        if rt is None:
+            return
+        ok = rt.submit(ch, u=p.get("u"), reason=p.get("reason"))
+        self._stats["tool_explore_last"] = {
+            "ts": round(time.time(), 1), "char": ch, "u": p.get("u"),
+            "probe_reason": p.get("reason"), "queued": bool(ok),
+        }
+        if ok:
+            self._stats["tool_explore_submitted"] = int(
+                self._stats.get("tool_explore_submitted", 0)) + 1
+            logger.info("snn: tool explore queued char=%s u=%s reason=%s",
+                        ch, p.get("u"), p.get("reason"))
+
+    def submit_tool_explore(self, char: str) -> Dict[str, Any]:
+        """手动把一个字放进探索队列（API/调试用；须在事件循环线程里调用才能起 worker）。"""
+        ch = str(char or "").strip()
+        rt = self._ensure_tool_runtime()
+        if rt is None:
+            return {"ok": False, "error": "tool runtime disabled or init failed"}
+        if len(ch) != 1:
+            return {"ok": False, "error": "char must be a single character"}
+        queued = rt.submit(ch, u=None, reason="manual")
+        return {"ok": True, "queued": bool(queued), "char": ch, "status": rt.status()}
+
+    def tool_status(self) -> Dict[str, Any]:
+        rt = self._ensure_tool_runtime()
+        if rt is None:
+            return {"enabled": False,
+                    "reason": "BRAIN_TOOL_RUNTIME=0 or init failed"}
+        out = rt.status()
+        out["stats"] = {k: self._stats.get(k) for k in
+                        ("tool_probe_calls", "tool_explore_submitted",
+                         "tool_explore_last")}
+        return out
 
     def _load_shadow_compare_stats(self) -> tuple:
         """读取 shadow region 的 agreement/disagreement 对比统计。
