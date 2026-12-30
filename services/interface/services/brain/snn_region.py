@@ -3131,6 +3131,10 @@ class SNNRegion:
             except Exception:
                 fired_scored = []
             _comp = self._lexeme_competition(fired_scored)
+            # 最近一次语块竞争的完整结果（p1/p2/margin/entropy/gate/probs）。
+            # 不确定度探针（services/brain/uncertainty.py）读它决定要不要调工具；
+            # 只读外露，不改任何决策逻辑。
+            self._last_lexeme_comp = _comp
             fired = [a for _, a in fired_scored]
             _gate_rejected_reason = None
             # 竞争闸门（2026-12-29）：SNN 自己诉说必须过阈值——
