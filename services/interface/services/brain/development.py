@@ -167,6 +167,17 @@ _DEFAULT_PARAMS = {
     "step_max": 8,
     # v2: 输出链打通参数
     "ensure_output_chain": True,   # 确保输出区→核心输出/概念区连通
+    # v3（2026-12-30）: 培育直线链 —— 发育器主动长链（区别于「征用」修补）
+    "cultivate_enabled": True,
+    "cultivate_max_chains": 3,       # 同时培育的链数上限
+    "cultivate_hops_min": 3,         # 链长（节）下限
+    "cultivate_hops_max": 8,         # 链长（节）上限
+    "cultivate_goal_prob": 0.5,      # 带目标（随机输出神经元）生长的比例
+    "cultivate_relay_weight": 1.2,   # 中继边权重（> 阈值 0.6，单脉冲必过）
+    "cultivate_relay_threshold": 0.6,  # 中继阈值（原 1.0，降阈使链能传导）
+    "cultivate_goal_weight": 0.9,    # 收尾边权重（亚阈值：单发不触发决策，靠空间求和）
+    "cultivate_probation_ticks": 3,  # 验收观察窗（发育轮次）
+    "cultivate_step_max": 6,         # 单边步长上限
     # SOM 自组织映射（Kohonen 竞争学习，事前组织）
     "som_enabled": True,           # 分化期用 SOM 组织拓扑
     "som_lr": 0.05,                # 学习率（更新步长）
@@ -453,9 +464,16 @@ class DevelopmentDriver:
             "zone_explored": {"input": 0, "output": 0, "concept": 0},
             "output_chain_edges": 0,
             "step_evolve_events": 0,
+            "cultivated_edges": 0,
         }
         self._last_proliferate_time = 0
         self._step_change_time: Dict[Tuple[int, int], int] = {}
+        # v3（2026-12-30）: 培育直线链状态
+        self._chains: Dict[int, Dict] = {}      # cid -> 正在长/验收中的链
+        self._chain_seq = 0
+        self._chain_history: List[Dict] = []    # 最近 matured/released 的链（可观测）
+        self._chain_stats = {"started": 0, "edges": 0, "matured": 0, "released": 0}
+        self._free_relay_cache: Optional[List[int]] = None
         # 抑制摊销配额：跨调用计数已处理的兴奋位点，每满 _INH_RATIO 补 1 抑制。
         # 不依赖单次调用内下标（小批量增殖 idx<8 时旧逻辑恒不补抑制，
         # 导致生产 4290 扩展区神经元 0 抑制的失衡）。重启时从实际 exc/inh 重建。
@@ -1493,6 +1511,15 @@ class DevelopmentDriver:
             self._stats["zone_explored"][zone_name] = \
                 self._stats["zone_explored"].get(zone_name, 0) + zone_new
 
+        # v3（2026-12-30）：培育直线链 —— 止血之后发育器的新生长方式：
+        # 不再「死端随机连死端」，而是从有信号的种子逐跳长等步长线性链
+        # （见 _cultivate_chains）。步长刻意归一，不参与下面的分位演化。
+        cultivated = self._cultivate_chains()
+        if cultivated:
+            self._stats["cultivated_edges"] = \
+                self._stats.get("cultivated_edges", 0) + cultivated
+            created += cultivated
+
         # v2: 步长演化（发育边按协同放电演化步长，非全 1）
         if self.p["step_evolve_enabled"]:
             evolved = self._evolve_steps(time)
@@ -1546,9 +1573,14 @@ class DevelopmentDriver:
                 zones["input"].append(nid)
             else:
                 zones["output"].append(nid)
-        # 概念区：物理存在 + 未回收
+        # 概念区：物理存在 + 未回收 + 非 gap-fill 填充（2026-12-30 止血）
+        # 正在培育的链节点也不参与常规探索（否则随机边会打破线性链）
+        chain_nodes = self._chain_nodes()
         for n in self.snn.neurons:
-            if n.id >= _CONCEPT_START and n.id not in recycled and not _is_expression_mode_zone(n.id):
+            if (n.id >= _CONCEPT_START and n.id not in recycled
+                    and n.id not in chain_nodes
+                    and not _is_expression_mode_zone(n.id)
+                    and not self._is_fill(n.id)):
                 zones["concept"].append(n.id)
         return zones
 
@@ -1620,6 +1652,24 @@ class DevelopmentDriver:
                 break
         return created
 
+    def _is_fill(self, nid: int) -> bool:
+        """未登记且无任何边的节点 = gap-fill 默认填充神经元（不是发育产生的）。
+
+        2026-12-30 排查：semantic_domain 稀疏分配域/中继时从 num_neurons 起跳，
+        add_neuron 的 gap-fill 把这些中间 id 填成默认 EXC（threshold 1.0、无边、
+        不在 registered_at）。旧 `_explore_zone` 概念区把「无边无入」的死端当
+        优先源、目标池又是全部 ≥220 节点 —— 同轮内死端串死端，长成 2-15 节点
+        的树形孤岛（权重 0.35-0.55 < 中继阈值 1.0 → 永不放电 → 自锁）。
+
+        止血：这类节点不参与常规探索（不当源也不当目标），只能被
+        「征用 / 培育」（orphan_pool）显式取用 —— 那里有延迟/权重/阈值归一与
+        验收释放，不会长成新的死树。
+        """
+        reg = getattr(self.snn, "_registered_at", None)
+        if reg is None or nid in reg:
+            return False
+        return not self.snn.out_edges.get(nid) and not self.snn.in_edges.get(nid)
+
     def _has_incoming(self, nid: int) -> bool:
         """是否有入边（其他神经元指向它）。
 
@@ -1653,6 +1703,8 @@ class DevelopmentDriver:
             nid = n.id
             if nid < _CONCEPT_START or n.neuron_type.value == "unused":
                 continue
+            if self._is_fill(nid):
+                continue  # gap-fill 填充节点不算死端（不参与常规探索）
             if not self.snn.out_edges.get(nid) and not has_in(nid):
                 count += 1
         self._concept_dead_cache = count
@@ -1683,8 +1735,11 @@ class DevelopmentDriver:
         神经元从未进入发育探索 → 348 个度0 死端（全部在 301-1559 范围）。
         """
         existing = []
+        chain_nodes = self._chain_nodes()
         for n in self.snn.neurons:
-            if n.id >= _CONCEPT_START and n.neuron_type.value != "unused":
+            if (n.id >= _CONCEPT_START and n.neuron_type.value != "unused"
+                    and n.id not in chain_nodes
+                    and not self._is_fill(n.id)):
                 existing.append(n.id)
         return existing
 
@@ -1764,6 +1819,217 @@ class DevelopmentDriver:
             logger.info(f"development: output chain {created} edges (打通决策链)")
         return created
 
+    # ── v3 培育：发育器主动长直线链（2026-12-30）──────────────
+    def _cultivate_chains(self) -> int:
+        """培育直线链：从有信号的种子出发，逐跳接空闲中继，长成 head→…→tail 线性链。
+
+        与「修补」（orphan_pool.recruit：外部按需征用池中路径）的分工：
+          · 修补 = 需求驱动（已知 src→dst 要几步），一次性把池中路径接上；
+          · 培育 = 发育器的常规生长：没有 dst，从种子沿目标方向**每轮只长 1 节**，
+            长满先 probation，放电才留用（不放电释放回池，不留死链）。
+
+        直线怎么来（三个条件缺一不可）：
+          1. 拓扑直 —— 每跳只接 1 个新节点，链内节点不再接别的边 →
+             链内部 in=out=1，天然无分支（旧探索是「源随机连目标、目标又是
+             另一个源」，同轮内串成树）。
+          2. 几何直 —— 每跳等步长（总延迟均摊到各节）→ 布局的边弹簧理想边长
+             ideal = A + B*step 处处相等，平衡解就是一条直线；链挂在主分量的
+             种子上，会从主分量边缘笔直伸出去。
+          3. 能传导 —— 中继权重 1.2、阈值 0.6（原 1.0）。0.35-0.55 的弱边传不过
+             1.0 阈值 —— 这是孤岛永不放电的根因；不归一权重/阈值，长出来也是死链。
+        """
+        if not self.p.get("cultivate_enabled", True):
+            return 0
+        self._free_relay_cache = None
+        created = 0
+        # 先补足名额（新链同轮就长第一节），再推进已有链
+        max_chains = int(self.p.get("cultivate_max_chains", 3))
+        while sum(1 for c in self._chains.values()
+                  if c["status"] in ("growing", "probation")) < max_chains:
+            seed = self._pick_seed()
+            if seed is None:
+                break
+            self._start_chain(seed)
+        for cid in list(self._chains):
+            ch = self._chains[cid]
+            if ch["status"] == "growing":
+                if self._grow_chain(cid):
+                    created += 1
+            elif ch["status"] == "probation":
+                self._check_chain(cid)
+        if created:
+            self._chain_stats["edges"] += created
+        return created
+
+    def _pick_seed(self) -> Optional[int]:
+        """种子：有信号来源的神经元（推理真放电过的优先，其次有放电有出边）。"""
+        snn = self.snn
+        used = self._chain_nodes()
+        cands: List[int] = []
+        for nid in getattr(snn, "_actual_firing_exc", None) or ():
+            if nid in used or nid >= snn.num_neurons or _is_expression_mode_zone(nid):
+                continue
+            if nid < _CONCEPT_START and not (16 <= nid <= 27):
+                continue  # 核心区/发育区不当种子（核心冻结）
+            cands.append(nid)
+        if not cands:
+            reg = getattr(snn, "_registered_at", {}) or {}
+            for n in snn.neurons:
+                nid = n.id
+                if nid < _CONCEPT_START or nid in used or nid not in reg:
+                    continue
+                if _is_expression_mode_zone(nid):
+                    continue
+                if n.fire_count > 0 and snn.out_edges.get(nid):
+                    cands.append(nid)
+        if not cands:
+            return None
+        return random.choice(cands)
+
+    def _start_chain(self, seed: int) -> int:
+        """开一条新链：定目标（可选输出）、链长、每跳步长（总延迟均摊）。"""
+        from services.brain.orphan_pool import split_steps
+        snn = self.snn
+        goal = None
+        if random.random() < float(self.p.get("cultivate_goal_prob", 0.5)):
+            outs = [n.id for n in snn.neurons
+                    if n.neuron_type == NeuronType.OUTPUT]
+            if outs:
+                goal = random.choice(outs)
+        hops = random.randint(int(self.p["cultivate_hops_min"]),
+                              int(self.p["cultivate_hops_max"]))
+        # 总延迟预算：hops ≤ budget ≤ min(10, hops*2)；带目标时给收尾边留 1 步
+        cap = 9 if goal is not None else 10
+        budget = random.randint(hops, min(cap, hops * 2))
+        steps = split_steps(budget, hops, int(self.p.get("cultivate_step_max", 6)))
+        self._chain_seq += 1
+        cid = self._chain_seq
+        self._chains[cid] = {
+            "id": cid, "seed": seed, "goal": goal, "nodes": [seed],
+            "steps": steps, "need_hops": hops, "head": seed, "delay": budget,
+            "ticks": 0, "status": "growing", "fire_base": {},
+            "orig_thr": {}, "newly_reg": [],
+        }
+        self._chain_stats["started"] += 1
+        logger.info(
+            "development: cultivate chain#%d seed=%d goal=%s hops=%d delay=%d",
+            cid, seed, goal, hops, budget)
+        return cid
+
+    def _grow_chain(self, cid: int) -> int:
+        """长一节：从空闲中继池取 1 个节点接在 head 后面（每轮 ≤1 节）。"""
+        from services.brain.orphan_pool import activate_relay
+        ch = self._chains[cid]
+        k = len(ch["nodes"]) - 1
+        if k >= ch["need_hops"]:
+            self._finish_chain(cid)
+            return 0
+        nxt = self._next_free_relay()
+        if nxt is None:
+            self._release_chain(cid, "no free relay")
+            return 0
+        snn = self.snn
+        w = float(self.p["cultivate_relay_weight"])
+        thr = float(self.p["cultivate_relay_threshold"])
+        if nxt not in ch["orig_thr"]:
+            ch["orig_thr"][nxt] = float(snn.neurons[nxt].threshold)
+        reg = getattr(snn, "_registered_at", {}) or {}
+        if nxt not in reg:
+            ch["newly_reg"].append(nxt)
+        activate_relay(snn, nxt, thr)
+        if not snn.connect(ch["head"], nxt, weight=w, step=ch["steps"][k],
+                           provenance="cultivate:chain"):
+            self._release_chain(cid, "connect failed")
+            return 0
+        ch["nodes"].append(nxt)
+        ch["head"] = nxt
+        if len(ch["nodes"]) - 1 >= ch["need_hops"]:
+            self._finish_chain(cid)
+        return 1
+
+    def _finish_chain(self, cid: int) -> None:
+        """长满：可选的收尾边（亚阈值）+ 进入 probation 验收。"""
+        ch = self._chains[cid]
+        snn = self.snn
+        if ch["goal"] is not None:
+            gw = float(self.p.get("cultivate_goal_weight", 0.9))
+            snn.connect(ch["head"], ch["goal"], weight=gw, step=1,
+                        provenance="cultivate:chain")
+        ch["status"] = "probation"
+        ch["ticks"] = 0
+        ch["fire_base"] = {nid: int(snn.neurons[nid].fire_count)
+                           for nid in ch["nodes"]}
+
+    def _check_chain(self, cid: int) -> None:
+        """验收：观察窗内链上任一节点放电 → matured；超窗不放电 → released。"""
+        ch = self._chains[cid]
+        snn = self.snn
+        fired = [nid for nid, b in ch["fire_base"].items()
+                 if int(snn.neurons[nid].fire_count) > int(b)]
+        if fired:
+            self._chain_stats["matured"] += 1
+            self._retire_chain(cid, "matured", fired=fired[:8])
+            return
+        ch["ticks"] += 1
+        if ch["ticks"] >= int(self.p.get("cultivate_probation_ticks", 3)):
+            self._release_chain(cid, "no fire in probation")
+
+    def _release_chain(self, cid: int, reason: str) -> None:
+        """释放：断链边、还原中继阈值与登记状态（节点回空闲池）。"""
+        ch = self._chains.pop(cid, None)
+        if ch is None:
+            return
+        snn = self.snn
+        nodes = ch["nodes"]
+        for a, b in zip(nodes, nodes[1:]):
+            snn.disconnect(a, b)
+        if ch["goal"] is not None:
+            snn.disconnect(ch["head"], ch["goal"])
+        for nid in nodes[1:]:
+            try:
+                snn.neurons[nid].threshold = float(ch["orig_thr"].get(nid, 1.0))
+            except Exception:
+                pass
+        reg = getattr(snn, "_registered_at", None)
+        if reg is not None:
+            for nid in ch["newly_reg"]:
+                reg.pop(nid, None)
+        self._chain_stats["released"] += 1
+        self._retire_chain(cid, "released", reason=reason)
+
+    def _retire_chain(self, cid: int, status: str, **extra) -> None:
+        ch = self._chains.pop(cid, None)
+        if ch is None:
+            return
+        rec = {"id": cid, "seed": ch["seed"], "goal": ch["goal"],
+               "nodes": list(ch["nodes"]), "hops": len(ch["nodes"]) - 1,
+               "delay": ch["delay"], "status": status}
+        rec.update(extra)
+        self._chain_history.append(rec)
+        if len(self._chain_history) > 50:
+            del self._chain_history[:-50]
+        logger.info("development: chain#%d %s (%s)", cid, status,
+                    extra.get("reason", ""))
+
+    def _next_free_relay(self) -> Optional[int]:
+        if self._free_relay_cache is None:
+            from services.brain.orphan_pool import free_relay_nodes
+            used = self._chain_nodes()
+            self._free_relay_cache = [
+                n for n in free_relay_nodes(self.snn) if n not in used]
+        if not self._free_relay_cache:
+            return None
+        return self._free_relay_cache.pop(
+            random.randrange(len(self._free_relay_cache)))
+
+    def _chain_nodes(self) -> Set[int]:
+        out: Set[int] = set()
+        for ch in self._chains.values():
+            out.update(ch["nodes"])
+            if ch["goal"] is not None:
+                out.add(ch["goal"])
+        return out
+
     def _evolve_steps(self, time: int) -> int:
         """发育边步长演化（v3：连续时延判据 + 全网络覆盖）。
 
@@ -1793,6 +2059,12 @@ class DevelopmentDriver:
                 if tgt < _CONCEPT_START and tgt >= 200 and tgt < 220:
                     continue
                 if conn.weight < self.p["keep_weight"]:
+                    continue
+                # 2026-12-30：培育/征用边（provenance=cultivate:/recruit:）的步长是
+                # 刻意归一的总延迟（等步长直线 / need_delay），不参与分位重写——
+                # 否则刚接好的直线会被「无证据弱边按权重分位」重新打散到 step 5/6。
+                prov = str(getattr(conn, "provenance", "native"))
+                if prov.startswith("cultivate:") or prov.startswith("recruit:"):
                     continue
                 if t - self._step_change_time.get((src, tgt), -10**6) < self.p["step_evolve_cooldown"]:
                     continue
@@ -2156,6 +2428,12 @@ class DevelopmentDriver:
             "zone_explored": self._stats.get("zone_explored", {}),
             "output_chain_edges": self._stats.get("output_chain_edges", 0),
             "step_evolve_events": self._stats.get("step_evolve_events", 0),
+            "cultivated_edges": self._stats.get("cultivated_edges", 0),
+            "chains": {
+                "active": len(self._chains),
+                **self._chain_stats,
+                "history": self._chain_history[-5:],
+            },
             "params": self.p,
             # 方案 B：硬件算力绑定状态（可观测）
             "hw": self.hw_status(),

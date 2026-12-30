@@ -1513,6 +1513,39 @@ async def snn_graph_snapshot():
     return {"ok": bool(meta.get("ok")), "data": meta}
 
 
+@router.get("/snn/orphan_pool")
+async def snn_orphan_pool(limit: int = 200, free_only: int = 0):
+    """孤岛池索引（只读）：小连通分量路径清单 + 空闲中继数 + 征用台账。
+
+    ?free_only=1 只列未占用的路径。池条目字段：
+    comp_id/nodes(head→tail)/hops/step_sum/gain/size/extra_edges/status/consumer。
+    """
+    return await asyncio.to_thread(
+        snn_mod.snn_region.orphan_pool_status, int(limit), bool(free_only))
+
+
+@router.post("/snn/orphan_pool/recruit")
+async def snn_orphan_pool_recruit(request: dict):
+    """征用孤岛池中一条路径，接成 src → head → … → tail → dst 的定向链。
+
+    body: {"need_delay": 10, "src": 20, "dst": 18292,
+           "consumer": "manual", "dry_run": false}
+    - need_delay: 期望总延迟（步）；每节 ∈[1,6]，总延迟均摊到全部边
+    - src / dst : 可选端点（只接 head / tail）
+    - dry_run   : 只返回计划，不写图不记账
+    征用后进入 probation：观察窗内链上放电则保留，否则由发育轮次还原释放。
+    """
+    def _opt_int(key):
+        v = request.get(key)
+        return int(v) if v is not None else None
+
+    return await asyncio.to_thread(
+        snn_mod.snn_region.orphan_recruit,
+        _opt_int("need_delay"), _opt_int("src"), _opt_int("dst"),
+        str(request.get("consumer") or "api"),
+        bool(request.get("dry_run", False)))
+
+
 @router.post("/snn/train")
 async def snn_train(request: dict):
     """手动训练 SNN（注入信号模式并学习）。

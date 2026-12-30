@@ -884,6 +884,16 @@ class SNNRegion:
         from services.brain.development import DevelopmentDriver
         from services.brain.development import _EXTENSION_START, _EXTENSION_CAP
         self.dev_driver = DevelopmentDriver(self.snn)
+        # 2026-12-30：孤岛池征用台账（与 snn_network.json 同目录，probation 记录落盘）
+        self._orphan_ledger = None
+        try:
+            from services.brain.orphan_pool import RecruitLedger
+            self._orphan_ledger = RecruitLedger(
+                os.path.join(os.path.dirname(self.save_path), "snn_orphan_ledger.json"))
+        except Exception as _e_ol:
+            logger.warning("snn: orphan ledger init failed: %s", _e_ol)
+        self._recruit_last_ts = 0.0
+        self._hidden_reach_cache = (0.0, None)
         # v2 修复：加载现有网络时，把动态区(40-199)已有神经元同步到
         # _proliferated_ids，避免重载后 dev_neurons 只计新增增殖（丢失已形成骨架）。
         # v3（双向闭环）：扩展区(240+)也应回填——否则重启后 used_count=160
@@ -5520,6 +5530,15 @@ class SNNRegion:
             self._last_math_concepts = self._fired_math_concepts(active)
             result = self._decode_output(outputs, active, window_fires=window_fires)
 
+            # ── 孤岛池兜底（2026-12-30）：槽无输出 / 预算提前读出 → 征用一条定向链 ──
+            # 只在「没读出」时触发（有决策不动图），限流 + 亚阈值末跳，见方法注释。
+            try:
+                _early = (_es_info or {}).get("reason") in ("time_budget", "tick_budget")
+                if result is None or _early:
+                    self._maybe_recruit_shortcut(active, outputs, _es_info)
+            except Exception as _e_rc:
+                logger.debug("snn: recruit shortcut failed: %s", _e_rc)
+
             # ── 实际放电路径（方案E，2026-12-24）──
             # 把本次推理实际放电的兴奋神经元记入 snn._actual_firing_exc，
             # 供抑制重连（_pick_inh_targets）接入**真实推理路径**——而非
@@ -7571,6 +7590,14 @@ class SNNRegion:
                 self.dev_driver._yield_hook = _yield_hook
                 result = self.dev_driver.run_development_cycle(
                     time=self.snn.time, pressure=pressure)
+                # 2026-12-30：推进孤岛征用 probation 台账（放电验收 / 超窗还原释放）
+                try:
+                    if self._orphan_ledger is not None:
+                        from services.brain import orphan_pool as _op
+                        result["orphan_recruit"] = _op.sweep(
+                            self.snn, self._orphan_ledger)
+                except Exception as _e_sw:
+                    logger.warning("snn: orphan sweep failed: %s", _e_sw)
                 self._stats["development_ticks"] = self._stats.get("development_ticks", 0) + 1
                 self._stats["proliferation_pressure"] = round(pressure, 4)
                 self._auto_save()
@@ -7585,6 +7612,105 @@ class SNNRegion:
     def development_status(self) -> dict:
         """发育状态（/brain/dev/status）。"""
         return self.dev_driver.status()
+
+    # ── 孤岛池：索引 / 征用 / 兜底（2026-12-30）─────────────────
+    # 孤岛 = 与主分量不连通的小分量（≤64 节点）。池只读；只有 recruit 写图，
+    # 且必须记台账（probation）——观察窗内链上不放电就还原释放。
+    @_graph_serialized_sync
+    def orphan_pool_status(self, limit: int = 200, free_only: bool = False) -> dict:
+        """孤岛池索引状态（GET /snn/orphan_pool）：路径清单 + 空闲中继 + 征用台账。"""
+        from services.brain import orphan_pool as _op
+        pool = _op.get_pool(self.snn, force=True)
+        data = pool.to_dict(limit=limit, free_only=free_only)
+        data["free_relays"] = len(_op.free_relay_nodes(self.snn))
+        data["ledger"] = (self._orphan_ledger.stats()
+                          if self._orphan_ledger is not None else None)
+        return {"ok": True, "data": data}
+
+    @_graph_serialized_sync
+    def orphan_recruit(self, need_delay: Optional[int] = None,
+                       src: Optional[int] = None, dst: Optional[int] = None,
+                       consumer: str = "api", dry_run: bool = False) -> dict:
+        """征用孤岛池中一条路径接成 src→…→dst 定向链（POST /snn/orphan_pool/recruit）。"""
+        from services.brain import orphan_pool as _op
+        pool = _op.get_pool(self.snn, force=True)
+        if self._orphan_ledger is not None:
+            _op.apply_ledger(pool, self._orphan_ledger)
+        return _op.recruit(
+            self.snn, need_delay=need_delay, src=src, dst=dst, consumer=consumer,
+            pool=pool, ledger=(None if dry_run else self._orphan_ledger),
+            dry_run=dry_run)
+
+    def _maybe_recruit_shortcut(self, active, outputs, early_info) -> None:
+        """协调器兜底：SNN 没读出（槽无输出 / 预算提前读出）→ 征用一条定向链。
+
+        触发（保守）：
+          · 本次推理没有输出放电（outputs 空）或预算提前读出（time_budget/tick_budget）；
+          · 距上次征用 ≥ BRAIN_SNN_RECRUIT_COOLDOWN（默认 120s）；
+          · 有活跃隐藏神经元（16-27）作 src，池里有空闲路径。
+        动作：recruit(src=活跃隐藏神经元, dst=一个当前从隐藏不可达的输出神经元,
+                    need_delay=10)。
+        安全：中继权重 1.2 / 阈值 0.6（链能传导）；末跳 tail→dst 权重 0.9 亚阈值
+        —— 单发不触发决策，只提供「空间求和即可过阈」的新通路；观察窗内不放电
+        由 development_tick 的 sweep 还原释放。BRAIN_SNN_RECRUIT_ON_STARVE=0 关闭。
+        """
+        if os.environ.get("BRAIN_SNN_RECRUIT_ON_STARVE", "1") == "0":
+            return
+        # 结构性上限：保留（used）的征用链总数有上限，防长期无限长链
+        if self._orphan_ledger is not None:
+            try:
+                max_used = int(os.environ.get("BRAIN_SNN_RECRUIT_MAX_USED", "200") or 200)
+            except Exception:
+                max_used = 200
+            if self._orphan_ledger.stats().get("used", 0) >= max_used:
+                return
+        now = time.time()
+        try:
+            cooldown = float(os.environ.get("BRAIN_SNN_RECRUIT_COOLDOWN", "120") or 120)
+        except Exception:
+            cooldown = 120.0
+        if now - float(getattr(self, "_recruit_last_ts", 0.0)) < cooldown:
+            return
+        # src：活跃的隐藏神经元（16-27）
+        src = None
+        for nid in (active or ()):
+            if 16 <= int(nid) <= 27:
+                src = int(nid)
+                break
+        if src is None:
+            return
+        # dst：从隐藏不可达的输出神经元（可达集缓存 300s，BFS 一次 ~40ms）
+        ts, reach = getattr(self, "_hidden_reach_cache", (0.0, None))
+        if reach is None or (now - ts) > 300.0:
+            from services.brain import orphan_pool as _op
+            reach = _op.reachable_from(self.snn, range(16, 28))
+            self._hidden_reach_cache = (now, reach)
+        unreachable = [n.id for n in self.snn.neurons
+                       if n.neuron_type == NeuronType.OUTPUT
+                       and n.id not in reach]
+        if not unreachable:
+            return
+        import random as _random
+        dst = _random.choice(unreachable)
+        from services.brain import orphan_pool as _op
+        pool = _op.get_pool(self.snn)
+        if self._orphan_ledger is not None:
+            _op.apply_ledger(pool, self._orphan_ledger)
+        res = _op.recruit(
+            self.snn, need_delay=10, src=src, dst=dst,
+            consumer="coordinator:no_output", pool=pool,
+            ledger=self._orphan_ledger)
+        self._recruit_last_ts = now
+        if res.get("ok"):
+            self._stats["orphan_recruits"] = int(
+                self._stats.get("orphan_recruits", 0)) + 1
+            self._stats["orphan_recruit_last"] = {
+                "ts": round(now, 1), "src": src, "dst": dst,
+                "early": (early_info or {}).get("reason"),
+                "record": res.get("record")}
+            logger.info("snn: orphan recruit on no-output (src=%s dst=%s)", src, dst)
+        else:
+            logger.debug("snn: orphan recruit skipped: %s", res.get("error"))
 
     def _load_shadow_compare_stats(self) -> tuple:
         """读取 shadow region 的 agreement/disagreement 对比统计。
