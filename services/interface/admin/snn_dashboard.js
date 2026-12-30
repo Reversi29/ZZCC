@@ -717,6 +717,44 @@ function countNodesInRect(x0, y0, x1, y1) {
   return n;
 }
 
+// 每条边的世界包围盒（Float32Array：minX, minY, maxX, maxY），按布局缓存。
+// 20.6 万条边：预计算一次 ≈ 10~20ms；之后「这条边在不在某矩形里」只比 4 个数。
+// 两处要用：HUD 的边计数（每帧）、paintTopology 逐条筛边（带区重绘）。
+let edgeBoxCache = { layout: null, n: 0, data: null };
+function ensureEdgeBoxes() {
+  if (edgeBoxCache.layout === topoView.layout &&
+      edgeBoxCache.n === topoView.edges.length) return edgeBoxCache.data;
+  const layout = topoView.layout, edges = topoView.edges;
+  const d = new Float32Array(edges.length * 4);
+  for (let i = 0; i < edges.length; i++) {
+    const a = layout[edges[i].source], b = layout[edges[i].target];
+    if (!a || !b) {   // 端点缺失 → 包围盒设成空集（任何矩形都不相交）
+      d[i * 4] = Infinity; d[i * 4 + 1] = Infinity;
+      d[i * 4 + 2] = -Infinity; d[i * 4 + 3] = -Infinity;
+      continue;
+    }
+    d[i * 4] = a.x < b.x ? a.x : b.x;
+    d[i * 4 + 1] = a.y < b.y ? a.y : b.y;
+    d[i * 4 + 2] = a.x > b.x ? a.x : b.x;
+    d[i * 4 + 3] = a.y > b.y ? a.y : b.y;
+  }
+  edgeBoxCache = { layout, n: edges.length, data: d };
+  return d;
+}
+
+// 世界矩形内「两端都在矩形内」的边数（HUD 的「边 x/y」用）。
+// 不能沿用 paintTopology 的计数：带区重绘时它只遍历与带区相交的边，
+// 统计不全 → 自动巡视/拖拽平移时 HUD 的边数会停在整幅重绘时的旧值。
+// 包围盒落在矩形内 ⇔ 两端都在矩形内（端点缺省的边包围盒为空集，已排除）。
+function countEdgesInView(x0, y0, x1, y1) {
+  const d = ensureEdgeBoxes();
+  let n = 0;
+  for (let i = 0, m = d.length; i < m; i += 4) {
+    if (d[i] >= x0 && d[i + 1] >= y0 && d[i + 2] <= x1 && d[i + 3] <= y1) n++;
+  }
+  return n;
+}
+
 // 平移夹紧：视口最多超出世界包围盒 15%（避免拖到空白处丢失上下文）
 function clampTopoView() {
   const c = document.getElementById('snn-graph');
@@ -824,26 +862,24 @@ function paintTopology(ctx, x0, y0, wpx, hpx, z, rect) {
   //     算出负数 → canvas rgba 负 alpha 无效 → 抑制边直接不显示。
   //  2. edgeCap=5000 只画前 5000 条（生产 9782 边），拓扑信息损失近半。
   // 现全画 + 按 |weight| 设不透明度 + 兴奋/抑制分色 + 线宽按 zoom 补偿。
-  const vx0 = topoView.viewX, vy0 = topoView.viewY;
-  let edgeDrawn = 0, edgeInView = 0;
-  const _cv = document.getElementById('snn-graph');
-  const _vx1 = vx0 + (_cv ? _cv.width : wpx) / z;
-  const _vy1 = vy0 + (_cv ? _cv.height : hpx) / z;
+  let edgeDrawn = 0;
   // 边选中规则（整幅与带区统一）：包围盒与「本次绘制区域」相交即画（线宽余量
   // 3px）。不能用「两端都在缓冲区内」——那样贴着缓冲区边界的边在整幅重绘里
   // 被跳过，而增量缓冲里它还留着平移前画好的那截，增量与整幅就对不上。
   const _em = 3 / z;
-  for (const e of topoView.edges) {
+  const _boxes = ensureEdgeBoxes();
+  const _edges = topoView.edges;
+  const _l0 = x0 - _em, _l1 = x1 + _em, _l2 = y0 - _em, _l3 = y1 + _em;
+  const _b0 = bx0 - _em, _b1 = bx1 + _em, _b2 = by0 - _em, _b3 = by1 + _em;
+  for (let _i = 0, _n = _edges.length; _i < _n; _i++) {
+    const _q = _i * 4;
+    const _mnx = _boxes[_q], _mny = _boxes[_q + 1], _mxx = _boxes[_q + 2], _mxy = _boxes[_q + 3];
+    if (_mxx < _l0 || _mnx > _l1 || _mxy < _l2 || _mny > _l3) continue;
+    // 带区重绘：包围盒与带区相交才重画（整条画，裁剪保证只影响带区内）
+    if (rect && (_mxx < _b0 || _mnx > _b1 || _mxy < _b2 || _mny > _b3)) continue;
+    const e = _edges[_i];
     const a = layout[e.source];
     const b = layout[e.target];
-    if (!a || !b) continue;
-    if (Math.max(a.x, b.x) < x0 - _em || Math.min(a.x, b.x) > x1 + _em ||
-        Math.max(a.y, b.y) < y0 - _em || Math.min(a.y, b.y) > y1 + _em) continue;
-    if (rect) {
-      // 带区重绘：包围盒与带区相交才重画（整条画，裁剪保证只影响带区内）
-      if (Math.max(a.x, b.x) < bx0 - _em || Math.min(a.x, b.x) > bx1 + _em ||
-          Math.max(a.y, b.y) < by0 - _em || Math.min(a.y, b.y) > by1 + _em) continue;
-    }
     const pa = toScreen(a), pb = toScreen(b);
     const w = e.weight || 0;
     const step = e.step ?? e.delay ?? 1;
@@ -870,8 +906,6 @@ function paintTopology(ctx, x0, y0, wpx, hpx, z, rect) {
     ctx.lineTo(pb.x, pb.y);
     ctx.stroke();
     edgeDrawn++;
-    if (a.x >= vx0 && a.x <= _vx1 && a.y >= vy0 && a.y <= _vy1 &&
-        b.x >= vx0 && b.x <= _vx1 && b.y >= vy0 && b.y <= _vy1) edgeInView++;
   }
   ctx.lineWidth = 0.6;
 
@@ -926,7 +960,7 @@ function paintTopology(ctx, x0, y0, wpx, hpx, z, rect) {
     }
   }
   if (rect) ctx.restore();
-  return { nodes: visibleNodes.length, edges: edgeDrawn, viewEdges: edgeInView, outCnt: _outCnt };
+  return { nodes: visibleNodes.length, edges: edgeDrawn, outCnt: _outCnt };
 }
 
 function renderTopology() {
@@ -962,14 +996,13 @@ function renderTopology() {
     topoBuf.nodes = stats.nodes;
     topoBuf.edges = stats.edges;
     topoBuf.outCnt = stats.outCnt;
-    topoView.edgeDrawn = stats.viewEdges;
     topoBuf.valid = true;
   } else {
     // 增量平移（2026-12-30 自动视窗）：整幅重绘 4.4 万节点/17 万边要 ~430ms，
     // 视口每挪过预渲染环就卡一下，自动巡视根本跑不顺。改为：视口仍在缓冲区
     // 内就直接贴图；贴到边缘时把旧像素整体平移复用，只重画新露出的带区
-    // （48px 宽 ≈ 10ms）。带区总是「新」世界区域——带内的边整条画（含落在
-    // 旧区域的尾部）不会重复叠加：那时它的另一端点还在缓冲区外、之前没画过。
+    // （48px 宽 ≈ 5~27ms）。带区绘制整体裁剪在带区内（见 paintTopology），
+    // 整条重画的边不会把旧区域再叠一遍。
     let dx = Math.round((topoView.viewX - topoBuf.x0) * z);
     let dy = Math.round((topoView.viewY - topoBuf.y0) * z);
     const MARGIN = 16, SHIFT = 48;
@@ -1016,6 +1049,8 @@ function renderTopology() {
   topoView.visible = countNodesInRect(topoView.viewX, topoView.viewY,
     topoView.viewX + vw, topoView.viewY + vh);
   topoView.edgeTotal = topoView.edges.length;
+  topoView.edgeDrawn = countEdgesInView(topoView.viewX, topoView.viewY,
+    topoView.viewX + vw, topoView.viewY + vh);
   updateTopoHud();
 }
 
