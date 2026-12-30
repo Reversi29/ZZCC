@@ -17,6 +17,23 @@ let topoGraphCache = null; // 拓扑图数据缓存（供明细表渲染）
 // 走 O(n) 确定性网格布局，秒开。可用 ?layout=force 强制力导向做调试。
 const TOPO_FORCE_MAX = 2500;
 
+// ── 世界几何标定（2026-12-30）──
+// 1 个突触步长(step) = TOPO_STEP_WORLD 世界单位（= 网格行距）；网格单元
+// 22×21 ≈ 1.05 step²。zoom=1 时 1 世界单位 = 1 设备像素 → px/step = 21·zoom。
+// 视口 W×H 像素在 zoom z 下覆盖世界面积 W·H/z² → 可见神经元 ≈ W·H/(462·z²)。
+// 最小缩放由「视口内最多显示 TARGET 个神经元」反解：
+//   z_min = sqrt(W·H / (462 · TARGET))
+// 实测（44.6k 节点、1400×500 CSS @dpr2 → W=2800,H=1000）：TARGET=8000 →
+// z_min=0.87（px/step≈18），视口 ≈8030 个神经元（全网的 18%）。旧下限
+// 0.02 会把 4.4 万节点 + 20 万边全部绘制，每帧几十万次 canvas 调用。
+const TOPO_CELL_W = 22;
+const TOPO_CELL_H = 21;
+const TOPO_STEP_WORLD = 21;      // 1 step = 21 世界单位（网格行距）
+const TOPO_CELL_AREA = TOPO_CELL_W * TOPO_CELL_H;   // 462 ≈ 1.05 step²
+const TOPO_MIN_NODES_DEFAULT = 8000;   // 最小缩放下视口内目标神经元数
+const TOPO_MIN_NODES_RANGE = [1000, 10000];  // 允许范围（?minnodes= 可调）
+const TOPO_RING_MIN_PX = 48;     // 预渲染环下限（设备像素）
+
 const topoView = {
   layout: null,     // 世界坐标布局 {id: {x, y, type}}
   layoutMode: '',   // 'force' | 'grid' | 'cache' — HUD 显示用
@@ -25,6 +42,11 @@ const topoView = {
   edges: [],
   worldW: 100,
   worldH: 100,
+  worldMinX: 0,     // 世界包围盒（平移夹紧用）
+  worldMinY: 0,
+  worldMaxX: 0,
+  worldMaxY: 0,
+  snapshotIso: '',  // 拓扑快照时间（后端 4h 刷新一次的快照）
   viewX: 0,        // 视口左上角（世界坐标）
   viewY: 0,
   zoom: 1,
@@ -32,6 +54,19 @@ const topoView = {
   lastX: 0,
   lastY: 0,
   visible: 0,       // 当前视口内实际渲染的节点数
+};
+
+// 预渲染缓冲区（2026-12-30）：覆盖「视口 + 一圈晶格」的离屏画布。
+// 平移时直接 drawImage 贴图，位移超过一圈才重绘——自动视窗/拖拽时
+// 不再每帧重画视口内全部节点与边。
+const topoBuf = {
+  canvas: null,
+  ctx: null,
+  x0: 0, y0: 0,     // 缓冲区左上角（世界坐标）
+  z: 0,             // 缓冲区对应的缩放
+  wpx: 0, hpx: 0,   // 缓冲区尺寸（设备像素）
+  layout: null,     // 布局引用（换了布局必须重绘）
+  valid: false,
 };
 
 // 神经元彩色阵列（横向，配原生滚动条当扩展拖拽条）
@@ -464,6 +499,12 @@ function drawTopology(graph) {
     edgeCount: (topoView.edges || []).length,
     layoutFromCache: topoView.layoutFromCache,
     zoom: topoView.zoom,
+    minZoom: topoMinZoom(),
+    minNodes: topoMinNodes(),
+    visible: topoView.visible,
+    bufNodes: topoBuf.nodes,
+    bufEdges: topoBuf.edges,
+    snapshotIso: topoView.snapshotIso,
     worldW: topoView.worldW,
     worldH: topoView.worldH,
     avgLenByStep: (() => {
@@ -493,14 +534,18 @@ function drawTopology(graph) {
     }
     topoView.worldW = Math.max(100, maxX - minX + 80);
     topoView.worldH = Math.max(100, maxY - minY + 80);
+    topoView.worldMinX = minX;
+    topoView.worldMinY = minY;
+    topoView.worldMaxX = maxX;
+    topoView.worldMaxY = maxY;
     // 初始视图：缩放到刚好装下整个网络（鸟瞰）。
     const fitZoom = Math.min(
       W / (maxX - minX + 80),
       H / (maxY - minY + 80),
     );
-    // 2026-12-30 修复：网格布局下 4.4 万节点世界宽约 2.5 万，fitZoom≈0.02，
-    // 旧代码下限 0.25 把它钳死 → 鸟瞰只看得到 5% 的神经元（HUD 实测
-    // 「视口 2112/44563」）。网格模式放开下限，真正全览。
+    // 2026-12-30：网格布局（4.4 万节点）不再鸟瞰全览——最小缩放由「视口
+    // 最多显示 TARGET 个神经元」反解（见 topoMinZoom），初始视图 = 下限
+    // 缩放并居中到网络中心（旧下限 0.02 会把 4.4 万节点全量绘制）。
     topoView.zoom = Math.max(topoMinZoom(), Math.min(1.5, fitZoom * 0.95)); // 留 5% 余量
     // ?zoom=N 调试入口：直接设定初始缩放（看节点清晰度用）
     const zp = new URLSearchParams(location.search).get('zoom');
@@ -508,9 +553,14 @@ function drawTopology(graph) {
       const z = parseFloat(zp);
       if (z > 0) topoView.zoom = Math.min(6, Math.max(topoMinZoom(), z));
     }
-    topoView.viewX = minX - 20;
-    topoView.viewY = minY - 20;
+    const vw0 = W / topoView.zoom, vh0 = H / topoView.zoom;
+    topoView.viewX = (minX + maxX) / 2 - vw0 / 2;
+    topoView.viewY = (minY + maxY) / 2 - vh0 / 2;
+    clampTopoView();
   }
+
+  topoView.snapshotIso = (graph && graph.snapshot_iso) || '';
+  topoBuf.valid = false;   // 换图/换布局 → 预渲染缓冲区作废
 
   renderTopology();
   renderNeuronStrip();
@@ -571,56 +621,73 @@ function renderNeuronStrip() {
   }, { passive: true });
 }
 
-// 视口内可见性判定（含余量）
-// 注意：画布缓冲区宽度（canvas.width，1400）≠ CSS 显示宽度（100%）。
-// 世界坐标 → 屏幕坐标要乘 zoom：toScreen(p) = (p - view) * zoom。
-// 屏幕可见范围 [0, W]，对应世界范围 [view, view + W/zoom]。
-// 故可见性判定必须除以 zoom，否则放大时视口外节点仍被绘制（2026-12-12）。
-function inViewport(p, W, H, margin) {
-  const m = margin || 40;
-  const vw = W / topoView.zoom;
-  const vh = H / topoView.zoom;
-  return p.x >= topoView.viewX - m && p.x <= topoView.viewX + vw + m &&
-         p.y >= topoView.viewY - m && p.y <= topoView.viewY + vh + m;
+// 世界矩形内节点计数（视口 HUD 用；44k 次简单比较 ≈ 0.3ms）
+function countNodesInRect(x0, y0, x1, y1) {
+  let n = 0;
+  const layout = topoView.layout;
+  for (const id in layout) {
+    const p = layout[id];
+    if (p.x >= x0 && p.x <= x1 && p.y >= y0 && p.y <= y1) n++;
+  }
+  return n;
 }
 
-function renderTopology() {
-  const canvas = document.getElementById('snn-graph');
-  if (!canvas) return;
-  const ctx = canvas.getContext('2d');
-  const W = canvas.width, H = canvas.height;
+// 平移夹紧：视口最多超出世界包围盒 15%（避免拖到空白处丢失上下文）
+function clampTopoView() {
+  const c = document.getElementById('snn-graph');
+  if (!c) return;
+  const W = c.width, H = c.height, z = topoView.zoom || 1;
+  const vw = W / z, vh = H / z;
+  const minX = topoView.worldMinX, minY = topoView.worldMinY;
+  const maxX = topoView.worldMaxX, maxY = topoView.worldMaxY;
+  if (!(maxX > minX) || !(maxY > minY)) return;
+  const pad = 0.15;
+  if (vw >= (maxX - minX) * (1 + pad * 2)) {
+    topoView.viewX = (minX + maxX) / 2 - vw / 2;
+  } else {
+    topoView.viewX = Math.min(Math.max(topoView.viewX, minX - vw * pad),
+      maxX - vw * (1 - pad));
+  }
+  if (vh >= (maxY - minY) * (1 + pad * 2)) {
+    topoView.viewY = (minY + maxY) / 2 - vh / 2;
+  } else {
+    topoView.viewY = Math.min(Math.max(topoView.viewY, minY - vh * pad),
+      maxY - vh * (1 - pad));
+  }
+}
+
+// 预渲染：把世界矩形 [x0, x0+wpx/z] × [y0, y0+hpx/z] 画进离屏画布。
+// 调用方保证画的是「视口 + 一圈晶格」（环），返回矩形内节点/边计数。
+function paintTopology(ctx, x0, y0, wpx, hpx, z) {
   const layout = topoView.layout;
-  if (!layout) return;
-
-  ctx.clearRect(0, 0, W, H);
   ctx.fillStyle = '#0d1117';
-  ctx.fillRect(0, 0, W, H);
+  ctx.fillRect(0, 0, wpx, hpx);
+  const x1 = x0 + wpx / z, y1 = y0 + hpx / z;
+  const toScreen = (p) => ({ x: (p.x - x0) * z, y: (p.y - y0) * z });
 
-  const z = topoView.zoom;
-  const vx = topoView.viewX, vy = topoView.viewY;
-  const toScreen = (p) => ({ x: (p.x - vx) * z, y: (p.y - vy) * z });
-
-  // 视口内节点集合
+  // 缓冲区矩形内节点集合
   const visibleNodes = [];
   const visibleIds = new Set();
   for (const n of topoView.nodes) {
     const p = layout[n.id];
     if (!p) continue;
-    if (inViewport(p, W, H, 40)) {
+    if (p.x >= x0 && p.x <= x1 && p.y >= y0 && p.y <= y1) {
       visibleNodes.push(n);
       visibleIds.add(n.id);
     }
   }
-  topoView.visible = visibleNodes.length;
 
   // 边渲染（2026-12-13 用户「边也画出来」）
   // 旧实现两个硬伤：
   //  1. weight 有负值（抑制边，生产实测最低 -2.0），alpha = 0.08 + w*0.1
   //     算出负数 → canvas rgba 负 alpha 无效 → 抑制边直接不显示。
   //  2. edgeCap=5000 只画前 5000 条（生产 9782 边），拓扑信息损失近半。
-  // step 分布实测 step=1 占 99.0%（9685/9782），分级跳过几乎无用，已去掉。
   // 现全画 + 按 |weight| 设不透明度 + 兴奋/抑制分色 + 线宽按 zoom 补偿。
-  let edgeDrawn = 0;
+  const vx0 = topoView.viewX, vy0 = topoView.viewY;
+  let edgeDrawn = 0, edgeInView = 0;
+  const _cv = document.getElementById('snn-graph');
+  const _vx1 = vx0 + (_cv ? _cv.width : wpx) / z;
+  const _vy1 = vy0 + (_cv ? _cv.height : hpx) / z;
   for (const e of topoView.edges) {
     const a = layout[e.source];
     const b = layout[e.target];
@@ -632,8 +699,6 @@ function renderTopology() {
     const stepT = Math.min(1, (step - 1) / 7);
     // 兴奋边（w>0）蓝灰，抑制边（w<0）亮紫红——负权重必须用 Math.abs，
     // 否则 alpha 为负、canvas 不画（实测抑制边全丢）。
-    // 抑制边仅 36 条（0.4%），用更饱和紫红 + 更粗线，让它们在灰蓝海洋中
-    // 突出可见（用户 2026-12-13「边也画出来」需能看到抑制连接）。
     const mag = Math.abs(w);
     const alpha = w < 0 ? 0.75 : Math.min(0.62, 0.16 + mag * 0.18);
     const r = w < 0 ? 240 : Math.round(139 + stepT * (248 - 139));
@@ -650,10 +715,9 @@ function renderTopology() {
     ctx.lineTo(pb.x, pb.y);
     ctx.stroke();
     edgeDrawn++;
+    if (a.x >= vx0 && a.x <= _vx1 && a.y >= vy0 && a.y <= _vy1 &&
+        b.x >= vx0 && b.x <= _vx1 && b.y >= vy0 && b.y <= _vy1) edgeInView++;
   }
-  ctx.lineWidth = 0.6;
-  topoView.edgeDrawn = edgeDrawn;
-  topoView.edgeTotal = topoView.edges.length;
   ctx.lineWidth = 0.6;
 
   // 节点
@@ -673,9 +737,7 @@ function renderTopology() {
     const sp = toScreen(p);
     const type = n.neuron_type || n.type || 'hidden';
     const color = typeColor[type] || '#8b949e';
-    // 2026-12-27：缩放很小时不再整块跳过（旧代码 r<1.5 直接 continue，
-    // 大网络鸟瞰 zoom=0.25 时 r=1.35 → 整张图一个节点都不画，空白）。
-    // 改为最小半径 1px 的点，保证鸟瞰可见；此时节点数极多，用低开销批量画。
+    // 最小半径 1px：缩放很小时也保证鸟瞰可见（节点数已被最小缩放封顶）。
     const r = Math.max(1, (type === 'output' ? 8 : type === 'input' ? 6 : 5) * z);
 
     ctx.beginPath();
@@ -703,15 +765,63 @@ function renderTopology() {
       ctx.fillText(String(n.id), sp.x, sp.y + (r + 12 * z));
     }
   }
+  return { nodes: visibleNodes.length, edges: edgeDrawn, viewEdges: edgeInView };
+}
 
+function renderTopology() {
+  const canvas = document.getElementById('snn-graph');
+  if (!canvas) return;
+  const ctx = canvas.getContext('2d');
+  const W = canvas.width, H = canvas.height;
+  const layout = topoView.layout;
+  if (!layout) return;
+  const z = topoView.zoom;
+  const vw = W / z, vh = H / z;
+
+  // 预渲染环：一圈晶格（22·z 设备像素），下限 48px 保证平移不抖。
+  // 缓冲区覆盖「视口 + 四周各一环」；平移时直接贴图，位移超过环才重绘。
+  const ringPx = Math.max(TOPO_RING_MIN_PX, Math.round(TOPO_CELL_W * z));
+  const wpx = W + 2 * ringPx, hpx = H + 2 * ringPx;
+  const need = !topoBuf.valid || topoBuf.layout !== layout || topoBuf.z !== z
+    || topoBuf.wpx !== wpx || topoBuf.hpx !== hpx
+    || topoView.viewX < topoBuf.x0 || topoView.viewX + vw > topoBuf.x0 + wpx / z
+    || topoView.viewY < topoBuf.y0 || topoView.viewY + vh > topoBuf.y0 + hpx / z;
+  if (need) {
+    if (!topoBuf.canvas) {
+      topoBuf.canvas = document.createElement('canvas');
+      topoBuf.ctx = topoBuf.canvas.getContext('2d');
+    }
+    if (topoBuf.canvas.width !== wpx) topoBuf.canvas.width = wpx;
+    if (topoBuf.canvas.height !== hpx) topoBuf.canvas.height = hpx;
+    topoBuf.x0 = topoView.viewX - ringPx / z;
+    topoBuf.y0 = topoView.viewY - ringPx / z;
+    topoBuf.z = z; topoBuf.wpx = wpx; topoBuf.hpx = hpx; topoBuf.layout = layout;
+    const stats = paintTopology(topoBuf.ctx, topoBuf.x0, topoBuf.y0, wpx, hpx, z);
+    topoBuf.nodes = stats.nodes;
+    topoBuf.edges = stats.edges;
+    topoView.edgeDrawn = stats.viewEdges;
+    topoBuf.valid = true;
+  }
+  // 贴到主画布（整数像素偏移，避免插值模糊）
+  const sx = Math.round((topoView.viewX - topoBuf.x0) * z);
+  const sy = Math.round((topoView.viewY - topoBuf.y0) * z);
+  ctx.clearRect(0, 0, W, H);
+  ctx.drawImage(topoBuf.canvas, sx, sy, W, H, 0, 0, W, H);
+
+  topoView.visible = countNodesInRect(topoView.viewX, topoView.viewY,
+    topoView.viewX + vw, topoView.viewY + vh);
+  topoView.edgeTotal = topoView.edges.length;
   updateTopoHud();
 }
 
-// 视口 HUD（当前可见/总数 + 缩放）
+// 视口 HUD（当前可见/总数 + 缩放 + 步长标定 + 快照时间）
 function updateTopoHud() {
   const el = document.getElementById('topo-hud');
   if (!el) return;
+  const pxPerStep = (TOPO_STEP_WORLD * topoView.zoom).toFixed(0);
   el.textContent = `视口 ${topoView.visible}/${topoView.nodes.length} 节点 · 边 ${topoView.edgeDrawn ?? 0}/${topoView.edgeTotal ?? topoView.edges.length} · 缩放 ${(topoView.zoom * 100).toFixed(0)}%` +
+    ` · 1步长≈${pxPerStep}px` +
+    (topoView.snapshotIso ? ` · 快照 ${topoView.snapshotIso.slice(5, 16).replace('T', ' ')}Z` : '') +
     ` · ${topoView.layoutMode || '?'}` +
     (topoView.layoutMs ? `（${topoView.layoutMs}ms）` : '');
 }
@@ -727,10 +837,29 @@ function updateTopoHud() {
 let topoWindowBound = false;
 let topoRenderPending = false;
 
+function topoMinNodes() {
+  let n = TOPO_MIN_NODES_DEFAULT;
+  try {
+    const q = new URLSearchParams(location.search).get('minnodes');
+    if (q) n = parseFloat(q);
+  } catch (e) { /* 忽略 */ }
+  if (!(n > 0)) n = TOPO_MIN_NODES_DEFAULT;
+  return Math.max(TOPO_MIN_NODES_RANGE[0], Math.min(TOPO_MIN_NODES_RANGE[1], n));
+}
+
+// 最小缩放（2026-12-30）：不再允许缩到「看见全部 4.4 万神经元」。
+// 视口 W×H 像素在 zoom z 下覆盖世界面积 W·H/z²，除以网格单元面积
+// （22×21=462 世界单位² ≈ 1.05 步长²）即视口内神经元数：
+//   可见数 ≈ W·H / (462 · z²)  →  令其 = TARGET 反解 z_min
+// 即「1 步长 = 21·z 设备像素」，z_min 由「视口最多 TARGET 个神经元」
+// 决定（?minnodes= 可调，范围 1000–10000）。小网络（力导向）维持 0.25。
 function topoMinZoom() {
-  // 网格布局（4.4 万节点）世界宽约 2.5 万，fit 缩放只有 ~0.02；
-  // 力导向/小网络维持 0.25 下限。2026-12-30。
-  return topoView.layoutMode === 'grid' ? 0.02 : 0.25;
+  if (topoView.layoutMode !== 'grid') return 0.25;
+  const c = document.getElementById('snn-graph');
+  const W = (c && c.width) || 1400;
+  const H = (c && c.height) || 500;
+  const z = Math.sqrt((W * H) / (TOPO_CELL_AREA * topoMinNodes()));
+  return Math.max(0.05, Math.min(2.0, z));
 }
 
 function requestTopoRender() {
@@ -769,6 +898,7 @@ function initTopoInteraction() {
       topoView.zoom = nz;
       topoView.viewX = wx - mx / nz;
       topoView.viewY = wy - my / nz;
+      clampTopoView();
       requestTopoRender();
     }, { passive: false });
     canvas.style.cursor = 'grab';
@@ -793,8 +923,11 @@ function initTopoInteraction() {
         }
         const fitZoom = Math.min(W / (maxX - minX + 80), H / (maxY - minY + 80));
         topoView.zoom = Math.max(topoMinZoom(), Math.min(1.5, fitZoom * 0.95));
-        topoView.viewX = minX - 20;
-        topoView.viewY = minY - 20;
+        // 居中到网络中心（不再贴左上角：网格布局最小缩放只覆盖局部）
+        const vw = W / topoView.zoom, vh = H / topoView.zoom;
+        topoView.viewX = (minX + maxX) / 2 - vw / 2;
+        topoView.viewY = (minY + maxY) / 2 - vh / 2;
+        clampTopoView();
         renderTopology();
       });
     }
@@ -816,6 +949,7 @@ function initTopoInteraction() {
       topoView.lastY = ev.clientY;
       topoView.viewX -= dx / topoView.zoom;
       topoView.viewY -= dy / topoView.zoom;
+      clampTopoView();
       requestTopoRender();
     });
     window.addEventListener('mouseup', () => {
@@ -836,6 +970,9 @@ function initTopoInteraction() {
         const dpr = window.devicePixelRatio || 1;
         c.width = Math.max(300, Math.round(r.width * dpr));
         c.height = Math.max(200, Math.round(r.height * dpr));
+        // 画布尺寸变了 → 最小缩放（由 W·H 反解）可能变化，重新夹紧
+        topoView.zoom = Math.max(topoView.zoom, topoMinZoom());
+        clampTopoView();
         renderTopology();
       }, 120);
     });

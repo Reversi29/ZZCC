@@ -1470,16 +1470,30 @@ async def brain_graph(
     }
 
 @router.get("/snn/graph")
-async def snn_graph(compact: int = 0):
+async def snn_graph(compact: int = 0, source: str = "snapshot"):
     """SNN 连接图（节点+边，供前端可视化）。
 
     ?compact=1 返回紧凑数组格式（节点 [id,type,fire] / 边 [s,t,w,step]），
     体积约降 60%；默认 0 保持旧的对象格式（向后兼容）。
     2026-12-30：同步重函数（~2s）改走线程池，不再阻塞事件循环。
+    2026-12-30 二改：看板拓扑图默认读「拓扑快照」（4 小时刷新一次的 gzip
+    备份，由后台任务写），不再每次遍历实时 44.6k 神经元 / 205k 边；
+    快照缺失时自动回退实时计算。`?source=live` 可强制实时（调试用）。
     """
+    if compact and source != "live":
+        body = await asyncio.to_thread(snn_mod.snn_region.graph_snapshot_json)
+        if body:
+            return Response(content=body, media_type="application/json")
     body = await asyncio.to_thread(
         snn_mod.snn_region.connection_graph_json, bool(compact))
     return Response(content=body, media_type="application/json")
+
+
+@router.post("/snn/graph/snapshot")
+async def snn_graph_snapshot():
+    """手动触发一次拓扑图快照（后台任务每 4 小时自动跑一次）。"""
+    meta = await asyncio.to_thread(snn_mod.snn_region.write_graph_snapshot)
+    return {"ok": bool(meta.get("ok")), "data": meta}
 
 
 @router.post("/snn/train")

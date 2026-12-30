@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import gzip
 import json
 import logging
 import math
@@ -8278,6 +8279,102 @@ class SNNRegion:
         if ttl > 0:
             self._graph_json_cache = {"key": key, "ts": time.time(), "data": body}
         return body
+
+    # ── 拓扑图快照（2026-12-30）───────────────────────────────
+    # 看板拓扑图（4.4 万节点 / 20.5 万边）不直接读实时 SNN：
+    #   · 实时遍历 44.6k 神经元 + 205k 边 + 序列化 ≈ 2s，且与学习/发育线程
+    #     并发写图有竞争（需 _GRAPH_LOCK 串行化，会拖慢推理）；
+    #   · 拓扑是「结构展示」，几小时粒度足够——每 4 小时由后台任务写一份
+    #     gzip 快照（备份语义），接口只读快照文件，零计算成本。
+    def graph_snapshot_path(self) -> str:
+        """拓扑图快照文件路径（与 snn_network.json 同目录）。"""
+        return self.save_path.replace(".json", "_graph_snapshot.json.gz")
+
+    def write_graph_snapshot(self, compact: bool = True) -> Dict[str, Any]:
+        """把当前连接图写成紧凑 gzip 快照（看板拓扑图数据源）。
+
+        持 _GRAPH_LOCK 取图（避免与学习/发育线程并发改图），序列化后
+        原子替换（tmp + os.replace），读侧永远看到完整文件。
+        返回元信息（ok / nodes / edges / bytes / snapshot_ts）。
+        """
+        path = self.graph_snapshot_path()
+        try:
+            with _GRAPH_LOCK:
+                payload = dict(self.connection_graph(compact=compact))
+            payload["ok"] = True
+            payload["snapshot_ts"] = time.time()
+            payload["snapshot_iso"] = time.strftime(
+                "%Y-%m-%dT%H:%M:%SZ", time.gmtime(payload["snapshot_ts"]))
+            body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+            raw = gzip.compress(body.encode("utf-8"), compresslevel=1)
+            tmp = path + ".tmp"
+            with open(tmp, "wb") as f:
+                f.write(raw)
+            os.replace(tmp, path)
+            self._graph_snapshot_cache = {"mtime": None, "size": None, "body": body}
+            meta = {
+                "ok": True, "path": path, "bytes": len(raw),
+                "body_bytes": len(body),
+                "nodes": len(payload.get("nodes", [])),
+                "edges": len(payload.get("edges", [])),
+                "snapshot_ts": payload["snapshot_ts"],
+            }
+            logger.info("snn: graph snapshot written (%s nodes / %s edges, %s bytes)",
+                        meta["nodes"], meta["edges"], meta["bytes"])
+            return meta
+        except Exception as e:
+            logger.warning("snn: graph snapshot failed: %s", str(e))
+            return {"ok": False, "error": str(e)}
+
+    def graph_snapshot_json(self, compact: bool = True) -> Optional[str]:
+        """读快照（已序列化 JSON 字符串）。文件缺失/损坏返回 None。
+
+        按文件 mtime+size 做内存缓存：看板轮询/刷新直接命中字符串，
+        不需要每次 gzip 解压（解压 5.5MB 约 60ms）。
+        """
+        path = self.graph_snapshot_path()
+        try:
+            st = os.stat(path)
+        except OSError:
+            return None
+        cache = getattr(self, "_graph_snapshot_cache", None)
+        if cache and cache.get("mtime") == st.st_mtime \
+                and cache.get("size") == st.st_size and cache.get("body"):
+            return cache["body"]
+        try:
+            with open(path, "rb") as f:
+                raw = f.read()
+            body = gzip.decompress(raw).decode("utf-8")
+            self._graph_snapshot_cache = {
+                "mtime": st.st_mtime, "size": st.st_size, "body": body}
+            return body
+        except Exception as e:
+            logger.warning("snn: graph snapshot read failed: %s", str(e))
+            return None
+
+    def graph_snapshot_meta(self) -> Dict[str, Any]:
+        """快照文件元信息（供 status/接口暴露：更新时间、大小、节点数）。"""
+        path = self.graph_snapshot_path()
+        try:
+            st = os.stat(path)
+        except OSError:
+            return {"exists": False, "path": path}
+        body = self.graph_snapshot_json()
+        info: Dict[str, Any] = {
+            "exists": True, "path": path, "bytes": st.st_size,
+            "mtime": st.st_mtime,
+            "age_s": round(time.time() - st.st_mtime, 1),
+        }
+        if body:
+            try:
+                d = json.loads(body)
+                info["nodes"] = len(d.get("nodes", []))
+                info["edges"] = len(d.get("edges", []))
+                info["snapshot_ts"] = d.get("snapshot_ts")
+                info["snapshot_iso"] = d.get("snapshot_iso")
+            except Exception:
+                pass
+        return info
 
     # 全局单例
     global_instance: Optional["SNNRegion"] = None

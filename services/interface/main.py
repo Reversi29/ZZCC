@@ -267,7 +267,44 @@ async def lifespan(app: FastAPI):
     except Exception as exc:
         _log.error("semantic_domain_warmup_failed", error=str(exc))
 
+    # 拓扑图快照（2026-12-30）：看板拓扑图不再直接读实时 SNN，改读 4 小时
+    # 刷新一次的 gzip 备份（44.6k 节点 / 205k 边实时遍历 + 序列化 ~2s，且需
+    # 与学习/发育线程抢图锁）。启动即写一份（缺失/过期时），之后每
+    # BRAIN_GRAPH_SNAPSHOT_INTERVAL_S 秒（默认 14400 = 4h）重写。
+    _graph_snapshot_task = None
+    try:
+        import asyncio as _aio_g
+        from services.brain.snn_region import snn_region as _snn_singleton_g
+
+        async def _graph_snapshot_loop():
+            _iv = 14400.0
+            try:
+                _iv = float(os.environ.get("BRAIN_GRAPH_SNAPSHOT_INTERVAL_S", "14400"))
+            except Exception:
+                _iv = 14400.0
+            _iv = max(60.0, _iv)
+            while True:
+                try:
+                    _meta = await _aio_g.to_thread(
+                        _snn_singleton_g.write_graph_snapshot)
+                    _log.info("snn_graph_snapshot", ok=_meta.get("ok"),
+                              nodes=_meta.get("nodes"), edges=_meta.get("edges"),
+                              bytes=_meta.get("bytes"), error=_meta.get("error"))
+                except Exception as _exc:
+                    _log.error("snn_graph_snapshot_failed", error=str(_exc))
+                await _aio_g.sleep(_iv)
+
+        _graph_snapshot_task = _aio_g.create_task(_graph_snapshot_loop())
+    except Exception as exc:
+        _log.error("snn_graph_snapshot_start_failed", error=str(exc))
+
     yield
+    # 停止拓扑快照后台任务（避免关机时还在写盘）
+    if _graph_snapshot_task is not None:
+        try:
+            _graph_snapshot_task.cancel()
+        except Exception:
+            pass
     try:
         from services.brain import brain_core
         await brain_core.stop()
