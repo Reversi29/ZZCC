@@ -4531,8 +4531,25 @@ class SNNRegion:
                 return None  # 无实际输出，预测误差不可算
 
             # 6. 预测误差：预测概率分布 vs 实际 one-hot 的 1 - 匹配概率
-            #    匹配概率 = 实际放电输出在预测分布中的总概率
-            match_prob = sum(pred_probs.get(o, 0.0) for o in actual_fired)
+            #    2026-12-30 口径修正（P3）：旧 match_prob 只测 precision ——
+            #    实际放电输出在预测分布中的总概率。predicted 候选全放电就是
+            #    1.0 → error 0 → teacher_aligned 1.0（熟输入「你好」实测：
+            #    predicted 12 个全中，但 actual 17 个里有 5 个没被预测到）。
+            #    改为 precision × recall 的 F1：
+            #      precision = Σ pred_probs[o] for o in actual_fired
+            #      recall    = |actual ∩ predicted| / |actual|
+            #    「预测了但没放电」（precision 低）与「放电了但没预测」（recall 低）
+            #    都会被惩罚。BRAIN_PRED_F1=0 可回退旧口径（诊断用）。
+            precision = sum(pred_probs.get(o, 0.0) for o in actual_fired)
+            _actual_set = set(actual_fired)
+            _pred_set = {o for o in predicted if predicted[o] > 0}
+            recall = (len(_actual_set & _pred_set) / len(_actual_set)
+                      if _actual_set else 0.0)
+            if os.environ.get("BRAIN_PRED_F1", "1") != "0":
+                match_prob = (2.0 * precision * recall / (precision + recall)
+                              if (precision + recall) > 0 else 0.0)
+            else:
+                match_prob = precision
             prediction_error = max(0.0, min(1.0, 1.0 - match_prob))
 
             # 7. 预测 top-1 与实际 top-1 是否一致（决策级匹配）
@@ -4547,6 +4564,8 @@ class SNNRegion:
                 "actual_top": actual_top,
                 "top_match": top_match,
                 "match_prob": round(match_prob, 4),
+                "precision": round(precision, 4),
+                "recall": round(recall, 4),
                 "pred_n_pos": sum(1 for v in predicted.values() if v > 0),
                 "pred_top_prob": round(pred_probs.get(pred_top, 0.0), 4),
                 "pred_second_prob": round(
@@ -5481,6 +5500,9 @@ class SNNRegion:
                 self._stats["prediction_top_prob"] = pred_info.get("pred_top_prob")
                 self._stats["prediction_second_prob"] = pred_info.get("pred_second_prob")
                 self._stats["prediction_actual_n"] = pred_info.get("actual_n")
+                # 2026-12-30：F1 口径诊断字段（precision=覆盖度 / recall=命中率）
+                self._stats["prediction_precision"] = pred_info.get("precision")
+                self._stats["prediction_recall"] = pred_info.get("recall")
 
             active = [n.id for n in self.snn.neurons
                       if n.last_fire_time >= 0 and (self.snn.time - n.last_fire_time) <= 10]
@@ -7117,7 +7139,8 @@ class SNNRegion:
             for _k in ("prediction_error", "prediction_match_prob",
                        "prediction_top_match", "prediction_n_pos",
                        "prediction_top_prob", "prediction_second_prob",
-                       "prediction_actual_n", "prediction_concept_relay_fired"):
+                       "prediction_actual_n", "prediction_concept_relay_fired",
+                       "prediction_precision", "prediction_recall"):
                 self._stats.pop(_k, None)
         except Exception as e:
             logger.warning("snn: stats load failed: %s", str(e))
@@ -7800,6 +7823,10 @@ class SNNRegion:
                 "rep_inconsistent_n": _dn,
                 "rep_same_ema": round(same, 4),
                 "rep_diff_ema": round(diff, 4),
+                # 2026-12-30：预测误差 F1 口径诊断（precision=覆盖度 / recall=命中率）
+                "prediction_error": round(pred_err, 4) if pred_err >= 0 else None,
+                "prediction_precision": s.get("prediction_precision"),
+                "prediction_recall": s.get("prediction_recall"),
             },
         }
 

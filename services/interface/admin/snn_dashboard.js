@@ -164,7 +164,7 @@ function drawSnn(container, status, graph, decisions) {
       <div class="card">
         <div class="card-label">预测编码</div>
         <div class="card-value sm">匹配率 ${(st.prediction_match_prob ?? 0).toFixed(2)}</div>
-        <div class="card-sub">误差 ${st.prediction_error ?? '-'} · 中继放电 ${st.prediction_concept_relay_fired ?? 0}</div>
+        <div class="card-sub">误差 ${st.prediction_error ?? '-'} · P ${st.prediction_precision ?? '-'} / R ${st.prediction_recall ?? '-'} · 中继放电 ${st.prediction_concept_relay_fired ?? 0}</div>
       </div>
       <div class="card">
         <div class="card-label">学习率</div>
