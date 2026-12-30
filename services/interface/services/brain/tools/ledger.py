@@ -15,7 +15,7 @@
     features     当时的结构事实特征（list）
     guess        SNN 当时的猜测（语块文本）
     u            当时的不确定度
-    status       open | answered | failed | conflict | distilled
+    status       open | answered | failed | conflict | conflict_resolved | distilled
     asks         问过几次
     answer       最近一次老师答案（结构化）
     raw          老师原文
@@ -23,14 +23,28 @@
     distill      蒸馏记录 {target, epochs, ok}
     created_ts / last_ts / next_review_ts / review_stage
 
+冲突复审（resolve_conflict）：
+    accept="teacher" → 状态 conflict_resolved（复审裁定老师对：重新给提问配额，
+                       可重新问 / 重新蒸馏；仍受 max_asks / cooldown / budget 约束）
+    accept="dict"    → 状态保持 conflict（继续隔离，不再问）
+    被裁定的样本从 entries[key]["conflicts"] 与 conflict_samples 里移出，
+    归档到 resolved_conflicts（每个样本带 resolve: {accept, note, ts}）。
+
+落盘：
+    save(path) 原子写（<path>.tmp → os.replace）；load(path) 坏文件/缺失 → 空账本。
+
 环境变量：
     BRAIN_TEACHER_BUDGET       账本总提问预算（默认 20）
     BRAIN_TEACHER_MAX_PER_KEY  同一个问题最多问几次（默认 2）
     BRAIN_TEACHER_COOLDOWN_S   同一问题两次提问的最小间隔秒数（默认 60）
+    BRAIN_TEACHER_LEDGER_FILE  账本落盘路径（优先于 BRAIN_CONFIG_DIR）
+    BRAIN_CONFIG_DIR           配置目录（默认 /app/config_data），账本默认放
+                               <dir>/teacher_ledger.json
 """
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -38,6 +52,9 @@ from typing import Any, Dict, List, Optional, Tuple
 _DEFAULT_BUDGET = 20
 _DEFAULT_MAX_PER_KEY = 2
 _DEFAULT_COOLDOWN_S = 60.0
+_DEFAULT_CONFIG_DIR = "/app/config_data"
+_DEFAULT_LEDGER_NAME = "teacher_ledger.json"
+_RESOLVE_ACCEPT = ("teacher", "dict")
 # 复习间隔（单位：review_unit_s，默认 1 天）：答过之后 1 / 3 / 7 / 15 天回炉
 _REVIEW_STEPS = (1, 3, 7, 15)
 
@@ -77,6 +94,7 @@ class QuestionLedger:
         self.entries: Dict[str, Dict[str, Any]] = {}
         self.asked = 0              # 实际发出的提问次数（预算计数）
         self.conflict_samples: List[Dict[str, Any]] = []
+        self.resolved_conflicts: List[Dict[str, Any]] = []   # 复审归档（带 resolve）
 
     # ── 去重键 ─────────────────────────────────────────────
     @staticmethod
@@ -112,7 +130,9 @@ class QuestionLedger:
         if e is not None:
             st = e.get("status")
             if st == "conflict":
+                # 冲突隔离中：复审裁定字典对之前不问
                 return False, "conflict"
+            # 注意：st == "conflict_resolved" 走下面的正常规则（max_asks / cooldown / budget）
             if st in ("answered", "distilled"):
                 # 到点复习：不再重复计 max_asks，但冷却与预算仍生效
                 if float(e.get("next_review_ts") or 0.0) > now:
@@ -187,6 +207,51 @@ class QuestionLedger:
         self.conflict_samples.append(sample)
         return e
 
+    def resolve_conflict(self, key: str, accept: str, note: str = "",
+                         now: Optional[float] = None) -> Optional[List[Dict[str, Any]]]:
+        """冲突复审：裁定老师对（accept="teacher"）或字典对（accept="dict"）。
+
+        - 把 entries[key]["conflicts"] 里的样本移出，归档到 self.resolved_conflicts，
+          每个样本加 resolve={accept, note, ts}；
+        - 同步从 self.conflict_samples 里移除该 key 的样本；
+        - accept=="teacher" → status="conflict_resolved"，asks 归零（重新给提问配额，
+          可重新问 / 重新蒸馏，仍受 max_asks / cooldown / budget 约束）；
+        - accept=="dict"    → status 保持 "conflict"（继续隔离，不再问）。
+        返回被处理的样本列表；该 key 没有冲突样本时返回 None。
+        """
+        if accept not in _RESOLVE_ACCEPT:
+            raise ValueError(
+                f"accept must be one of {_RESOLVE_ACCEPT}, got {accept!r}")
+        now = time.time() if now is None else float(now)
+        e = self.entries.get(key)
+        if not isinstance(e, dict):
+            return None
+        samples = list(e.get("conflicts") or [])
+        if not samples:
+            return None
+        moved: List[Dict[str, Any]] = []
+        for s in samples:
+            d = dict(s) if isinstance(s, dict) else {"sample": s}
+            d.setdefault("key", key)
+            d["resolve"] = {"accept": accept, "note": str(note or ""), "ts": now}
+            moved.append(d)
+        e["conflicts"] = []
+        self.resolved_conflicts.extend(moved)
+        # 从全局隔离池里移除该 key 的样本（同一对象 / 同 key 都清掉）
+        popped = {id(s) for s in samples}
+        self.conflict_samples = [
+            s for s in self.conflict_samples
+            if id(s) not in popped
+            and not (isinstance(s, dict) and s.get("key") == key)
+        ]
+        if accept == "teacher":
+            e["status"] = "conflict_resolved"
+            e["asks"] = 0          # 复审裁定老师对：重新给提问配额
+            e["next_review_ts"] = 0.0
+        else:
+            e["status"] = "conflict"
+        return moved
+
     def mark_distilled(self, key: str, target: str, epochs: int,
                        ok: bool = True) -> Optional[Dict[str, Any]]:
         e = self.entries.get(key)
@@ -229,19 +294,70 @@ class QuestionLedger:
             by_status[s] = by_status.get(s, 0) + 1
         return {"n_entries": len(self.entries), "asked": self.asked,
                 "budget": self.budget, "by_status": by_status,
-                "conflict_samples": len(self.conflict_samples)}
+                "conflict_samples": len(self.conflict_samples),
+                "resolved_conflicts": len(self.resolved_conflicts)}
 
     def to_dict(self) -> Dict[str, Any]:
         return {"budget": self.budget, "max_per_key": self.max_per_key,
                 "cooldown_s": self.cooldown_s, "asked": self.asked,
                 "entries": self.entries,
-                "conflict_samples": self.conflict_samples}
+                "conflict_samples": self.conflict_samples,
+                "resolved_conflicts": self.resolved_conflicts}
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "QuestionLedger":
+        data = data if isinstance(data, dict) else {}
         lg = cls(budget=data.get("budget"), max_per_key=data.get("max_per_key"),
                  cooldown_s=data.get("cooldown_s"))
-        lg.asked = int(data.get("asked", 0))
-        lg.entries = dict(data.get("entries") or {})
-        lg.conflict_samples = list(data.get("conflict_samples") or [])
+        lg.asked = int(data.get("asked", 0) or 0)
+        raw_entries = data.get("entries")
+        lg.entries = {str(k): v for k, v in (raw_entries or {}).items()
+                      if isinstance(v, dict)} if isinstance(raw_entries, dict) else {}
+        lg.conflict_samples = [s for s in (data.get("conflict_samples") or [])
+                               if isinstance(s, dict)]
+        lg.resolved_conflicts = [s for s in (data.get("resolved_conflicts") or [])
+                                 if isinstance(s, dict)]
         return lg
+
+    # ── 落盘 ───────────────────────────────────────────────
+    @staticmethod
+    def default_path() -> str:
+        """账本默认落盘路径：BRAIN_TEACHER_LEDGER_FILE 优先，否则 <BRAIN_CONFIG_DIR>/teacher_ledger.json。"""
+        p = os.environ.get("BRAIN_TEACHER_LEDGER_FILE")
+        if p:
+            return p
+        return os.path.join(os.environ.get("BRAIN_CONFIG_DIR", _DEFAULT_CONFIG_DIR),
+                            _DEFAULT_LEDGER_NAME)
+
+    def save(self, path: Optional[str] = None) -> str:
+        """原子写落盘：<path>.tmp 写完后 os.replace 覆盖；父目录不存在则创建。"""
+        path = path or self.default_path()
+        parent = os.path.dirname(os.path.abspath(path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(self.to_dict(), f, ensure_ascii=False, indent=1, default=str)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except Exception:
+                pass
+        os.replace(tmp, path)
+        return path
+
+    @classmethod
+    def load(cls, path: Optional[str] = None) -> "QuestionLedger":
+        """读回落盘账本；文件不存在 / JSON 损坏 → 空账本（不抛异常）。"""
+        path = path or cls.default_path()
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            return cls()
+        if not isinstance(data, dict):
+            return cls()
+        try:
+            return cls.from_dict(data)
+        except Exception:
+            return cls()
