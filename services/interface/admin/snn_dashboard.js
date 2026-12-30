@@ -740,16 +740,20 @@ function paintTopology(ctx, x0, y0, wpx, hpx, z) {
     const stepT = Math.min(1, (step - 1) / 7);
     // 兴奋边（w>0）蓝灰，抑制边（w<0）亮紫红——负权重必须用 Math.abs，
     // 否则 alpha 为负、canvas 不画（实测抑制边全丢）。
+    // 2026-12-30：力导向布局节点间距只有 1~2 世界单位、step=1 边长 21，
+    // 原来的 alpha 0.16+0.18·|w|（多数边 |w|≈0.3 → 0.21）和线宽下限 0.5
+    // 设备像素（dpr2 下 0.25 CSS px）在高分屏上基本看不见——HUD 统计
+    // 「边 165377/206154」但用户看不到线。抬高下限：alpha ≥0.32、线宽 ≥1。
     const mag = Math.abs(w);
-    const alpha = w < 0 ? 0.75 : Math.min(0.62, 0.16 + mag * 0.18);
-    const r = w < 0 ? 240 : Math.round(139 + stepT * (248 - 139));
+    const alpha = w < 0 ? 0.55 : Math.min(0.55, 0.28 + mag * 0.2);
+    const r = w < 0 ? 240 : Math.round(150 + stepT * (248 - 150));
     const g = w < 0 ? 70 : Math.round(148 - stepT * (148 - 100));
     const b2 = w < 0 ? 210 : Math.round(158 - stepT * (158 - 80));
     ctx.strokeStyle = `rgba(${r}, ${g}, ${b2}, ${alpha})`;
     // 线宽随 zoom 补偿：鸟瞰加粗（否则 0.24px 在缩放下不可见），
     // 放大时保持细线避免糊。抑制边额外 +0.8 加粗。
-    let lw = Math.max(0.5, Math.min(2.2, (0.5 + stepT * 0.6) / Math.max(0.6, z) * 1.3));
-    if (w < 0) lw = Math.min(3.0, lw + 0.8);
+    let lw = Math.max(1.0, Math.min(2.4, (0.5 + stepT * 0.6) / Math.max(0.6, z) * 1.3));
+    if (w < 0) lw = Math.min(2.6, lw + 0.4);
     ctx.lineWidth = lw;
     ctx.beginPath();
     ctx.moveTo(pa.x, pa.y);
@@ -796,10 +800,13 @@ function paintTopology(ctx, x0, y0, wpx, hpx, z) {
     ctx.lineWidth = 1;
     ctx.stroke();
 
+    // 活跃标记（fire_count>0 = 这个神经元放电过）：白圈半径跟着节点半径走。
+    // 旧写法 r + 3·z 在力导向布局下 z≈8 → 圈半径 32 设备像素（是节点半径的
+    // 4 倍），2000 个活跃节点画出来满屏白圈，把节点和边都盖住了。
     if (n.fire_count > 0) {
       ctx.beginPath();
-      ctx.arc(sp.x, sp.y, r + 3 * z, 0, Math.PI * 2);
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.5)';
+      ctx.arc(sp.x, sp.y, r * 1.35 + 1, 0, Math.PI * 2);
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.38)';
       ctx.lineWidth = 1;
       ctx.stroke();
     }
