@@ -226,6 +226,28 @@ def test_teacher_query_failures_are_swallowed():
     assert obs3["ok"] is False and obs3["error"] == "no llm"
 
 
+def test_teacher_query_timeout_is_enforced_and_swallowed():
+    """老师超时：按异常吞掉并计入重试，不拖死后台 worker（2026-12-30）。"""
+    async def slow(p):
+        await asyncio.sleep(0.5)
+        return _GOOD
+
+    t = TeacherTool(llm=slow, timeout=0.05, retries=0)
+    obs = asyncio.run(t.query({"char": "江", "text": "x"}))
+    assert obs["ok"] is False
+    assert "TimeoutError" in obs["error"] or "timeout" in obs["error"].lower()
+    assert obs["ms"] < 400          # 没有等到 0.5s
+    # 默认超时留足余量（实测真实 LLM 26–31s/次）
+    assert TeacherTool(llm=lambda p: _GOOD).timeout >= 60.0
+    # env 可调
+    os.environ["BRAIN_TOOL_TEACHER_TIMEOUT"] = "45"
+    try:
+        from services.brain.tools.teacher import _env_timeout
+        assert _env_timeout() == 45.0
+    finally:
+        os.environ.pop("BRAIN_TOOL_TEACHER_TIMEOUT", None)
+
+
 # ── 观察编码：只结构/关系 ──────────────────────────────────
 
 def test_encode_only_structural_relational():

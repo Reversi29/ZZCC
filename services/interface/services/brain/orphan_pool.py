@@ -497,6 +497,19 @@ class RecruitLedger:
                 self._records = self._records[-self.max_records:]
             self.save()
 
+    def add_many(self, recs: Iterable[RecruitRecord], *, grow: bool = False) -> None:
+        """批量记账（只落盘一次）；grow=True 时放宽容量以保留全部记录（存量回收用）。"""
+        recs = list(recs)
+        if not recs:
+            return
+        with self._lock:
+            self._records.extend(recs)
+            if grow:
+                self.max_records = max(self.max_records, len(self._records))
+            if len(self._records) > self.max_records:
+                self._records = self._records[-self.max_records:]
+            self.save()
+
     def records(self) -> List[RecruitRecord]:
         with self._lock:
             return list(self._records)
@@ -511,6 +524,7 @@ class RecruitLedger:
             "probation": sum(1 for r in recs if r.status == "probation"),
             "used": sum(1 for r in recs if r.status == "used"),
             "released": sum(1 for r in recs if r.status == "released"),
+            "reclaimed": sum(1 for r in recs if r.status == "reclaimed"),
             "last": [r.to_dict() for r in recs[-5:]],
         }
 
@@ -727,6 +741,143 @@ def release(snn, rec: RecruitRecord, pool: Optional[OrphanPool] = None) -> bool:
     if pool is not None:
         pool.release(rec.comp_id)
     logger.info("orphan_pool: released comp=%s (%s)", rec.comp_id, rec.rid)
+    return True
+
+
+def _component_nodes(snn, start: int, limit: int) -> Set[int]:
+    """无向 BFS：start 所在连通分量（节点数 > limit → 返回空集，表示已并入大网）。"""
+    seen: Set[int] = {int(start)}
+    dq = collections.deque([int(start)])
+    out_edges = snn.out_edges
+    in_edges = getattr(snn, "in_edges", {}) or {}
+    while dq:
+        u = dq.popleft()
+        for v in out_edges.get(u, ()):
+            if v not in seen:
+                seen.add(int(v))
+                dq.append(int(v))
+                if len(seen) > limit:
+                    return set()
+        for v in in_edges.get(u, ()):
+            if v not in seen:
+                seen.add(int(v))
+                dq.append(int(v))
+                if len(seen) > limit:
+                    return set()
+    return seen
+
+
+def reclaim(snn, *, pool: Optional[OrphanPool] = None,
+            ledger: Optional[RecruitLedger] = None,
+            max_paths: Optional[int] = None, dry_run: bool = False,
+            consumer: str = "reclaim", only_idle: bool = True) -> Dict[str, Any]:
+    """存量孤岛回收（清存量）：把空闲小分量拆成孤立节点，节点回空闲中继池。
+
+    与 recruit（征用）的区别：recruit 是「把一条路径接进主网」；reclaim 是
+    「把没人用的垃圾小树拆掉」，不删节点、只断边——节点本来就是未登记的填充
+    EXC，断边后自动成为 `free_relay_nodes`，供培育/征用当空闲中继。
+
+    只处理：池里 status == "free" 的路径；only_idle=True 时还要求分量内
+    所有节点 `fire_count == 0`（从没放过电的才是垃圾；有放电史的留给征用/培育）。
+    每个分量：无向 BFS 取完整节点集（超 max_comp → 说明已并入主网，跳过）→
+    记录原边 (step, weight, provenance) 与原阈值（可 undo_reclaim 回滚）→
+    断开分量内全部边（含分支，不只是最长路径）→ 池条目标 used + 台账记 reclaimed。
+
+    返回 {"ok": True, "reclaimed": n, "edges_removed": m, "skipped": k,
+          "nodes_freed": x, "records": [...], "dry_run": bool}。
+    """
+    pool = pool or get_pool(snn)
+    out_edges = snn.out_edges
+    cands = []
+    for p in pool.free_paths():
+        if only_idle:
+            try:
+                if any(int(snn.neurons[nid].fire_count) > 0 for nid in p.nodes):
+                    continue
+            except Exception:
+                continue
+        cands.append(p)
+    if max_paths is not None:
+        cands = cands[:max(0, int(max_paths))]
+
+    recs: List[RecruitRecord] = []
+    new_recs: List[RecruitRecord] = []
+    edges_removed = 0
+    nodes_freed = 0
+    skipped = 0
+    for p in cands:
+        comp = _component_nodes(snn, p.head, int(pool.max_comp))
+        if not comp:
+            skipped += 1
+            continue
+        orig: List[Tuple[int, int, int, float, str]] = []
+        for u in sorted(comp):
+            for v, conn in list(out_edges.get(u, {}).items()):
+                if int(v) in comp:
+                    orig.append((int(u), int(v), int(conn.step), float(conn.weight),
+                                 str(getattr(conn, "provenance", "native"))))
+        if dry_run:
+            edges_removed += len(orig)
+            nodes_freed += len(comp)
+            recs.append({"comp_id": p.comp_id, "nodes": len(comp),
+                         "edges": len(orig), "status": "dry_run"})
+            continue
+        orig_thr = {nid: float(snn.neurons[nid].threshold) for nid in comp}
+        for u, v, _st, _w, _pv in orig:
+            try:
+                snn.disconnect(int(u), int(v))
+            except Exception as exc:
+                logger.warning("orphan_pool: reclaim disconnect %s->%s failed: %s",
+                               u, v, exc)
+        rec = RecruitRecord(
+            rid=uuid.uuid4().hex[:12],
+            consumer=str(consumer),
+            comp_id=p.comp_id,
+            nodes=tuple(sorted(comp)),
+            steps=(),
+            orig=orig,
+            orig_threshold=orig_thr,
+            status="reclaimed",
+            note=f"reclaimed edges={len(orig)}",
+        )
+        p.status = "used"
+        p.consumer = str(consumer)
+        recs.append(rec.to_dict())
+        new_recs.append(rec)
+        edges_removed += len(orig)
+        nodes_freed += len(comp)
+    if ledger is not None and new_recs:
+        # 批量落盘一次；grow=True 保留全部回收记录（否则超 500 条会把早期记录裁掉、无法回滚）
+        ledger.add_many(new_recs, grow=True)
+    logger.info("orphan_pool: reclaim %d paths (%d edges removed, %d nodes freed, %d skipped, dry_run=%s)",
+                len(cands), edges_removed, nodes_freed, skipped, dry_run)
+    return {"ok": True, "reclaimed": len(cands) - skipped if not dry_run else len(recs),
+            "edges_removed": edges_removed, "skipped": skipped,
+            "nodes_freed": nodes_freed, "records": recs[:50],
+            "records_total": len(recs), "dry_run": bool(dry_run)}
+
+
+def undo_reclaim(snn, rec: RecruitRecord, pool: Optional[OrphanPool] = None) -> bool:
+    """回滚一次 reclaim：按记录恢复分量内原边 (step, weight, provenance) 与原阈值。"""
+    if rec.status != "reclaimed":
+        return False
+    for u, v, st, w, prov in rec.orig:
+        try:
+            snn.connect(int(u), int(v), weight=float(w), step=int(st),
+                        provenance=str(prov))
+        except Exception as exc:
+            logger.warning("orphan_pool: undo_reclaim connect %s->%s failed: %s",
+                           u, v, exc)
+    for nid in rec.nodes:
+        _restore_relay(snn, int(nid), float(rec.orig_threshold.get(int(nid), 1.0)),
+                       nid not in rec.newly_registered)
+    rec.status = "released"
+    if pool is not None:
+        p = pool.get(rec.comp_id)
+        if p is not None:
+            p.status = "free"
+            p.consumer = None
+    logger.info("orphan_pool: undo_reclaim comp=%s (%s)", rec.comp_id, rec.rid)
     return True
 
 

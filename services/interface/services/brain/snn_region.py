@@ -318,6 +318,13 @@ _WINDOW_FIRE_BOOST = 0.5
 # >=0.3 共 14954 条（mean=0.680）主干边。
 _REPRESENTATION_MATURE_MIN_W = 0.3
 
+# teacher_aligned 的 Laplace（Beta(2,2)）先验强度（2026-12-30）：
+# 原始口径 1 - dis/(agree+dis) 在小样本下会「假满分」（5/5 → 1.0 → readiness 虚高）。
+# 平滑口径 (agree + 2) / (agree + dis + 4)：5/5 → 0.778、1/1 → 0.6、
+# 42/1103 → 0.0397（与未平滑 0.038 基本一致，大样本时平滑可忽略）。
+# 无对比样本仍显式 0.0（没有证据不算对齐），不走先验。
+_ALIGN_PRIOR = 2.0
+
 # ── 语块生成层（阶段A：意图→语块→字符）────────────────────
 # 语块 ID 前缀：注册为 SNN 动态输出动作（与业务决策名不冲突）
 LEXEME_ACTION_PREFIX = "lexeme:"
@@ -7663,6 +7670,29 @@ class SNNRegion:
             pool=pool, ledger=(None if dry_run else self._orphan_ledger),
             dry_run=dry_run)
 
+    @_graph_serialized_sync
+    def orphan_reclaim(self, max_paths: Optional[int] = None, dry_run: bool = False,
+                       consumer: str = "api") -> dict:
+        """存量孤岛回收（POST /snn/orphan_pool/reclaim）：把空闲小分量拆成孤立节点。
+
+        只断边不删节点：节点（未登记的填充 EXC）回空闲中继池，供培育/征用。
+        只处理从没放过电的空闲路径（有放电史的留给征用/培育）。
+        """
+        from services.brain import orphan_pool as _op
+        pool = _op.get_pool(self.snn, force=True)
+        if self._orphan_ledger is not None:
+            _op.apply_ledger(pool, self._orphan_ledger)
+        res = _op.reclaim(
+            self.snn, pool=pool,
+            ledger=(None if dry_run else self._orphan_ledger),
+            max_paths=max_paths, dry_run=dry_run, consumer=consumer)
+        if self._orphan_ledger is not None and not dry_run:
+            try:
+                self._orphan_ledger.save()
+            except Exception:
+                pass
+        return res
+
     def _maybe_recruit_shortcut(self, active, outputs, early_info) -> None:
         """协调器兜底：SNN 没读出（槽无输出 / 预算提前读出）→ 征用一条定向链。
 
@@ -7941,6 +7971,7 @@ class SNNRegion:
             # 预测误差 0~1，低=自洽。teacher_align = 1 - 预测误差。
             # 加平滑：预测误差 0.5 时 teacher_align=0.5（中性）。
             teacher_align = max(0.0, min(1.0, 1.0 - pred_err))
+            teacher_align_raw = teacher_align   # 预测误差路径无小样本问题，不平滑
             agree = 0
             dis = 0  # 内生预测误差路径无外部对比统计
             null_shadow = 0
@@ -7958,8 +7989,12 @@ class SNNRegion:
                 agree, dis, null_shadow = self._load_shadow_compare_stats()
             total_comp = agree + dis
             if total_comp > 0:
-                teacher_align = 1.0 - (dis / total_comp)
+                # 2026-12-30 Laplace 平滑（去小样本「假满分」）：见 _ALIGN_PRIOR 注释。
+                # 原始值保留在 raw.teacher_align_raw 供对照/诊断。
+                teacher_align_raw = 1.0 - (dis / total_comp)
+                teacher_align = (agree + _ALIGN_PRIOR) / (total_comp + 2.0 * _ALIGN_PRIOR)
             else:
+                teacher_align_raw = 0.0
                 teacher_align = 0.0  # 无对比样本,视为未对齐
 
         # ── 指标 4: 固化度 ──────────────────────────────────
@@ -8085,6 +8120,8 @@ class SNNRegion:
                 "exploration_rate": explore,
                 "agreement": agree,
                 "disagreement": dis,
+                # 2026-12-30：teacher_aligned 平滑前原值（诊断用）
+                "teacher_align_raw": round(float(teacher_align_raw), 4),
                 # 2026-12-30：shadow 无输出而 main 有决策的次数（disagreement 里
                 # 有多少是「shadow 根本没输出」而不是「判得不一样」）。
                 # 该值占比高 = shadow 拓扑漂移，用 POST /brain/shadow/rederive 重建。

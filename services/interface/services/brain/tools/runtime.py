@@ -25,7 +25,7 @@
   BRAIN_TOOL_RUNTIME_PER_CHAR_S   同一个字两次探索的最小间隔秒（默认 1800）
   BRAIN_TOOL_RUNTIME_REVIEW_S     到点复习检查间隔秒（默认 1800）
   BRAIN_TOOL_DISTILL_EPOCHS       蒸馏轮数（默认 3）
-  BRAIN_TOOL_TEACHER_TIMEOUT      老师单次调用超时秒（默认 30）
+  BRAIN_TOOL_TEACHER_TIMEOUT      老师单次调用超时秒（默认 90；实测 LLM 26–31s/次）
   BRAIN_TEACHER_BUDGET            提问总预算（默认 20，账本文件里的值优先）
 """
 from __future__ import annotations
@@ -283,7 +283,7 @@ def build_runtime(region: Any, *, dict_tool: Any = None, teacher: Any = None,
                 teacher = TeacherTool(
                     llm=llm, ledger=ledger, dict_tool=dict_tool,
                     model=str((info or {}).get("model") or ""),
-                    timeout=_env_float("BRAIN_TOOL_TEACHER_TIMEOUT", 30.0),
+                    timeout=_env_float("BRAIN_TOOL_TEACHER_TIMEOUT", 90.0),
                     epochs=1, retries=1)
         except Exception as e:
             logger.warning("tool_runtime: teacher unavailable: %s", e)

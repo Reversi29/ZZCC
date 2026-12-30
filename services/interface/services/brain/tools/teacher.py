@@ -17,6 +17,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
 import logging
@@ -30,7 +31,22 @@ logger = logging.getLogger(__name__)
 _CJK = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
 _FENCE = re.compile(r"```[a-zA-Z]*\s*(.*?)```", re.S)
 
-_DEFAULT_TIMEOUT = 30.0
+
+def _env_timeout(default: float = 90.0) -> float:
+    """老师单次调用超时秒（环境变量 BRAIN_TOOL_TEACHER_TIMEOUT 可调）。
+
+    2026-12-30 实测真实 LLM 单次 26–31s（sensenova-6.8-flash-lite），
+    原默认 30s 几乎没有余量（偶发超时会让这次提问白费）。默认提到 90s
+    （约 3× 最慢观测），仍可在 env 里改小/改大。
+    """
+    try:
+        v = float(os.environ.get("BRAIN_TOOL_TEACHER_TIMEOUT", "") or default)
+        return v if v > 0 else default
+    except Exception:
+        return default
+
+
+_DEFAULT_TIMEOUT = 90.0
 _DEFAULT_EPOCHS = 3
 
 # ── 老师提示词 ───────────────────────────────────────────
@@ -233,13 +249,22 @@ class TeacherTool:
             try:
                 raw = self.llm(prompt)
                 if inspect.isawaitable(raw):
-                    raw = await raw
+                    # 老师单次调用超时：超时按异常处理（计入重试），不拖死后台 worker
+                    raw = await asyncio.wait_for(raw, timeout=self.timeout)
                 raw = raw if isinstance(raw, str) else str(raw or "")
                 last_err = ""
                 break
             except Exception as e:      # 老师挂了不能打断 SNN 主流程
                 last_err = f"llm: {type(e).__name__}: {e}"
                 logger.warning("teacher llm failed: %s", last_err)
+                # 协程可能已被 wait_for 取消/仍未 await：关掉并清空，避免把
+                # coroutine 对象当回答交给 parse_answer（2026-12-30 实测触发）
+                try:
+                    if inspect.iscoroutine(raw):
+                        raw.close()
+                except Exception:
+                    pass
+                raw = None
         ms = round((time.time() - t0) * 1000, 1)
         if raw is None:
             return {"ok": False, "error": last_err or "llm: unknown", "question": question,
@@ -455,7 +480,7 @@ def load_llm_config(config_path: Optional[str] = None) -> Dict[str, Any]:
 class _LLMClient:
     """最小 LLM 调用器：只复用 ReasoningEngine 的协议实现（不建整个推理引擎）。"""
 
-    def __init__(self, cfg: Dict[str, Any]) -> None:
+    def __init__(self, cfg: Dict[str, Any], timeout: Optional[float] = None) -> None:
         from services.brain.reasoning import ReasoningEngine
         self._call_llm = ReasoningEngine._call_llm.__get__(self)
         self._call_openai = ReasoningEngine._call_openai.__get__(self)
@@ -470,17 +495,23 @@ class _LLMClient:
             self.llm_temperature = float(cfg.get("temperature", 0.3))
         except Exception:
             self.llm_temperature = 0.3
+        # HTTP 请求超时与 TeacherTool.timeout 同源（BRAIN_TOOL_TEACHER_TIMEOUT）
+        self.timeout = float(timeout) if timeout is not None else _env_timeout()
 
     async def call(self, prompt: str) -> str:
-        return await self._call_llm(prompt, timeout=_DEFAULT_TIMEOUT)
+        return await self._call_llm(prompt, timeout=self.timeout)
 
 
-def make_llm_callable(config_path: Optional[str] = None):
-    """按配置建一个 (prompt→str) 的 async 调用器。没配置返回 (None, {})。"""
+def make_llm_callable(config_path: Optional[str] = None,
+                      timeout: Optional[float] = None):
+    """按配置建一个 (prompt→str) 的 async 调用器。没配置返回 (None, {})。
+
+    timeout 缺省读 BRAIN_TOOL_TEACHER_TIMEOUT（默认 90s）；传入则覆盖。
+    """
     cfg = load_llm_config(config_path)
     if not cfg.get("api_key"):
         return None, {}
-    cli = _LLMClient(cfg)
+    cli = _LLMClient(cfg, timeout=timeout)
     info = {"model": cli.llm_model, "api_base": cli.llm_api_base,
-            "protocol": cli.llm_protocol}
+            "protocol": cli.llm_protocol, "timeout": cli.timeout}
     return cli.call, info

@@ -181,6 +181,91 @@ class TestRecruit(unittest.TestCase):
         self.assertFalse(res["ok"])
 
 
+class TestReclaim(unittest.TestCase):
+    """存量孤岛回收（reclaim / undo_reclaim）。"""
+
+    def _ledger(self, td):
+        return op.RecruitLedger(os.path.join(td, "ledger.json"))
+
+    def test_reclaim_dry_run_no_mutation(self):
+        snn = _mk_snn()
+        pool = op.build_pool(snn, max_comp=8)
+        with tempfile.TemporaryDirectory() as td:
+            led = self._ledger(td)
+            res = op.reclaim(snn, pool=pool, ledger=led, dry_run=True)
+            self.assertTrue(res["dry_run"])
+            self.assertEqual(res["reclaimed"], 2)
+            self.assertEqual(res["edges_removed"], 4)
+            self.assertEqual(res["nodes_freed"], 6)
+            self.assertEqual(len(led.records()), 0)
+        # 图未变
+        self.assertIn(501, snn.out_edges)
+        self.assertEqual(len(op.build_pool(snn, max_comp=8).paths), 2)
+        self.assertEqual(pool.free_paths()[0].status, "free")
+
+    def test_reclaim_disconnects_and_frees_nodes(self):
+        snn = _mk_snn()
+        pool = op.build_pool(snn, max_comp=8)
+        with tempfile.TemporaryDirectory() as td:
+            led = self._ledger(td)
+            res = op.reclaim(snn, pool=pool, ledger=led, consumer="test")
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["reclaimed"], 2)
+            self.assertEqual(res["skipped"], 0)
+            self.assertEqual(res["edges_removed"], 4)
+            self.assertEqual(res["nodes_freed"], 6)
+            st = led.stats()
+            self.assertEqual(st["reclaimed"], 2)
+            self.assertEqual(st["total"], 2)
+            self.assertTrue(all(r["status"] == "reclaimed" for r in res["records"]))
+        for u in (500, 501, 502, 510):
+            self.assertEqual(len(snn.out_edges.get(u, {})), 0)
+        free = op.free_relay_nodes(snn)
+        for nid in (500, 501, 502, 503, 510):
+            self.assertIn(nid, free)
+        self.assertNotIn(511, free)          # 已登记节点不算空闲中继
+        self.assertEqual(len(op.build_pool(snn, max_comp=8).paths), 0)
+        for p in pool.paths:
+            self.assertEqual(p.status, "used")
+
+    def test_reclaim_only_idle_skips_fired(self):
+        snn = _mk_snn()
+        snn.neurons[502].fire_count = 3
+        pool = op.build_pool(snn, max_comp=8)
+        res = op.reclaim(snn, pool=pool, consumer="test")
+        self.assertEqual(res["reclaimed"], 1)
+        self.assertEqual(res["nodes_freed"], 2)      # 只剩 510→511
+        self.assertIn(501, snn.out_edges)            # 3 跳链保留
+        res2 = op.reclaim(snn, pool=pool, consumer="test", only_idle=False)
+        self.assertEqual(res2["reclaimed"], 1)
+        self.assertEqual(res2["nodes_freed"], 4)
+
+    def test_reclaim_max_paths(self):
+        snn = _mk_snn()
+        pool = op.build_pool(snn, max_comp=8)
+        res = op.reclaim(snn, pool=pool, max_paths=1, consumer="test")
+        self.assertEqual(res["reclaimed"], 1)
+        self.assertEqual(len(op.build_pool(snn, max_comp=8).paths), 1)
+
+    def test_undo_reclaim_restores_edges(self):
+        snn = _mk_snn()
+        pool = op.build_pool(snn, max_comp=8)
+        with tempfile.TemporaryDirectory() as td:
+            led = self._ledger(td)
+            res = op.reclaim(snn, pool=pool, ledger=led, consumer="test")
+            rec = [r for r in led.records() if 501 in r.nodes][0]
+            self.assertTrue(op.undo_reclaim(snn, rec, pool=pool))
+            self.assertEqual(rec.status, "released")
+            self.assertEqual(len(op.build_pool(snn, max_comp=8).paths), 1)
+            # 恢复的边保留 step / weight
+            conn = snn.out_edges[501][502]
+            self.assertEqual(int(conn.step), 2)
+            self.assertAlmostEqual(float(conn.weight), 0.5, places=6)
+            # 已释放的记录不能再回滚
+            self.assertFalse(op.undo_reclaim(snn, rec, pool=pool))
+        self.assertEqual(len(res["records"]), 2)
+
+
 class TestLedger(unittest.TestCase):
     def test_ledger_persist(self):
         with tempfile.TemporaryDirectory() as td:

@@ -1546,6 +1546,24 @@ async def snn_orphan_pool_recruit(request: dict):
         bool(request.get("dry_run", False)))
 
 
+@router.post("/snn/orphan_pool/reclaim")
+async def snn_orphan_pool_reclaim(request: dict):
+    """存量孤岛回收：把空闲小分量拆成孤立节点（节点回空闲中继池，不删节点）。
+
+    body: {"max_paths": 200, "dry_run": false}
+    只处理从没放过电的空闲路径；dry_run=True 只统计不写图。
+    """
+    def _opt_int(key):
+        v = request.get(key)
+        return int(v) if v is not None else None
+
+    return await asyncio.to_thread(
+        snn_mod.snn_region.orphan_reclaim,
+        _opt_int("max_paths"),
+        bool(request.get("dry_run", False)),
+        str(request.get("consumer") or "api"))
+
+
 @router.get("/snn/tools")
 async def snn_tools_status():
     """工具通道状态（2026-12-30）：运行时队列/计数/老师/账本 + 探针统计。

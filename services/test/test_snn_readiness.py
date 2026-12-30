@@ -87,8 +87,12 @@ print("\n[3] 教师分歧率 → teacher_aligned")
 r = _mk_region()
 r._stats["agreement"] = 99
 r._stats["disagreement"] = 1
-check("对齐≈0.99", abs(r.readiness_score()["components"]["teacher_aligned"] - 0.99) < 0.01,
-      f"got {r.readiness_score()['components']['teacher_aligned']}")
+rd3 = r.readiness_score()
+# 2026-12-30 Laplace 平滑（Beta(2,2)）：原始口径 0.99 仍保留在 raw，平滑后 (99+2)/(100+4)≈0.971
+check("对齐≈0.99（平滑后 ≈0.971）",
+      0.97 <= rd3["components"]["teacher_aligned"] < 0.99
+      and abs(rd3["raw"]["teacher_align_raw"] - 0.99) < 0.01,
+      f"got {rd3['components']['teacher_aligned']} raw={rd3['raw']['teacher_align_raw']}")
 
 # ── 4. 无对比样本 → 不虚高 ─────────────────────────────
 print("\n[4] 无对比样本 → teacher_aligned=0")

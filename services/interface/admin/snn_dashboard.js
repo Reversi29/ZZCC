@@ -314,6 +314,20 @@ function drawSnn(container, status, graph, decisions) {
       </div>
     </div>
 
+    <!-- 工具通道面板（查字典 → 问老师 → 蒸馏，2026-12-30） -->
+    <div class="panel">
+      <div class="panel-title">
+        <span>工具通道（查字典 / 问老师 / 蒸馏）</span>
+        <div style="display:flex;align-items:center;gap:10px">
+          <span id="tools-tag" class="tag tag-yellow">加载中</span>
+          <button class="btn btn-sm" onclick="refreshToolsPanel()">刷新</button>
+        </div>
+      </div>
+      <div class="panel-body" id="tools-panel-body">
+        <div class="loading">工具通道状态加载中...</div>
+      </div>
+    </div>
+
     <!-- SNN 拓扑可视化 -->
     <div class="panel">
       <div class="panel-title">
@@ -429,6 +443,9 @@ function drawSnn(container, status, graph, decisions) {
   // 2026-12-30 修复：发育状态面板旧代码只在点「刷新」时加载，首次进入
   // 一直停在「发育状态加载中...」。渲染时主动拉一次。
   refreshDevPanel();
+
+  // 工具通道面板（/brain/snn/tools）：渲染时主动拉一次
+  refreshToolsPanel();
 
   // 填充 readiness 分量（drawSnn 里未展示的 5 个分量）
   fillReadinessComponents(status);
@@ -2203,6 +2220,74 @@ async function refreshDevPanel() {
     `;
   } catch (e) {
     body.innerHTML = `<div class="error-box">发育状态加载失败：${e.message}</div>`;
+  }
+}
+
+// ── 工具通道面板（/brain/snn/tools，2026-12-30）──
+// 展示 SNN 自己的工具通道：不确定度探针 → 自动入队 → 后台 worker（查字典 → 问老师 → 蒸馏）。
+// 数据来自 GET /api/v1/brain/snn/tools（{ok, data}）。
+function _fmtEpoch(ts) {
+  if (!ts) return '-';
+  try { return new Date(ts * 1000).toLocaleTimeString('zh-CN', { hour12: false }); }
+  catch (e) { return String(ts); }
+}
+
+async function refreshToolsPanel() {
+  const body = document.getElementById('tools-panel-body');
+  const tag = document.getElementById('tools-tag');
+  if (!body) return;
+  try {
+    const resp = await apiGet('/brain/snn/tools');
+    const d = (resp && resp.data) ? resp.data : resp;
+    if (!d || d.enabled === false) {
+      if (tag) { tag.className = 'tag tag-yellow'; tag.textContent = '未启用'; }
+      body.innerHTML = '<div class="card-sub">工具通道未启用（BRAIN_TOOL_RUNTIME=0 或尚未初始化）</div>';
+      return;
+    }
+    const loop = d.loop || {};
+    const ledger = loop.ledger || {};
+    const stats = d.stats || {};
+    const last = stats.tool_explore_last || null;
+    const actions = loop.actions || {};
+    const actionText = Object.keys(actions).length
+      ? Object.entries(actions).map(([k, v]) => `${k}:${v}`).join(' · ') : '—';
+    const pending = (d.pending || []).join('、') || '—';
+    if (tag) {
+      tag.className = 'tag ' + (d.running ? 'tag-green' : 'tag-yellow');
+      tag.textContent = d.running ? '运行中' : '空闲';
+    }
+    const recent = (d.recent || []).slice().reverse();
+    body.innerHTML = `
+      <div class="grid" style="margin-bottom:8px">
+        <div class="card"><div class="card-label">探针触发</div><div class="card-value">${stats.tool_probe_calls ?? 0}</div><div class="card-sub">u ≥ 阈值的推理次数</div></div>
+        <div class="card"><div class="card-label">自动入队</div><div class="card-value ${(stats.tool_explore_submitted || 0) > 0 ? 'green' : ''}">${stats.tool_explore_submitted ?? 0}</div><div class="card-sub">SNN 不确定时自己提交</div></div>
+        <div class="card"><div class="card-label">提交 / 完成 / 失败</div><div class="card-value sm">${d.submitted ?? 0} / ${d.done ?? 0} / ${d.failed ?? 0}</div><div class="card-sub">队列 ${d.queued ?? 0}/${d.max_queue ?? '-'} · 待处理 ${pending}</div></div>
+        <div class="card"><div class="card-label">老师</div><div class="card-value sm">${d.has_teacher ? (d.teacher_model || '已挂载') : '未挂载'}</div><div class="card-sub">账本 asked ${ledger.asked ?? '-'} / budget ${ledger.budget ?? '-'}</div></div>
+        <div class="card"><div class="card-label">探索循环</div><div class="card-value sm">${loop.steps ?? 0} 步</div><div class="card-sub">问老师 ${loop.asked ?? 0} · 蒸馏 ${loop.distilled ?? 0} · 复习 ${loop.reviewed ?? 0}</div></div>
+        <div class="card"><div class="card-label">动作分布</div><div class="card-value sm">${actionText}</div><div class="card-sub">账本条目 ${ledger.n_entries ?? '-'} · 冲突 ${ledger.conflict_samples ?? 0}</div></div>
+      </div>
+      <div style="font-size:12px;color:var(--text-dim);margin-bottom:6px">
+        最近一次探针：${last ? `字「${last.char}」 u=${last.u} 原因=${last.probe_reason || '-'} 入队=${last.queued ? '是' : '否'} @ ${_fmtEpoch(last.ts)}` : '—'}
+      </div>
+      <table>
+        <thead><tr><th>时间</th><th>字</th><th>u</th><th>动作</th><th>原因</th><th>蒸馏</th><th>verdict</th><th>耗时</th></tr></thead>
+        <tbody>
+          ${recent.map(r => `<tr>
+            <td style="white-space:nowrap">${_fmtEpoch(r.ts)}</td>
+            <td>${r.char ?? '-'}</td>
+            <td>${r.u ?? '-'}</td>
+            <td>${r.action ?? '-'}</td>
+            <td>${r.reason ?? '-'}</td>
+            <td>${r.distilled ? '<span class="tag tag-green">是</span>' : '<span class="tag tag-yellow">否</span>'}</td>
+            <td>${r.verdict ?? '-'}</td>
+            <td>${r.ms != null ? (r.ms / 1000).toFixed(1) + 's' : '-'}</td>
+          </tr>`).join('') || '<tr><td colspan="8">暂无探索记录</td></tr>'}
+        </tbody>
+      </table>
+    `;
+  } catch (e) {
+    if (tag) { tag.className = 'tag tag-red'; tag.textContent = '加载失败'; }
+    body.innerHTML = `<div class="error-box">工具通道加载失败：${e.message}</div>`;
   }
 }
 
