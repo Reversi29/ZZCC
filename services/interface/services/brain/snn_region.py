@@ -7589,7 +7589,9 @@ class SNNRegion:
         导致主 readiness 的 teacher_aligned 结构性恒为 0.0。
         从 shadow 的统计文件回退读取，让教师自主接管评分反映真实学生分歧。
 
-        返回 (agree, dis)。读取失败返回 (0, 0)——保持原"无样本=未对齐"语义。
+        返回 (agree, dis, null_shadow)。读取失败返回 (0, 0, 0)——保持原"无样本=未对齐"语义。
+        null_shadow = shadow 无输出而 main 有决策的次数（2026-12-30 诊断用，
+        用于区分「shadow 真的判错」和「shadow 根本没输出」）。
         """
         try:
             shadow_stats_path = os.path.join(
@@ -7598,9 +7600,10 @@ class SNNRegion:
                 data = json.load(f)
             agree = float(data.get("agreement", 0))
             dis = float(data.get("disagreement", 0))
-            return agree, dis
+            null_shadow = float(data.get("null_shadow_calls", 0))
+            return agree, dis, null_shadow
         except Exception:
-            return 0.0, 0.0
+            return 0.0, 0.0, 0.0
 
     def readiness_score(self) -> dict:
         """自主接管 readiness 评分(0~1)。
@@ -7678,9 +7681,11 @@ class SNNRegion:
             teacher_align = max(0.0, min(1.0, 1.0 - pred_err))
             agree = 0
             dis = 0  # 内生预测误差路径无外部对比统计
+            null_shadow = 0
         else:
             agree = float(s.get("agreement", 0))
             dis = float(s.get("disagreement", 0))
+            null_shadow = float(s.get("null_shadow_calls", 0))
             # agreement/disagreement 只在 shadow region 的 _stats 里累加
             # (ShadowSNNRegion.reason 写 self._stats)。主 region 自身不积累
             # 对比统计 → 主 readiness 的 teacher_aligned 结构性恒为 0.0
@@ -7688,7 +7693,7 @@ class SNNRegion:
             # 让教师自主接管评分反映真实学生分歧。
             # shadow 自身调用时已有值，不会触发回退。
             if not (agree or dis):
-                agree, dis = self._load_shadow_compare_stats()
+                agree, dis, null_shadow = self._load_shadow_compare_stats()
             total_comp = agree + dis
             if total_comp > 0:
                 teacher_align = 1.0 - (dis / total_comp)
@@ -7818,6 +7823,10 @@ class SNNRegion:
                 "exploration_rate": explore,
                 "agreement": agree,
                 "disagreement": dis,
+                # 2026-12-30：shadow 无输出而 main 有决策的次数（disagreement 里
+                # 有多少是「shadow 根本没输出」而不是「判得不一样」）。
+                # 该值占比高 = shadow 拓扑漂移，用 POST /brain/shadow/rederive 重建。
+                "shadow_null_calls": int(null_shadow),
                 "ewc_mean": ewc_mean,
                 # 2026-12-30：self_consistent 口径诊断（same/diff 的样本数）
                 "rep_consistent_n": _cn,
@@ -8424,6 +8433,7 @@ class ShadowSNNRegion(SNNRegion):
             "disagreement": 0,
             "replay_count": 0,
             "null_shadow_calls": 0,
+            "null_main_calls": 0,
             "last_shadow_decision": "",
             "last_main_decision": "",
         })
@@ -8437,6 +8447,23 @@ class ShadowSNNRegion(SNNRegion):
         # 扰动只影响 shadow 自身网络,不触碰主 SNN。
         self._perturb_network()
         self._save_stats()  # 确保统计文件存在
+        # ── 拓扑漂移告警（2026-12-30）──
+        # shadow 平时几乎不长边（edges_added=0），主网络却在 relay 学习里
+        # 从 7k 涨到 20 万条；漂移过大后 shadow 驱动不了输出层，每次对比都
+        # 变成 shadow=None vs main=chat → teacher_aligned 塌到 0.04
+        # （readiness 0.4273 的根因）。启动时比一次规模，超阈值就提示重建。
+        try:
+            _main = self._read_main_network_dict()
+            if _main:
+                _me = len(_main.get("edges", []))
+                _se = sum(len(c) for c in self.snn.out_edges.values())
+                if _me > 0 and _se < _me * 0.25:
+                    logger.warning(
+                        "shadow: topology drift — shadow %d edges vs main %d "
+                        "(%.1f%%); consider POST /brain/shadow/rederive",
+                        _se, _me, 100.0 * _se / _me)
+        except Exception as _e:
+            logger.debug("shadow: drift check failed: %s", str(_e))
 
     def _derive_from_main_if_missing(self):
         """shadow 网络不存在时，从主 SNN 拓扑派生（而非 create_default）。
@@ -8518,10 +8545,100 @@ class ShadowSNNRegion(SNNRegion):
         except Exception:
             return  # 无统计文件，无需重置
         for k in ("agreement", "disagreement", "shadow_hits",
-                  "null_shadow_calls"):
+                  "null_shadow_calls", "null_main_calls"):
             stats[k] = 0
         with open(stats_path, "w", encoding="utf-8") as f:
             _json.dump(stats, f, ensure_ascii=False)
+
+    @staticmethod
+    def _read_main_network_dict():
+        """读当前主网络存档（bin 优先，回退 JSON），返回 dict 或 None。"""
+        import json as _json
+        config_dir = _default_brain_config_dir()
+        main_path = os.path.join(config_dir, "snn_network.json")
+        _mode = os.environ.get("BRAIN_SNN_BIN", "").strip().lower()
+        if _mode in ("read", "rw", "write"):
+            try:
+                from services.brain import netbin as _netbin
+                _p = _netbin.bin_path_for(main_path)
+                if os.path.exists(_p):
+                    return _netbin.read_bin(_p, verify=False)
+            except Exception as _e:
+                logger.warning("shadow: main bin read failed (%s), fallback json", str(_e))
+        if not os.path.exists(main_path):
+            return None
+        try:
+            with open(main_path, "r", encoding="utf-8") as f:
+                return _json.load(f)
+        except Exception as _e:
+            logger.warning("shadow: main json read failed: %s", str(_e))
+            return None
+
+    def rederive_from_main(self) -> dict:
+        """从当前主网络重新派生 shadow（修复拓扑漂移，2026-12-30）。
+
+        为什么需要（readiness 0.4273 排查）：
+          shadow 只在派生/回放训练时落盘，平时几乎不长边（edges_added=0）；
+          主网络经 relay 学习从 12-08 的 7k 边涨到 20 万条，shadow 停在 2.1 万条。
+          12-26 chat 路由改动（信号 type→chat，编码输入改走 [8,15,...]）后，
+          稀疏的 shadow 驱动不了输出层 32-37 → 每次对比都是 shadow=None vs
+          main=chat → disagreement 累计 1061（其中 865 次 null_shadow）→
+          teacher_aligned 塌到 0.0381 → readiness 0.4273。
+
+        重新派生 = 复制当前主拓扑（清 ewc/theta_ref）+ 重新异质化 + 对比统计归零。
+        只影响 shadow 自身，不触碰主网络。
+
+        Returns: {"ok": bool, "neurons": int, "edges": int, ...}
+        """
+        import json as _json
+        try:
+            main = self._read_main_network_dict()
+            if not main:
+                return {"ok": False, "error": "main network unreadable"}
+            shadow = _json.loads(_json.dumps(main))  # 深拷贝，不污染主网络
+            shadow["ewc_importance"] = {}
+            for e in shadow.get("edges", []):
+                e["theta_ref"] = 0.0
+                e["fire_rate_ema"] = 0.0
+                e["ewc"] = 0.0
+            # 先移走旧 .bin：load_snn 在 bin 模式下优先读 .bin，
+            # 不删会读到派生前的旧拓扑
+            try:
+                _old_bin = self.save_path.replace(".json", ".bin")
+                if os.path.exists(_old_bin):
+                    os.replace(_old_bin, _old_bin + ".bak.rederive")
+            except Exception as _e:
+                logger.warning("shadow: rederive old bin move failed: %s", str(_e))
+            with open(self.save_path, "w", encoding="utf-8") as f:
+                _json.dump(shadow, f, ensure_ascii=False)
+            # 清扰动标记：派生后要重新施加异质化（否则与主网络完全同源，零分歧）
+            try:
+                if os.path.exists(self._perturbed_flag_path):
+                    os.remove(self._perturbed_flag_path)
+            except Exception as _e:
+                logger.warning("shadow: rederive flag remove failed: %s", str(_e))
+            net = load_snn(self.save_path)
+            if net is None:
+                return {"ok": False, "error": "shadow reload failed"}
+            self.snn = net
+            self.snn.concept_freeze_start = _CONCEPT_NEURON_BASE
+            self.snn.post_step_hook = lambda _t: self._learn_relay_targets(self.snn.time)
+            self._perturb_network()
+            # 对比统计归零（内存 + 磁盘）：派生前的 agreement/disagreement
+            # 是旧拓扑下产生的，保留会永久污染 teacher_aligned
+            for _k in ("agreement", "disagreement", "shadow_hits",
+                       "null_shadow_calls", "null_main_calls"):
+                self._stats[_k] = 0
+            self._stats["last_shadow_decision"] = ""
+            self._stats["last_main_decision"] = ""
+            self._save_stats()
+            n_edges = sum(len(c) for c in self.snn.out_edges.values())
+            logger.info("shadow: rederived from main (%d neurons / %d edges)",
+                        len(self.snn.neurons), n_edges)
+            return {"ok": True, "neurons": len(self.snn.neurons), "edges": n_edges}
+        except Exception as e:
+            logger.warning("shadow: rederive failed: %s", str(e))
+            return {"ok": False, "error": str(e)}
 
     def _perturb_network(self, amplitude: float = 0.15, n_extra_edges: int = 4):
         """对 shadow 网络进行异质化:权重扰动 + 随机新增连接。
@@ -8630,9 +8747,13 @@ class ShadowSNNRegion(SNNRegion):
                     self._stats["disagreement"] = self._stats.get("disagreement", 0) + 1
             elif (shadow_decision and not main_decision) or (not shadow_decision and main_decision):
                 # 一方有输出另一方无--记录为 disagreement(带类型区分)
+                # 2026-12-30 修正：原实现两个分支都加 null_shadow_calls，
+                # 字段名与语义不符（分不清「shadow 无输出」还是「main 无输出」）。
+                # 现在按方向分别计数：null_shadow_calls = shadow 无输出而 main 有；
+                # null_main_calls = main 无输出而 shadow 有。
                 self._stats["disagreement"] = self._stats.get("disagreement", 0) + 1
                 if shadow_decision and not main_decision:
-                    self._stats["null_shadow_calls"] = self._stats.get("null_shadow_calls", 0) + 1
+                    self._stats["null_main_calls"] = self._stats.get("null_main_calls", 0) + 1
                 else:
                     self._stats["null_shadow_calls"] = self._stats.get("null_shadow_calls", 0) + 1
             if shadow_decision:

@@ -1067,6 +1067,23 @@ async def shadow_replay(
     return {"ok": True, **shadow_snn_region.replay_disagreements(limit=limit, dry_run=dry_run)}
 
 
+@router.post("/shadow/rederive")
+async def shadow_rederive(
+):
+    """从当前主网络重新派生 shadow（修复拓扑漂移，2026-12-30）。
+
+    shadow 平时几乎不长边（edges_added=0），主网络却在 relay 学习里从 7k
+    涨到 20 万条；漂移过大后 shadow 驱动不了输出层 → 每次对比都是
+    shadow=None vs main=决策 → teacher_aligned 塌到 ~0.04（readiness 0.4273
+    的根因）。重新派生 = 复制当前主拓扑（清 ewc/theta_ref）+ 重新异质化 +
+    对比统计归零。只影响 shadow，不触碰主网络。
+
+    注意：同步执行（读主网络 + 重写 shadow 存档，约 2~5s），期间阻塞事件循环
+    ——同时保证不会有 shadow.reason() 并发读写 self.snn。
+    """
+    return {"ok": True, **shadow_snn_region.rederive_from_main()}
+
+
 @router.get("/core/status")
 async def brain_core_status(
 ):
