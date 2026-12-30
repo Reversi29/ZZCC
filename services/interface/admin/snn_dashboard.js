@@ -95,9 +95,12 @@ const AUTO_RESUME_MS = 5000;  // 交互后暂停多久再继续
 // 神经元彩色阵列（横向，配原生滚动条当扩展拖拽条）
 const stripState = {
   nodes: [],       // 按 id 升序
-  visible: 0,
+  visible: 0,      // 当前页实际渲染的色块数
   box: 10,         // 方块边长
   gap: 2,
+  source: null,    // 排序/统计对应的节点数组（换图后重排、页码归零）
+  active: 0,       // fire_count>0 的神经元数（全量统计）
+  page: 0,         // 当前页（0 起，分页渲染）
 };
 
 function loadECharts() {
@@ -343,11 +346,13 @@ function drawSnn(container, status, graph, decisions) {
       </div>
 
       <!-- 神经元彩色阵列（网格换行，2026-12-13 用户要求「不要都堆在一行，多来几行」）：
-           全部神经元按 id 升序排成 grid 色块，按容器宽度自动换行，max-height:300px 后纵向滚动。
-           1592 节点在 447px 容器 → 每行 ≈31 格 → ≈52 行，纵向滚动条浏览。 -->
+           全部神经元按 id 升序排成 grid 色块，按容器宽度自动换行。
+           2026-12-30 性能修复：4.4 万+ 个色块一次性入 DOM 会卡顿 → 改为分页，
+           每页只渲染 STRIP_PAGE_SIZE 个色块 + 上一页/下一页/页码下拉。
+           行数/列数/总数/活跃数仍按全量统计显示。 -->
       <div class="neuron-strip-wrap">
         <div class="neuron-strip-hdr">
-          <span>神经元阵列（按 ID 升序，网格换行纵向浏览）</span>
+          <span>神经元阵列（按 ID 升序，网格换行 · 分页浏览）</span>
           <span class="neuron-strip-legend">
             <span class="nsl-item"><span class="nsl-dot" style="background:#58a6ff"></span>input</span>
             <span class="nsl-item"><span class="nsl-dot" style="background:#3fb950"></span>exc</span>
@@ -359,6 +364,7 @@ function drawSnn(container, status, graph, decisions) {
         </div>
         <div class="neuron-strip" id="neuron-strip"></div>
         <div class="neuron-strip-hud" id="neuron-strip-hud"></div>
+        <div class="neuron-strip-pager" id="neuron-strip-pager"></div>
         <div class="neuron-strip-hud" id="neuron-scroll-pos"></div>
       </div>
       <details class="topo-details" id="topo-nodes" hidden>
@@ -657,53 +663,132 @@ function drawTopology(graph) {
 // 「不要都堆在一行，多来几行」）。grid auto-fill 8px 固定列宽 + 2px gap，
 // max-height:300px 后纵向滚动。1592 节点在 447px 容器 → 每行 ≈31 格 → ≈52 行。
 // active（fire_count>0）块描白边。
+// 2026-12-30 性能修复：旧实现一次性 innerHTML 拼全部神经元（生产 44659 个
+// <span class="nsl-cell">，整页 4.5 万+ DOM 节点，页面卡顿/内存高）。改为分页：
+// 每页只渲染 STRIP_PAGE_SIZE 个色块 + 上一页/下一页/页码下拉，条带 DOM 节点数
+// 恒定为 O(每页格数)，与网络规模无关；总数/活跃数/行数仍按全量统计显示。
+const STRIP_PAGE_SIZE = 800;
+const STRIP_TYPE_COLOR = {
+  input: '#58a6ff',
+  exc: '#3fb950',
+  hidden: '#3fb950',
+  inh: '#d29922',
+  inhibitory: '#d29922',
+  mod: '#bc8cff',
+  output: '#f85149',
+  relay: '#bc8cff',
+};
+
 function renderNeuronStrip() {
   const strip = document.getElementById('neuron-strip');
   if (!strip) return;
   const nodes = topoView.nodes;
   if (!nodes || !nodes.length) return;
 
-  stripState.nodes = nodes.slice().sort((a, b) => a.id - b.id);
-  const typeColor = {
-    input: '#58a6ff',
-    exc: '#3fb950',
-    hidden: '#3fb950',
-    inh: '#d29922',
-    inhibitory: '#d29922',
-    mod: '#bc8cff',
-    output: '#f85149',
-    relay: '#bc8cff',
-  };
+  // 同一份节点数组只排序/统计一次（翻页不重排）；换图（刷新）后页码归零
+  if (stripState.source !== nodes) {
+    stripState.nodes = nodes.slice().sort((a, b) => a.id - b.id);
+    stripState.active = 0;
+    for (const n of stripState.nodes) if (n.fire_count > 0) stripState.active++;
+    stripState.source = nodes;
+    stripState.page = 0;
+  }
+  const total = stripState.nodes.length;
+  const pages = Math.max(1, Math.ceil(total / STRIP_PAGE_SIZE));
+  if (stripState.page >= pages) stripState.page = pages - 1;
+  if (stripState.page < 0) stripState.page = 0;
+  const start = stripState.page * STRIP_PAGE_SIZE;
+  const end = Math.min(total, start + STRIP_PAGE_SIZE);
+  const slice = stripState.nodes.slice(start, end);
 
-  // 一次性构建 DOM（1592 个 div 是可行的，约 40KB innerHTML）
+  // 只渲染当前页（≤ STRIP_PAGE_SIZE 个 span）
   let html = '';
-  for (const n of stripState.nodes) {
+  for (const n of slice) {
     const type = n.neuron_type || n.type || 'other';
-    const color = typeColor[type] || '#8b949e';
+    const color = STRIP_TYPE_COLOR[type] || '#8b949e';
     const active = n.fire_count > 0 ? ' nsl-active' : '';
     html += `<span class="nsl-cell${active}" title="id=${n.id} ${type}${n.fire_count ? ` fires=${n.fire_count}` : ''}" style="background:${color}"></span>`;
   }
   strip.innerHTML = html;
 
-  stripState.visible = stripState.nodes.length;
+  stripState.visible = slice.length;
   const hud = document.getElementById('neuron-strip-hud');
   if (hud) {
     // 每行格数 = auto-fill 实际列数：(可用宽 + gap) / (格宽 + gap)，最后无 gap 故加回 2px。
     // padding:6px 0 左右为 0，故可用宽 = clientWidth。
     // 2026-12-14 格子 12px→8px（用户「再调小一点」），步距 14→10：438px → (438+2)/10 = 44 列。
+    // 行数/总数/活跃数仍按全量统计（与分页无关）。
     const cols = Math.max(1, Math.floor((strip.clientWidth + 2) / 10));
-    const rows = Math.ceil(stripState.nodes.length / cols);
-    hud.textContent = `${stripState.nodes.length} 神经元 · 网格 ${rows} 行 × ${cols} 列（${stripState.nodes.filter(n => n.fire_count > 0).length} 活跃，纵向滚动浏览）`;
+    const rows = Math.ceil(total / cols);
+    const pagingHint = total <= STRIP_PAGE_SIZE ? '单页显示' : `分页浏览，每页 ${STRIP_PAGE_SIZE} 个`;
+    hud.textContent = `${total} 神经元 · 网格 ${rows} 行 × ${cols} 列（${stripState.active} 活跃，${pagingHint}）`;
   }
 
-  // 纵向滚动条作为拖拽条：滚到某个位置显示对应 ID 区间（原生滚动条已可拖，无需额外 JS）
-  strip.addEventListener('scroll', () => {
-    const bar = document.getElementById('neuron-scroll-pos');
-    if (bar) {
-      const ratio = strip.scrollTop / Math.max(1, strip.scrollHeight - strip.clientHeight);
-      bar.textContent = `≈ID ${Math.round(ratio * stripState.nodes.length)}`;
+  // 分页控件：上一页 / 页码下拉 / 下一页 + 区间文字（总数始终显示）
+  const pager = document.getElementById('neuron-strip-pager');
+  if (pager) {
+    if (total <= STRIP_PAGE_SIZE) {
+      pager.innerHTML = `<span>共 ${total} 个</span>`;
+    } else {
+      let opts = '';
+      for (let p = 0; p < pages; p++) {
+        opts += `<option value="${p}"${p === stripState.page ? ' selected' : ''}>第 ${p + 1} / ${pages} 页</option>`;
+      }
+      pager.innerHTML = `
+        <button class="btn btn-sm" onclick="stripPage(-1)" ${stripState.page === 0 ? 'disabled' : ''}>上一页</button>
+        <select class="nsl-page-select" title="跳转页码" onchange="stripGotoPage(this.value)">${opts}</select>
+        <button class="btn btn-sm" onclick="stripPage(1)" ${stripState.page >= pages - 1 ? 'disabled' : ''}>下一页</button>
+        <span>第 ${stripState.page + 1} / ${pages} 页 · 第 ${start + 1}-${end} 个 · 共 ${total} 个</span>`;
     }
-  }, { passive: true });
+  }
+
+  showStripRange();
+
+  // 纵向滚动条（页内容超出 300px 时才有滚动）：按滚动位置在本页内换算 ≈ID。
+  // 只绑一次，避免每次 render 叠加监听器（旧实现在这里重复 addEventListener）。
+  if (!strip._nslBound) {
+    strip._nslBound = true;
+    strip.addEventListener('scroll', showStripRange, { passive: true });
+  }
+}
+
+// 当前页 ID 区间（+ 页内滚动位置对应的 ≈ID）——原「滚动条 ≈ID N」的适配
+function showStripRange() {
+  const bar = document.getElementById('neuron-scroll-pos');
+  const strip = document.getElementById('neuron-strip');
+  if (!bar || !strip) return;
+  const total = stripState.nodes.length;
+  if (!total) { bar.textContent = ''; return; }
+  const pages = Math.max(1, Math.ceil(total / STRIP_PAGE_SIZE));
+  const start = stripState.page * STRIP_PAGE_SIZE;
+  const end = Math.min(total, start + STRIP_PAGE_SIZE);
+  const firstId = stripState.nodes[start].id;
+  const lastId = stripState.nodes[end - 1].id;
+  const maxScroll = strip.scrollHeight - strip.clientHeight;
+  if (maxScroll <= 0) {
+    bar.textContent = `第 ${stripState.page + 1} / ${pages} 页 · ID ${firstId} – ${lastId}`;
+    return;
+  }
+  const ratio = Math.min(1, Math.max(0, strip.scrollTop / maxScroll));
+  const idx = start + Math.round(ratio * (end - start - 1));
+  bar.textContent = `第 ${stripState.page + 1} / ${pages} 页 · ID ${firstId} – ${lastId} · 当前 ≈ID ${stripState.nodes[idx].id}`;
+}
+
+// 翻页（inline onclick / onchange 调用，需为全局函数）
+function stripPage(delta) {
+  stripState.page += delta;
+  renderNeuronStrip();
+  const strip = document.getElementById('neuron-strip');
+  if (strip) strip.scrollTop = 0;
+}
+
+function stripGotoPage(v) {
+  const p = parseInt(v, 10);
+  if (!Number.isFinite(p)) return;
+  stripState.page = p;
+  renderNeuronStrip();
+  const strip = document.getElementById('neuron-strip');
+  if (strip) strip.scrollTop = 0;
 }
 
 // 世界矩形内节点计数（视口 HUD 用；44k 次简单比较 ≈ 0.3ms）
