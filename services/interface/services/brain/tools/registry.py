@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""registry.py — SNN 工具注册表（阶段①）。
+"""registry.py — SNN 工具注册表（阶段① + 阶段② 异步通道）。
 
 定位：工具是 SNN 的一个「输出动作」——SNN 不确定时（不确定度探针）才触发，
 工具返回的是**观察**，不是答案：观察要经编码器变成结构事实进入输入通道，
@@ -10,10 +10,13 @@
 2. 本地免费工具优先（字典/字源 cost=0），LLM 老师只做兜底（cost=1）；
 3. 每次调用可审计（记调用日志：谁触发、查了什么、返回什么、花多少成本）。
 
-本模块只做「注册 + 选择」，不含任何具体工具实现。
+阶段②：`ToolSpec.fn` 可以是 async（LLM 老师）；同步上下文用 `invoke()`，
+事件循环里用 `await invoke_async()`。注册表本身不含具体工具实现。
 """
 from __future__ import annotations
 
+import asyncio
+import inspect
 import logging
 import os
 import time
@@ -42,7 +45,7 @@ class ToolSpec:
     description 给审计/日志看的一句话说明
     kind        工具类别："dictionary"（查字/查义）/"teacher"（问 LLM 老师）…
     cost        相对成本：本地免费=0，LLM 老师=1（用于 choose 的预算/排序）
-    fn          (query) -> dict，返回原始观察（结构化 dict）
+    fn          (query) -> dict，返回原始观察（结构化 dict）；可为 async 函数
     encode      (observation) -> Dict[str, float]，观察编码器：只允许输出
                 结构事实特征（如 "rad:水": 1.0），不允许输出语义标签
     """
@@ -56,14 +59,50 @@ class ToolSpec:
     last_ms: float = 0.0
 
     def call(self, query: Any) -> Dict[str, Any]:
-        """执行工具调用（带耗时统计）。失败返回 {"ok": False, "error": ...}。"""
+        """执行工具调用（同步；带耗时统计）。失败返回 {"ok": False, "error": ...}。
+
+        如果 fn 是 async（如 LLM 老师），在同步上下文里用 asyncio.run 跑；
+        在已有事件循环里请用 `await spec.acall(query)`（这里会返回 ok=False 的报错）。
+        """
         if self.fn is None:
             return {"ok": False, "error": f"tool {self.name} has no fn"}
         t0 = time.time()
         try:
             obs = self.fn(query)
+            if inspect.isawaitable(obs):
+                # 无运行中的事件循环才能 asyncio.run；有循环时请用 acall。
+                try:
+                    asyncio.get_running_loop()
+                    running = True
+                except RuntimeError:
+                    running = False
+                if running:
+                    if hasattr(obs, "close"):
+                        obs.close()
+                    raise RuntimeError("running event loop: use await spec.acall(query)")
+                obs = asyncio.run(obs)
             ok = True
         except Exception as e:  # 工具异常不能打断 SNN 主流程
+            logger.warning("tool %s failed: %s", self.name, e)
+            obs = {"ok": False, "error": str(e)}
+            ok = False
+        self.calls += 1
+        self.last_ms = round((time.time() - t0) * 1000, 2)
+        if isinstance(obs, dict) and ok:
+            obs.setdefault("ok", True)
+        return obs
+
+    async def acall(self, query: Any) -> Dict[str, Any]:
+        """异步版 call（await fn；fn 是同步函数时直接调用）。"""
+        if self.fn is None:
+            return {"ok": False, "error": f"tool {self.name} has no fn"}
+        t0 = time.time()
+        try:
+            obs = self.fn(query)
+            if inspect.isawaitable(obs):
+                obs = await obs
+            ok = True
+        except Exception as e:
             logger.warning("tool %s failed: %s", self.name, e)
             obs = {"ok": False, "error": str(e)}
             ok = False
@@ -127,10 +166,9 @@ class ToolRegistry:
             return None
         return min(cands, key=lambda t: t.cost)
 
-    def invoke(self, spec: ToolSpec, query: Any, reason: str = "") -> Dict[str, Any]:
-        """调用工具 + 记录审计日志。返回 {"observation": ..., "features": ...}。"""
-        obs = spec.call(query)
-        feats = spec.encode_observation(obs)
+    def _log_call(self, spec: ToolSpec, query: Any, reason: str,
+                  obs: Dict[str, Any], feats: Dict[str, float]) -> Dict[str, Any]:
+        """写一条调用审计日志并返回 {"observation","features"}。"""
         self.log.append({
             "ts": round(time.time(), 3), "tool": spec.name, "kind": spec.kind,
             "query": str(query)[:64], "reason": reason,
@@ -141,17 +179,46 @@ class ToolRegistry:
             del self.log[:-200]
         return {"observation": obs, "features": feats}
 
+    def invoke(self, spec: ToolSpec, query: Any, reason: str = "") -> Dict[str, Any]:
+        """调用工具 + 记录审计日志（同步）。返回 {"observation": ..., "features": ...}。"""
+        obs = spec.call(query)
+        feats = spec.encode_observation(obs)
+        return self._log_call(spec, query, reason, obs, feats)
+
+    async def invoke_async(self, spec: ToolSpec, query: Any,
+                           reason: str = "") -> Dict[str, Any]:
+        """调用工具 + 记录审计日志（异步；LLM 老师这类 async 工具走这里）。"""
+        obs = await spec.acall(query)
+        feats = spec.encode_observation(obs)
+        return self._log_call(spec, query, reason, obs, feats)
+
     def status(self) -> Dict[str, Any]:
         return {"tools": [t.to_dict() for t in self._tools.values()],
                 "min_u": _min_u(), "log_len": len(self.log)}
 
 
-def default_registry() -> ToolRegistry:
-    """默认注册表：目前只挂本地字源字典工具（LLM 老师是阶段②）。"""
+def default_registry(llm: Optional[Callable[[str], Any]] = None,
+                     ledger: Any = None,
+                     include_teacher: Optional[bool] = None) -> ToolRegistry:
+    """默认注册表：本地字源字典（cost=0）常驻；LLM 老师（cost=1）按需挂。
+
+    LLM 老师只在「字典也帮不上」时兜底（cost 更高，choose 会排在字典之后），
+    且必须显式给 `llm`（一个 async/sync 的 prompt→str 调用）或设环境变量
+    BRAIN_TOOL_TEACHER=1（此时用环境里的 LLM 配置自建一个调用）。
+    """
     reg = ToolRegistry()
     try:
         from services.brain.tools.dictionary import DictionaryTool
         reg.register(DictionaryTool.spec())
     except Exception as e:   # 字典库缺失也不能让注册表挂掉
         logger.warning("default_registry: dictionary tool unavailable: %s", e)
+    want_teacher = include_teacher
+    if want_teacher is None:
+        want_teacher = os.environ.get("BRAIN_TOOL_TEACHER", "0") == "1"
+    if want_teacher and llm is not None:
+        try:
+            from services.brain.tools.teacher import TeacherTool
+            reg.register(TeacherTool.spec(llm=llm, ledger=ledger))
+        except Exception as e:
+            logger.warning("default_registry: teacher tool unavailable: %s", e)
     return reg

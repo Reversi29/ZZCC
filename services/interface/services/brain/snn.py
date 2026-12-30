@@ -1567,13 +1567,16 @@ class SNN:
         tgt_neuron = self.neurons[target_id]
         tgt_fire_t = tgt_neuron.last_fire_time
         if tgt_fire_t < 0:
-            return
+            # 目标本次没放电 → 没有因果可加强。必须返回 int 0：
+            # 调用方普遍是 `strengthened += ...`，返回 None 会 TypeError
+            # （2026-12-30 工具层阶段② n=12 基线实测触发）。
+            return 0
 
         # 目标冻结保护:概念区(220+) / plan 工作记忆区(240+) 不应作为
         # 奖励强化/突触发生的目标。这些是高价值内源回路,被外部随机
         # 驱动会污染内容(工作记忆语义)。只接受显式注入操作。
         if self.plasticity_core_freeze and target_id >= self.concept_freeze_start:
-            return
+            return 0
 
         strengthened = 0
         for n in self.neurons:
