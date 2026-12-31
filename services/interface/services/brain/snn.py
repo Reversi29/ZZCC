@@ -17,6 +17,7 @@ SNN 基底模块 - 带延迟的结构可塑脉冲神经网络。
 """
 
 from __future__ import annotations
+import logging
 import random
 import time
 from collections import defaultdict
@@ -24,6 +25,8 @@ import heapq
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Dict, List, Optional
+
+logger = logging.getLogger("brain.snn")
 
 # 六槽时间轨迹采集（F1/F6 读出的数据源）。
 # 延迟导入而非模块级：snn.py 是包内最底层模块，`trajectory_readout` 又
@@ -2170,6 +2173,9 @@ class SNN:
             if not s["quiescent"]:
                 self.reset_learning_state()
                 res["fallback_reset"] = True
+                logger.warning(
+                    "snn: relax settle exceeded max_rest_ticks=%d → fallback reset",
+                    int(self.max_rest_ticks))
         else:
             res["settle_ticks"] = 0
             res["fallback_reset"] = False

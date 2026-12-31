@@ -8283,6 +8283,16 @@ class SNNRegion:
                 "tick_budget": os.environ.get("BRAIN_SNN_TICK_BUDGET", "0"),
             },
             "network": self.snn.stats(),
+            # 静息契约 + 放电适应（2026-12-31）：看板上可确认当前是 reset 强清
+            # 还是 relax 沉降，以及最近一次开窗前沉降了多少 tick / 是否走了兜底。
+            "rest": {
+                "mode": getattr(self.snn, "rest_mode", "reset"),
+                "rest_leak": getattr(self.snn, "rest_leak", 1.0),
+                "max_rest_ticks": getattr(self.snn, "max_rest_ticks", 0),
+                "ahp_u": getattr(self.snn, "ahp_u", 0.0),
+                "ahp_tau": getattr(self.snn, "ahp_tau", 0),
+                "last": dict(getattr(self.snn, "_last_rest_info", {}) or {}),
+            },
             "health": self.health(),
             "homeostatic": homeostatic_info,
             "readiness": self._readiness_cached(),
