@@ -106,6 +106,77 @@ def test_never_raises():
     assert r._record_clock_readout(active=[208]) == {}
 
 
+# ── 逐拍补齐（2026-12-31）：窗口采样假象 ─────────────────────────
+
+class _PadNeurons:
+    """按需补位的神经元表：22234 这类大 id 也能安全访问（默认不放电）。"""
+
+    def __init__(self, base):
+        self._base = base
+        self._pad = types.SimpleNamespace(id=-1, last_fire_time=-1)
+
+    def __len__(self):
+        return max(len(self._base), 22240)
+
+    def __getitem__(self, i):
+        if 0 <= i < len(self._base):
+            return self._base[i]
+        return self._pad
+
+
+def _light_with_hist(hist, persist=()):
+    r, ns = _light()
+    r.snn.neurons = _PadNeurons(ns)
+    r.snn._fire_history = {int(k): list(v) for k, v in hist.items()}
+    for k, v in hist.items():
+        if v and int(k) < len(ns):
+            ns[int(k)].last_fire_time = v[-1]
+    r.snn._persist_ids = lambda: frozenset(persist)
+    return r, ns
+
+
+def test_multiple_fires_in_one_window_all_counted():
+    """一窗内 208 放了多次（含沉降拍）：全部记账，gap=11 而非 22。"""
+    r, _ = _light_with_hist({208: [11, 22, 33]})
+    info = r._record_clock_readout(active=[208])
+    assert info["last_fire_tick"] == 33
+    assert info["gap"] == 11
+    assert r._stats["clock_readout_fires"] == 3
+    assert r._stats["clock_readout_gap_mode"] == 11
+    assert r._clock_readout_state["gaps"] == [11, 11]
+
+
+def test_ring_gap_mode_from_persist_neurons():
+    """环周期取自 persist 子网（排除 208）：沉降期 208 静音也能读出 11。"""
+    r, _ = _light_with_hist(
+        {208: [12, 34], 22234: [11, 22, 33]}, persist=(208, 22234, 22235))
+    info = r._record_clock_readout(active=[])
+    assert info["ring_gap_mode"] == 11
+    assert info["ring_last_tick"] == 33
+    assert info["ring_gap"] == 11
+    assert r._stats["clock_readout_ring_gap_mode"] == 11
+    # 208 的读出节奏与环周期解耦（这里 208 间隔 22，环 11）
+    assert r._stats["clock_readout_gap_mode"] == 22
+
+
+def test_ring_metric_absent_without_persist():
+    """无 persist 子网（影子/未启用）→ 环读数缺省，不报错。"""
+    r, _ = _light_with_hist({208: [11]}, persist=())
+    info = r._record_clock_readout(active=[208])
+    assert info["ring_gap_mode"] == 0
+    assert info["ring_last_tick"] is None
+
+
+def test_ring_metric_keeps_history_across_reset():
+    """persist 环的 _fire_history 跨 reset 保留：下一次调用只补新拍，不重复记。"""
+    r, _ = _light_with_hist({22234: [11, 22]}, persist=(22234,))
+    r._record_clock_readout(active=[])
+    r.snn._fire_history[22234].append(33)
+    info = r._record_clock_readout(active=[])
+    assert info["ring_last_tick"] == 33
+    assert r._clock_readout_state["ring_gap_hist"] == {"11": 2}
+
+
 # ── _decode_output 集成：memory_updates["clock_readout"] ─────────
 
 def _fresh_region(tmp_path, monkeypatch):

@@ -8319,8 +8319,15 @@ class SNNRegion:
         `memory_updates["clock_readout"]` 交给上层（供调试 / 后续调制型消费者）。
           - 每次 `_decode_output` 记 1 个观测窗（windows）；
           - 208 落在 `active`（最近 10 tick 放电）→ fired_windows +1；
-          - 208 的 `last_fire_time` 出现新 tick → fires +1，并把相邻两次读出的
-            tick 间隔计入 gap_hist，众数写 `clock_readout_gap_mode`（应≈clock_period）；
+          - 逐拍（2026-12-31 修）：从 SNN._fire_history[208] 取「上次记账 tick 之后」
+            的**全部**放电 tick，逐条记账 —— 每个 tick fires +1，相邻 tick 间隔入
+            gap_hist，众数写 `clock_readout_gap_mode`。
+            为什么不能只看 last_fire_time：观测窗是「沉降+窗口」一个周期（≥21 tick），
+            而环周期 11 tick → 一窗内 208 可能放 2 次，只看 last_fire_time 会把间隔
+            记成 22（窗口采样假象），把 33/44 误当「周期变长」。
+          - 环周期（`clock_readout_ring_*`）：取 persist 子网里非读出的首个神经元
+            （22234）的逐拍放电间隔众数 —— 这是时钟健康度的独立读数（与 208 的
+            读出节奏解耦：沉降期 208 被静音时，环本身仍是 11 tick）。
           - `ticks_since_last` = 当前 tick - 上次读出 tick（相位年龄）。
         影子模式下 208 不放电 → fired 恒 False，只证明链路通；切 live 后才有读数。
         任何异常都吞掉（返回 {}），绝不影响解码。
@@ -8332,18 +8339,38 @@ class SNNRegion:
                            ("clock_readout_fires", 0),
                            ("clock_readout_last_tick", -1),
                            ("clock_readout_gap_mode", 0),
+                           ("clock_readout_ring_last_tick", -1),
+                           ("clock_readout_ring_gap_mode", 0),
                            ("clock_readout_last", None)):
                 st.setdefault(_k, _d)
             snn = self.snn
             nid = _CLOCK_READOUT_NID
             neurons = getattr(snn, "neurons", None) or []
             now = int(getattr(snn, "time", 0) or 0)
-            last = -1
-            if 0 <= nid < len(neurons):
+
+            def _ticks_since(target: int, since: int) -> list:
+                """target 在 since（不含）之后的放电 tick（升序去重）。
+
+                优先读 SNN._fire_history（persist 子网跨 reset 保留）；拿不到
+                （老存档 / 轻量构造）退回 last_fire_time 单点。
+                """
+                out = []
                 try:
-                    last = int(neurons[nid].last_fire_time)
+                    hist = getattr(snn, "_fire_history", None)
+                    if hist is not None:
+                        out = [int(t) for t in (hist.get(target) or [])
+                               if int(t) > since]
                 except Exception:
-                    last = -1
+                    out = []
+                if not out and 0 <= target < len(neurons):
+                    try:
+                        lt = int(neurons[target].last_fire_time)
+                    except Exception:
+                        lt = -1
+                    if lt > since:
+                        out = [lt]
+                return sorted(set(out))
+
             st["clock_readout_windows"] = int(st.get("clock_readout_windows", 0) or 0) + 1
             try:
                 fired = nid in active
@@ -8359,26 +8386,54 @@ class SNNRegion:
             if not isinstance(stt, dict):
                 stt = {"last_tick": -1, "gaps": [], "gap_hist": {}}
                 self._clock_readout_state = stt
+            # 208 逐拍记账
+            _prev = int(stt.get("last_tick", -1))
             gap = None
-            if last >= 0 and int(stt.get("last_tick", -1)) != int(last):
-                _prev_tick = int(stt.get("last_tick", -1))
-                if _prev_tick >= 0:
-                    gap = int(last) - _prev_tick
-                if gap is not None and gap > 0:
-                    gaps = stt.setdefault("gaps", [])
-                    gaps.append(gap)
-                    if len(gaps) > 64:
-                        stt["gaps"] = gaps[-64:]
-                    hist = stt.setdefault("gap_hist", {})
-                    hist[str(gap)] = int(hist.get(str(gap), 0)) + 1
-                    st["clock_readout_gap_mode"] = int(
-                        max(hist.items(), key=lambda kv: kv[1])[0])
-                stt["last_tick"] = int(last)
-                st["clock_readout_fires"] = int(st.get("clock_readout_fires", 0) or 0) + 1
-                st["clock_readout_last_tick"] = int(last)
+            for _t in _ticks_since(nid, _prev):
+                if _prev >= 0:
+                    gap = int(_t) - _prev
+                    if gap > 0:
+                        gaps = stt.setdefault("gaps", [])
+                        gaps.append(gap)
+                        if len(gaps) > 64:
+                            stt["gaps"] = gaps[-64:]
+                        hist = stt.setdefault("gap_hist", {})
+                        hist[str(gap)] = int(hist.get(str(gap), 0)) + 1
+                        st["clock_readout_gap_mode"] = int(
+                            max(hist.items(), key=lambda kv: kv[1])[0])
+                _prev = int(_t)
+                st["clock_readout_fires"] = int(
+                    st.get("clock_readout_fires", 0) or 0) + 1
+                st["clock_readout_last_tick"] = int(_t)
+            stt["last_tick"] = _prev
+            last = _prev
             if fired:
                 st["clock_readout_fired_windows"] = int(
                     st.get("clock_readout_fired_windows", 0) or 0) + 1
+            # 环周期（时钟健康度）：persist 子网里非读出神经元的逐拍间隔
+            ring_last = -1
+            ring_gap = None
+            try:
+                _P = snn._persist_ids() if hasattr(snn, "_persist_ids") else ()
+                _ring_ids = sorted(int(x) for x in (_P or ()) if int(x) != nid)
+            except Exception:
+                _ring_ids = []
+            if _ring_ids:
+                _rid = _ring_ids[0]
+                _rp = int(stt.get("ring_last_tick", -1))
+                for _t in _ticks_since(_rid, _rp):
+                    if _rp >= 0:
+                        ring_gap = int(_t) - _rp
+                        if ring_gap > 0:
+                            rhist = stt.setdefault("ring_gap_hist", {})
+                            rhist[str(ring_gap)] = int(
+                                rhist.get(str(ring_gap), 0)) + 1
+                            st["clock_readout_ring_gap_mode"] = int(
+                                max(rhist.items(), key=lambda kv: kv[1])[0])
+                    _rp = int(_t)
+                    st["clock_readout_ring_last_tick"] = int(_t)
+                stt["ring_last_tick"] = _rp
+                ring_last = _rp
             info = {
                 "nid": nid,
                 "window": int(st["clock_readout_windows"]),
@@ -8387,6 +8442,9 @@ class SNNRegion:
                 "last_fire_tick": int(last) if last >= 0 else None,
                 "ticks_since_last": (now - int(last)) if last >= 0 else None,
                 "gap": gap,
+                "ring_gap": ring_gap,
+                "ring_last_tick": int(ring_last) if ring_last >= 0 else None,
+                "ring_gap_mode": int(st.get("clock_readout_ring_gap_mode", 0) or 0),
             }
             st["clock_readout_last"] = info
             self._last_clock_readout = info
@@ -8758,7 +8816,12 @@ class SNNRegion:
                 "fired_windows": int(self._stats.get("clock_readout_fired_windows", 0) or 0),
                 "fires": int(self._stats.get("clock_readout_fires", 0) or 0),
                 "last_tick": int(self._stats.get("clock_readout_last_tick", -1) or -1),
+                # 208 逐拍相邻放电间隔众数 = 读出节奏（沉降期 208 被静音时
+                # 会 > 环周期；要判时钟健康度看 ring_gap_mode）。
                 "gap_mode": int(self._stats.get("clock_readout_gap_mode", 0) or 0),
+                # persist 环（22234）逐拍间隔众数 = 时钟周期（应恒 = clock_period）
+                "ring_last_tick": int(self._stats.get("clock_readout_ring_last_tick", -1) or -1),
+                "ring_gap_mode": int(self._stats.get("clock_readout_ring_gap_mode", 0) or 0),
                 "last": self._stats.get("clock_readout_last"),
             },
             # 子网声明式配置（2026-12-31）：文件路径 / 是否找到 / 已应用子网 / 错误

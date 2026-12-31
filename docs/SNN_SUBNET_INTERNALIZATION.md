@@ -210,12 +210,16 @@ docker exec nebula-interface sh -c 'cd /app && PYTHONPATH=/app python tools/snn_
      或配置 `stp: "off"`（把读出边 `conn._stp_u_dep = conn._stp_u_fac = 0`）。
   3. 灰度：先小流量/单入口，观察 `settle_ticks`、`fallback_reset`、读出事件数、决策分布；
      **消费者先只做记账型**（`memory_updates["clock_readout"]` / `status()["clock_readout"]`，见坑 20），
-     确认 `fires` 逐窗增长、`gap_mode == clock_period` 后再谈调制型（用相位影响 confidence 等，须带 env 默认 0 的闸）。
+     确认 `fires` 逐窗增长、`ring_gap_mode == clock_period`（时钟健康；`gap_mode` 是 208 的读出节奏，
+     在 live + relax 沉降下会 > 周期，见坑 21）后再谈调制型（用相位影响 confidence 等，须带 env 默认 0 的闸）。
      切 live 的操作：`data/snn_subnets.json` 里两个子网的 `mode` 改 `"live"` → `docker compose up -d nebula-interface`
      （`data/` 是挂载卷，配置即时生效，不需要 build）；反方向改回 `"shadow"` 即回滚。
+     线上切 live 实测（2026-12-31）：`applied=['clock','readout']`、`shadow=False`、`edges_dropped` 6 条、
+     `edges_drop_missing=[]`、`fallback_reset=false`、`ring_gap_mode=11`；7 问决策不变
+     （星/你好/天气/谢谢/在吗=chat，报销=need_info），confidence 0.6~0.935 在基线波动区间内。
   4. **回滚**：把配置删掉（或把 `mode` 改回 `shadow`）→ 读出边静音，主网回到无子网行为。
 - **通过标准**：审计 `readout_phase` = PASS；`compat` 无 WARN（或 WARN 已逐条确认）；线上冒烟
-  （一次真实推理）后 `settle_ticks`/`fallback_reset` 正常、决策符合预期、无异常日志。
+  （一次真实推理）后 `settle_ticks`/`fallback_reset` 正常、`ring_gap_mode == clock_period`、决策符合预期、无异常日志。
 - **失败处置**：读出静默 → 先查 STP 抑制（`stp:"off"`）、AHP 抬阈（读出 `ahp_u=0`）、权重 < 阈值；
   主网被扰动 → 回滚到 `shadow`，检查 `allow_out_to` 是否漏边 / 是否有别的出边。
 
@@ -252,7 +256,7 @@ docker exec nebula-interface sh -c 'cd /app && PYTHONPATH=/app python tools/snn_
 | 10 | □ 看板有数（settle_ticks / fallback / 读出事件 / 相位直方图） | 看板 | 有 |
 | 11 | □ 时钟有种子（否则 persist 子网从不动）；种子用 `if_quiet` 只在静默时踢 | `status()["subnet_config"]["firing_state"]` | `fired>0` 且后续 `last_skip="not_quiet"` |
 | 12 | □ 候选区入边干净（旧实验遗留入边已用 `edges_drop` 删掉）；周期逐窗稳定 | `status()["subnet_config"]["edges_dropped"]` + `subnet_shadow.clock_period` | `edges_drop_missing` 数 = 声明数；`clock_period` 逐窗一致 |
-| 13 | □ live 后子网边权重不被学习改写（STDP/衰减/iSTDP 冻结）；消费者 `fires` 增长、`gap_mode` = 周期 | 离线 live 副本跑 8 窗 + 回归 `test_hebbian_update_freezes_subnet_edges` | `gap_mode == clock_period`；`fired_windows > 0` |
+| 13 | □ live 后子网边权重不被学习改写（STDP/衰减/iSTDP 冻结）；消费者 `fires` 增长、`ring_gap_mode` = 周期 | 离线 live 副本跑 8 窗 + 回归 `test_hebbian_update_freezes_subnet_edges` | `ring_gap_mode == clock_period`；`fired_windows > 0` |
 
 ---
 
@@ -345,11 +349,33 @@ docker exec nebula-interface sh -c 'cd /app && PYTHONPATH=/app python tools/snn_
     配套：`development._pick_inh_targets` 跳过子网成员（否则抑制重连把 208 / 环当高活动靶点连抑制边）；
     `reason()` 把 208 排除出 `_actual_firing_exc`（`_pick_inh_targets` 给它 +100000 权重）与语义域观察。
 20. **消费者分两档，先记账后调制**：记账型 = `_decode_output` 每窗调 `_record_clock_readout(active,
-    window_fires)`，把 `{nid, window, fired, fires_in_window, last_fire_tick, ticks_since_last, gap}`
-    写进 `memory_updates["clock_readout"]` 与 `_stats["clock_readout_*"]`，**不改 decision / confidence**；
-    同时暴露在 `status()["clock_readout"]`（windows / fired_windows / fires / last_tick / gap_mode / last）。
-    影子模式下 208 不放电 → `fired_windows`、`fires` 恒 0（只证明链路通）；live 后 `fires` 逐窗增长、
-    `gap_mode` 应等于 `clock_period`。调制型（用相位调 confidence 等）未做，要带 env 默认 0 的灰度闸。
+    window_fires)`，把 `{nid, window, fired, fires_in_window, last_fire_tick, ticks_since_last, gap,
+    ring_gap, ring_last_tick, ring_gap_mode}` 写进 `memory_updates["clock_readout"]` 与
+    `_stats["clock_readout_*"]`，**不改 decision / confidence**；同时暴露在
+    `status()["clock_readout"]`（windows / fired_windows / fires / last_tick / gap_mode /
+    ring_last_tick / ring_gap_mode / last）。
+    影子模式下 208 不放电 → `fired_windows`、`fires` 恒 0（只证明链路通）；live 后 `fires` 逐窗增长。
+    **两个间隔别混**：`gap_mode` 是 208 的读出节奏（窗口期 10 tick 内能收到几次环脉冲），
+    `ring_gap_mode` 才是时钟周期（persist 环神经元 22234 的逐拍间隔众数，应恒 = `clock_period`）。
+    调制型（用相位调 confidence 等）未做，要带 env 默认 0 的灰度闸。
+21. **`gap_mode` 不是周期：沉降期把 208 的入边静音 + 窗口采样假象（2026-12-31 live 实测）**：
+    切 live 后线上 `clock_readout.gap_mode` 读到 33 / 44 / 78，而 `clock_period` 是 11。逐拍追踪
+    （离线 live 副本 6 窗，`_sustained_fire_log` 过滤 234/235/208）看清是两件事叠在一起：
+    - **环本身一直是 11 tick**（234 相邻放电间隔全 11，沉降期照放，persist 豁免漏电/quench）；
+    - **208 只在「窗口期」收到事件**：`settle_to_rest` 期间 `_suppress_clock_out=True` 把
+      「源在 P 且目标不在 P」的在途事件全丢（这是为了让主网真能静下来，必须保留），208 不是 P
+      成员 → 沉降拍全被丢；窗口只有 10 tick < 周期 11 → 一个窗最多收到 1 拍，还可能一拍都收不到
+      （该窗窗口期恰好落在环两次放电之间）→ 相邻两次读出间隔 = 窗口 10 + 沉降 11~26 ≈ 22~44；
+    - **窗口采样假象**：旧账本只记 `last_fire_time`（每窗只看到最后一次），即使 208 一窗内放了
+      多次（沉降拍）也只看得到最后一次 → 间隔被记成 22 甚至 44。
+    修法（2026-12-31）：① 账本改成**逐拍补齐**——从 `SNN._fire_history[208]` 取「上次记账 tick
+    之后」的全部放电 tick，逐条记 fires 与相邻间隔；② 新增**环周期读数** `ring_gap_mode`
+    （persist 子网里排除 208 后的首个神经元 22234 的逐拍间隔众数），与 208 的读出节奏解耦。
+    线上验证：`ring_gap_mode = 11`（时钟健康），`gap_mode` 是读出节奏（22~78，随沉降时长浮动）。
+    **要不要让 208 在沉降期也读出**（要 `gap_mode==11`）有两个方案，都别顺手做：把 readout 子网
+    设 `rest_mode:"persist"`（208 进 P → 沉降拍不再被丢、也不计入静默判据；实测主网沉降拍数不变，
+    但 208 一旦有出边到主网，其事件就不受抑制 → 沉降可能永不收敛，是隐患）；或改 `_suppress_clock_out`
+    的豁免规则（给 readout 区开洞 + 静默判据豁免）。当前取「窗口期读出」语义：主网睡着时时钟不喂它。
 
 ---
 
