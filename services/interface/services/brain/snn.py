@@ -96,12 +96,23 @@ class Neuron:
     # 决定出边参数（step/weight/target）：PV 快强、SST 慢调制、VIP 去抑制。
     inh_subtype: str = "pv"
 
+    # ── 放电适应（AHP / spike-frequency adaptation，2026-12-31）──
+    # 生物对应：放电后慢后超极化电流（K(Ca) 等）使阈值上抬，按 tau 回落；
+    # 高频放电的节点自己"累"，回路跑几拍自然熄火——让静默成为网络自己
+    # 收敛到的状态，而不是靠外部 reset 擦除。
+    # 纯阈值偏移，不改权重/拓扑；ahp_u=0 时完全关闭（零行为变化）。
+    adapt: float = 0.0         # 当前阈值上抬量
+    ahp_u: float = 0.0         # 每次放电的阈值上抬量（0=关闭）
+    ahp_tau: int = 15          # 适应回落时间常数（tick）
+    ahp_max: float = 0.9       # 上抬上限
+
     def reset_state(self):
         self.membrane = 0.0
         self.is_firing = False
         self.refractory_until = -1
         self.last_fire_time = -1
         self.gain = 1.0
+        self.adapt = 0.0
 
     def add_input(self, weight: float, t: int = -1):
         """接收一个输入信号(累加膜电位)。
@@ -127,6 +138,9 @@ class Neuron:
     def step(self, t: int):
         """推进一个时间步"""
         self.membrane *= self.decay  # 衰减
+        if self.ahp_u > 0.0 and self.adapt > 0.0:
+            # 适应量按 tau 指数回落（每 tick 一次）
+            self.adapt *= max(0.0, 1.0 - 1.0 / max(1, int(self.ahp_tau)))
 
     def update_firing(self, t: int, inhibitory_input: float = 0.0):
         """更新激活状态,返回是否激活"""
@@ -135,11 +149,13 @@ class Neuron:
             return False
         # 兴奋性输入 vs 抑制性输入
         effective = self.membrane - inhibitory_input
-        if effective >= self.threshold:
+        if effective >= self.threshold + self.adapt:
             self.is_firing = True
             self.refractory_until = t + self.refractory
             self.last_fire_time = t
             self.fire_count += 1
+            if self.ahp_u > 0.0:
+                self.adapt = min(self.ahp_max, self.adapt + self.ahp_u)
             # 放电后清零膜电位,但保留 gain:
             # gain 是传播增益(本步刚放电,下游将在后续步收到 gain×weight),
             # 若在此清零,连续强度会在传播前丢失--脉冲模型退化为二元。
@@ -1857,6 +1873,30 @@ class SNN:
         # 已有边批量下推（新边由 connect() 下推）
         self._sync_stp_params_to_edges()
 
+        # ── 放电适应（AHP，2026-12-31）──
+        # 默认关闭（ahp_u=0 → 零行为变化）；env 可开：
+        #   BRAIN_SNN_AHP_U   每次放电阈值上抬量（默认 0）
+        #   BRAIN_SNN_AHP_TAU 回落时间常数 tick（默认 15）
+        #   BRAIN_SNN_AHP_MAX 上抬上限（默认 0.9）
+        self.ahp_u: float = float(_os.environ.get("BRAIN_SNN_AHP_U", "0") or 0)
+        self.ahp_tau: int = int(_os.environ.get("BRAIN_SNN_AHP_TAU", "15") or 15)
+        self.ahp_max: float = float(_os.environ.get("BRAIN_SNN_AHP_MAX", "0.9") or 0.9)
+        self._apply_ahp()
+
+        # ── 静息契约（rest_mode，2026-12-31）──
+        # reset  : 每次推理前强制清状态（现状，兜底）
+        # relax  : 不清，先跑零输入沉降直到静默（膜电位≈0、无在途脉冲、
+        #          无不应期）再开窗；超 max_rest_ticks 才兜底强制清
+        # persist: 同 relax，但保留态（留给以后持久子网/振荡器）
+        #   rest_leak: 沉降阶段额外的"静息漏电"倍率（<1 表示静息时漏得更快；
+        #          实测膜电位 1.59 靠 0.95 漏电要 ~99 tick 才到 0.01，
+        #          加 0.8 倍额外漏电后 ~19 tick —— 否则 relax 每轮都会触发兜底强清）
+        self.rest_mode: str = (_os.environ.get("BRAIN_SNN_REST_MODE", "reset") or "reset").strip().lower()
+        self.rest_eps: float = float(_os.environ.get("BRAIN_SNN_REST_EPS", "0.01") or 0.01)
+        self.rest_leak: float = float(_os.environ.get("BRAIN_SNN_REST_LEAK", "0.8") or 0.8)
+        self.max_rest_ticks: int = int(_os.environ.get("BRAIN_SNN_MAX_REST_TICKS", "60") or 60)
+        self._last_rest_info: dict = {"mode": self.rest_mode, "settle_ticks": 0, "fallback_reset": False}
+
         # 探索元参数提升为实例属性(原为类属性/硬编码字面量, 写死; 现可自适应+持久化)
         self.exploration_decay: float = float(self.EXPLORATION_DECAY)
         self.exploration_boost: float = float(self.EXPLORATION_BOOST)
@@ -2007,6 +2047,137 @@ class SNN:
         self._fire_history.clear()
         self._recent_fire.clear()
         # 不清空 time,让学习计数器继续累积
+
+    # ── 放电适应（AHP）与静息契约（2026-12-31）─────────────────
+    def set_ahp(self, u: float, tau: Optional[int] = None,
+                ahp_max: Optional[float] = None) -> dict:
+        """运行时设置放电适应（u=0 关闭）。"""
+        self.ahp_u = max(0.0, float(u))
+        if tau is not None:
+            self.ahp_tau = max(1, int(tau))
+        if ahp_max is not None:
+            self.ahp_max = max(0.0, float(ahp_max))
+        self._apply_ahp()
+        return {"ahp_u": self.ahp_u, "ahp_tau": self.ahp_tau, "ahp_max": self.ahp_max}
+
+    def _apply_ahp(self) -> int:
+        u, tau, mx = float(self.ahp_u), int(self.ahp_tau), float(self.ahp_max)
+        changed = 0
+        for neu in self.neurons:
+            if neu.ahp_u != u or neu.ahp_tau != tau or neu.ahp_max != mx:
+                neu.ahp_u = u
+                neu.ahp_tau = tau
+                neu.ahp_max = mx
+                changed += 1
+        return changed
+
+    def is_quiescent(self, eps: Optional[float] = None) -> tuple:
+        """静默判据：膜电位都 ≤ eps、无在途脉冲、无神经元在不应期。
+
+        注意：不要求适应量(adapt)归零——适应只抬高阈值，残余适应只会让
+        下一次开窗更难放电，不会自发放电。`max_adapt` 与 `adapt_settled`
+        作为读数返回（残余适应是否已衰减到可忽略），供实验/调用方判断
+        结果是否与 reset 基线等价。
+        """
+        eps = self.rest_eps if eps is None else float(eps)
+        max_mem = 0.0
+        max_adapt = 0.0
+        refr = 0
+        t = self.time
+        # 向量化实例：数组才是权威态（对象只在 dirty 时写回）
+        if getattr(self, "_cache_valid", False) and hasattr(self, "_mem") and self._mem.size:
+            try:
+                max_mem = float(self._mem.max()) if self._mem.max() > -self._mem.min() else float(-self._mem.min())
+                _adp = getattr(self, "_adp", None)
+                max_adapt = float(_adp.max()) if (_adp is not None and _adp.size) else 0.0
+                refr = int((self._ref > t).sum())
+            except Exception:
+                max_mem = 0.0
+                max_adapt = 0.0
+                refr = 0
+                for neu in self.neurons:
+                    m = abs(neu.membrane)
+                    if m > max_mem:
+                        max_mem = m
+                    if neu.adapt > max_adapt:
+                        max_adapt = neu.adapt
+                    if neu.refractory_until > t:
+                        refr += 1
+        else:
+            for neu in self.neurons:
+                m = abs(neu.membrane)
+                if m > max_mem:
+                    max_mem = m
+                if neu.adapt > max_adapt:
+                    max_adapt = neu.adapt
+                if neu.refractory_until > t:
+                    refr += 1
+        pending = len(self._pending_events)
+        ok = (max_mem <= eps and pending == 0 and refr == 0)
+        adapt_settled = (self.ahp_u <= 0.0 or max_adapt <= 1e-6)
+        return bool(ok), {"max_membrane": round(max_mem, 6), "pending": pending,
+                          "refractory": refr, "max_adapt": round(max_adapt, 4),
+                          "adapt_settled": bool(adapt_settled)}
+
+    def _scale_membranes(self, f: float) -> None:
+        """沉降阶段施加额外静息漏电：把全部膜电位乘 f（<1 加速回静息）。"""
+        f = float(f)
+        if not (0.0 <= f < 1.0):
+            return
+        for neu in self.neurons:
+            if neu.membrane != 0.0:
+                neu.membrane *= f
+        if getattr(self, "_cache_valid", False) and hasattr(self, "_mem"):
+            try:
+                self._mem *= f
+            except Exception:
+                pass
+        if hasattr(self, "_needs_sync"):
+            self._needs_sync = True
+
+    def settle_to_rest(self, max_ticks: Optional[int] = None,
+                       eps: Optional[float] = None) -> dict:
+        """零输入沉降：一直 step（可叠加静息漏电 rest_leak）到静默或 max_ticks。"""
+        max_ticks = self.max_rest_ticks if max_ticks is None else int(max_ticks)
+        eps = self.rest_eps if eps is None else float(eps)
+        leak = float(getattr(self, "rest_leak", 1.0) or 1.0)
+        ok, info = self.is_quiescent(eps)
+        ticks = 0
+        while not ok and ticks < max_ticks:
+            self.step()
+            if leak < 1.0:
+                self._scale_membranes(leak)
+            ticks += 1
+            ok, info = self.is_quiescent(eps)
+        out = dict(info)
+        out.update({"ticks": ticks, "quiescent": bool(ok)})
+        return out
+
+    def _prepare_rest(self) -> dict:
+        """推理开窗前的静息准备（按 rest_mode）。"""
+        mode = str(getattr(self, "rest_mode", "reset") or "reset").lower()
+        if mode == "reset":
+            self.reset_learning_state()
+            self._last_rest_info = {"mode": "reset", "settle_ticks": 0, "fallback_reset": False}
+            return self._last_rest_info
+        ok, info = self.is_quiescent(self.rest_eps)
+        res = {"mode": mode, **info}
+        if not ok:
+            s = self.settle_to_rest(self.max_rest_ticks, self.rest_eps)
+            res["settle_ticks"] = s["ticks"]
+            res["quiescent"] = s["quiescent"]
+            res["fallback_reset"] = False
+            if not s["quiescent"]:
+                self.reset_learning_state()
+                res["fallback_reset"] = True
+        else:
+            res["settle_ticks"] = 0
+            res["fallback_reset"] = False
+        # 只清放电历史（膜电位/在途脉冲保留——它们已经沉降到静默）
+        self._fire_history.clear()
+        self._recent_fire.clear()
+        self._last_rest_info = res
+        return res
 
     # ── EWC (Elastic Weight Consolidation) ────────────────────
 
@@ -2466,7 +2637,8 @@ class SNN:
                 供决策窗口用放电率做稳定决策
         """
         # 重置推理状态（保留学习历史）
-        self.reset_learning_state()
+        # 2026-12-31：按 rest_mode —— reset=强制清（现状）；relax/persist=零输入沉降到静默
+        self._prepare_rest()
 
         # 注入输入：档位槽与连续通道分离
         # - 档位槽：统一 strength，gain 保持 1.0（不扰动 AND 门阈值算术）
@@ -3436,6 +3608,8 @@ class SNN:
             net = cls.from_dict(data)
             # 迁移：抑制神经元接入边修复（旧网络 28-31 入边为 0，永不放电）
             net._ensure_inhibitory_connected()
+            # 2026-12-31：把 env 级 AHP 参数推到加载出来的神经元上（默认 0=关）
+            net.set_ahp(net.ahp_u, net.ahp_tau, net.ahp_max)
             return net
         except Exception as e:
             print("snn: load failed (%s), creating default" % e)

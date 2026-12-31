@@ -78,6 +78,8 @@ def load_snn(path: str):
     try:
         net = cls.from_dict(data)
         net._ensure_inhibitory_connected()
+        # 2026-12-31：env 级 AHP 参数推到加载出来的神经元（默认 0=关）
+        net.set_ahp(net.ahp_u, net.ahp_tau, net.ahp_max)
         # 方案 E4：抑制入边钳制（默认关，BRAIN_INH_CLAMP=1 开）。
         # 只改 body/v2_free→inh 且 w>CAP 的边；失败只打印不抛，不影响加载。
         try:
@@ -129,6 +131,7 @@ class SNNVectorized(SNN):
         self._ref = np.array([n.refractory_until for n in self.neurons], np.int32)
         self._mem = np.array([n.membrane for n in self.neurons], np.float32)
         self._decay = np.array([n.decay for n in self.neurons], np.float32)
+        self._adp = np.array([n.adapt for n in self.neurons], np.float32)
         self._refr = np.array([n.refractory for n in self.neurons], np.int32)
         # OUTPUT 神经元 ID 列表（get_outputs 预计算，1.204ms→0.063ms）
         self._output_ids: List[int] = [
@@ -259,6 +262,7 @@ class SNNVectorized(SNN):
         """全量同步对象→数组（外部注入后调用）。"""
         self._mem[:] = [n.membrane for n in self.neurons]
         self._ref[:] = [n.refractory_until for n in self.neurons]
+        self._adp[:] = [n.adapt for n in self.neurons]
         self._cache_valid = True
 
     # 覆写所有外部注入方法：置脏标记，step 开头重新同步
@@ -308,7 +312,9 @@ class SNNVectorized(SNN):
                 self._mem = np.concatenate([self._mem, np.zeros(grow, np.float32)])
                 self._decay = np.concatenate([self._decay, np.zeros(grow, np.float32)])
                 self._refr = np.concatenate([self._refr, np.zeros(grow, np.int32)])
+                self._adp = np.concatenate([self._adp, np.zeros(grow, np.float32)])
             self._thr[i] = n.threshold
+            self._adp[i] = n.adapt
             self._ref[i] = n.refractory_until
             self._mem[i] = n.membrane
             self._decay[i] = n.decay
@@ -336,12 +342,48 @@ class SNNVectorized(SNN):
         self._needs_sync = True
         return r
 
+    def set_ahp(self, u, tau=None, ahp_max=None) -> dict:
+        r = super().set_ahp(u, tau, ahp_max)
+        self.invalidate_cache(rebuild=True)
+        self._needs_sync = True
+        return r
+
+    def _scale_membranes(self, f: float) -> None:
+        """静息漏电：数组是权威态，只缩数组并写回非零对象值。
+
+        不能沿用基类（缩对象+置 _needs_sync）：下次 step 的 _sync_all 会用
+        陈旧的对象膜电位覆盖数组，漏电与残余膜电位一起丢。
+        """
+        f = float(f)
+        if not (0.0 <= f < 1.0):
+            return
+        if getattr(self, "_needs_sync", False):
+            self._sync_all()
+            self._needs_sync = False
+        if not getattr(self, "_cache_valid", False):
+            super()._scale_membranes(f)
+            return
+        self._mem *= f
+        for nid in np.nonzero(self._mem != 0.0)[0]:
+            self.neurons[int(nid)].membrane = float(self._mem[int(nid)])
+
+    def reset_learning_state(self):
+        # 2026-12-31：对象清零后数组也要同步清零，否则下次 step 若没有注入
+        # （_needs_sync 未置位）会把旧膜电位/适应量"复活"。
+        super().reset_learning_state()
+        if self._cache_valid:
+            self._mem[:] = 0.0
+            self._ref[:] = -1
+            self._adp[:] = 0.0
+        self._needs_sync = True
+
     def reset(self):
         super().reset()
         # reset 后对象已清零，数组需重新同步
         if self._cache_valid:
             self._mem[:] = 0.0
             self._ref[:] = -1
+            self._adp[:] = 0.0
         self._needs_sync = False
 
     # ── step：向量化核心 ─────────────────────────────────────
@@ -403,7 +445,8 @@ class SNNVectorized(SNN):
         for tgt, v in inh_in.items():
             inh_vec[tgt] = v
         eff = self._mem - inh_vec
-        fired_mask = (eff >= self._thr) & (self._ref <= t) & (eff > 0)
+        # 2026-12-31：AHP 适应——阈值上抬量按节点叠加（ahp_u=0 时 _adp 恒 0）
+        fired_mask = (eff >= self._thr + self._adp) & (self._ref <= t) & (eff > 0)
         fired_idx = np.nonzero(fired_mask)[0]
         fired_this_step = set(int(x) for x in fired_idx)
 
@@ -417,6 +460,9 @@ class SNNVectorized(SNN):
             n.membrane = 0.0
             self._mem[nid] = 0.0
             self._ref[nid] = t + int(self._refr[nid])
+            if self.ahp_u > 0.0:
+                n.adapt = min(self.ahp_max, n.adapt + self.ahp_u)
+                self._adp[nid] = n.adapt
             dirty.add(nid)
 
         # 3b. 更新 _prev_dirty
@@ -468,6 +514,10 @@ class SNNVectorized(SNN):
 
         # 6. 衰减（向量化）+ dirty 写回
         self._mem = self._mem * self._decay
+        if self.ahp_u > 0.0:
+            self._adp *= float(max(0.0, 1.0 - 1.0 / max(1, int(self.ahp_tau))))
+            for _aid in np.nonzero(self._adp > 1e-6)[0]:
+                self.neurons[int(_aid)].adapt = float(self._adp[int(_aid)])
         for nid in dirty:
             self.neurons[nid].membrane = float(self._mem[nid])
 
