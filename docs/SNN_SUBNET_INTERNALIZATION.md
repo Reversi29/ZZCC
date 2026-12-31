@@ -11,6 +11,11 @@
 >
 > ⚠️ **读前必看**：本文早期以 22234/22235 为「时钟环」的配置与结论**已被推翻**——那是
 > `plan_attractor` 的 slot-0 环（见 §4 坑 22）。时钟子网必须另起专属 id，且内化前先查 `id_zones.py`。
+>
+> **2026-12-31 已按 B 方案落地**：在 `id_zones.py` 新增专属区 `clock.subnet [45210, 45230)`
+> （网络尾，紧邻 `num_neurons`），环 = `45210↔45211`（step 5/6 → 周期 11），种子输入 = `45212`，
+> 读出 = `208`（`readout.clock` 区）。配置由 `data/snn_subnets.json` 的顶层 `neurons`/`edges`/`firings`
+> 声明式创建，**不再需要 `edges_drop`**。实测：`ring_gap_mode=11` 恒定、`fires` 随窗增长、决策与基线一致。
 
 ---
 
@@ -396,6 +401,18 @@ docker exec nebula-interface sh -c 'cd /app && PYTHONPATH=/app python tools/snn_
     删掉 22270→22234 与 22234→208 两条实验边，`PlanAttractor` 启动时自行重建驱动边。
     **教训**：内化任何子网前先查 `id_zones.py`，确认候选 id 不属于别的模块（本坑前 3 轮都在用别人的环）。
 
+23. **影子网络是独立存档，回滚/改子网时别漏它**：`ShadowSNNRegion`（`snn_region.py` 模块级
+    `shadow_snn_region`，存档 `config_data/snn_shadow_network.json` + `.bin`）有**自己的一份 SNN**。
+    之前那次 22234/22235 的 live 实验同样把影子里的 plan 槽 0 划成了 persist `clock`；主网回滚后
+    影子没清 → 之后每次启动 `_apply_subnet_config_on_load` 都会因「22234/22235 当前归属 clock
+    但未列入本次 neurons」被 strict 拒绝（日志打 `NOT applied`），影子就一直拿不到新配置。
+    **修法**：停容器 → 离线脚本同时清主网与影子（清 `subnet`/还原 `ahp_u`、清空
+    `subnet_rest`/`subnet_ahp`/`subnet_out_allow`、断开残留实验边、`BRAIN_SNN_BIN=write` 落盘）
+    → 启动；确认影子也建出 `clock.subnet` 的新神经元且 `subnet_rest={'clock':'persist'}`。
+    **附带教训**：`clock.subnet` 与 `concept.relay`/`output.region` 的区间重叠已在
+    `_ALLOWED_OVERLAP` 里声明（尾部动态区从 `num_neurons` 起分配，建出神经元后 `num_neurons`
+    抬到 45230+，不会再落进这段），`ZONES` 数量断言在 `test_id_alloc.py`（24 → 25）。
+
 ---
 
 ## 5. 模板
@@ -456,32 +473,33 @@ docker exec nebula-interface sh -c 'cd /app && PYTHONPATH=/app python tools/snn_
 ```json
 {
   "version": 1,
-  "neurons": [{"id": 208, "type": "exc", "threshold": 1.0},
-              {"id": 22270, "type": "input"}],
+  "neurons": [{"id": 45210, "type": "exc", "threshold": 1.0},
+              {"id": 45211, "type": "exc", "threshold": 1.0},
+              {"id": 45212, "type": "input"},
+              {"id": 208, "type": "exc", "threshold": 1.0}],
   "edges": [
-    {"src": 22270, "tgt": 22234, "weight": 1.2, "step": 1},
-    {"src": 22234, "tgt": 208, "weight": 1.2, "step": 1}
-  ],
-  "edges_drop": [
-    {"src": 22250, "tgt": 22234}, {"src": 22251, "tgt": 22234},
-    {"src": 22252, "tgt": 22234}, {"src": 22252, "tgt": 22235},
-    {"src": 22254, "tgt": 22234}, {"src": 22262, "tgt": 22234}
+    {"src": 45210, "tgt": 45211, "weight": 1.2, "step": 5},
+    {"src": 45211, "tgt": 45210, "weight": 1.2, "step": 6},
+    {"src": 45212, "tgt": 45210, "weight": 1.2, "step": 1},
+    {"src": 45210, "tgt": 208, "weight": 1.2, "step": 1}
   ],
   "firings": [
-    {"neurons": [22270], "strength": 2.0, "if_quiet": true, "quiet_ticks": 20,
+    {"neurons": [45212], "strength": 2.0, "if_quiet": true, "quiet_ticks": 20,
      "max_total": 0, "every_n": 0}
   ],
   "subnets": [
-    {"name": "clock", "neurons": [22234, 22235], "rest_mode": "persist", "ahp_u": 0.0,
-     "allow_out_to": [208], "stp": "reset", "mode": "shadow"},
+    {"name": "clock", "neurons": [45210, 45211], "rest_mode": "persist", "ahp_u": 0.0,
+     "allow_out_to": [208], "stp": "reset", "mode": "live"},
     {"name": "readout", "neurons": [208], "rest_mode": null, "ahp_u": 0.0,
-     "allow_out_to": [], "stp": "reset", "mode": "shadow"}
+     "allow_out_to": [], "stp": "reset", "mode": "live"}
   ]
 }
 ```
 
-> 注：`22270` 是未登记占位槽（可被声明创建为 `input`）；`208` 是已登记 EXC（直接引用）。
-> `edges_drop` 的 6 条是旧时钟实验遗留在 `22234`/`22235` 上的入边（见 §4 坑 18）。
+> 注：`45210/45211`（环）与 `45212`（种子）是 `clock.subnet [45210,45230)` 专属区里的新神经元，
+> 由顶层 `neurons` 声明创建；`208` 是已登记 EXC（直接引用，`readout.clock` 区）。
+> 环边 `step 5 / 6` → 周期 11；**不再需要 `edges_drop`**（专属区没有外来入边）。
+> 切 `mode` 时两个子网一起改：先 `shadow` 验证（`fires` 不增长、`ring_gap_mode==11`），再 `live`。
 
 顶层可选键（都可省；省了规范化结果就不含该键，与扩展前逐位一致）：
 

@@ -60,6 +60,7 @@ def test_loaded_by_path_without_package_import():
         print("ZONES:" + str(len(m.ZONES)))
         print("PLAN:" + str(m.ZONES["plan.attractor"][:2]))
         print("READOUT:" + str(m.ZONES["readout.clock"][:2]))
+        print("CLOCK:" + str(m.ZONES["clock.subnet"][:2]))
         """
     ) % _MOD_PATH
     proc = subprocess.run([sys.executable, "-c", code],
@@ -67,9 +68,10 @@ def test_loaded_by_path_without_package_import():
     assert proc.returncode == 0, proc.stderr[-2000:]
     assert "HEAVY:" in proc.stdout
     assert proc.stdout.strip().splitlines()[0] == "HEAVY:"
-    assert "ZONES:24" in proc.stdout
+    assert "ZONES:25" in proc.stdout
     assert "PLAN:(22234, 22270)" in proc.stdout
     assert "READOUT:(208, 209)" in proc.stdout
+    assert "CLOCK:(45210, 45230)" in proc.stdout
 
 
 # ── 1. 正常分配 / 连续 / 不重复 ───────────────────────────────
