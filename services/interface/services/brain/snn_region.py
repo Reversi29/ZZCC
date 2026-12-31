@@ -955,6 +955,18 @@ class SNNRegion:
             },
             # 流输出：最近一次推理/迭代的活动轨迹（逐帧放电序列）
             "last_activity_trace": [],
+            # 静息契约运行统计（2026-12-31，只做加法）：每次开窗前
+            # SNN._prepare_rest() 写入 _last_rest_info 后由 _record_rest_stats()
+            # 累计。键名统一 rest_ 前缀，不改变任何已有字段语义。
+            "rest_windows": 0,              # 观测到的开窗次数
+            "rest_settle_ticks_sum": 0,     # 累计沉降 tick
+            "rest_settle_ticks_max": 0,     # 单次最大沉降 tick
+            "rest_settle_ticks_last": 0,    # 最近一次沉降 tick
+            "rest_fallback_count": 0,       # 沉降超 max_rest_ticks → 兜底强清次数
+            "rest_fallback_last": False,    # 最近一次是否走了兜底强清
+            "rest_max_adapt_last": 0.0,     # 最近一次开窗前的 max_adapt
+            "rest_max_adapt_peak": 0.0,     # 观测到的 max_adapt 峰值
+            "rest_mode_last": "",           # 最近一次生效的静息模式
         }
         self._load_stats()
         # 兜底：合并默认与文件值（文件可能缺某些概念键，保留已学习的值）
@@ -5488,6 +5500,8 @@ class SNNRegion:
                 , temporal_weights=self._merged_temporal(),
                 deadline_s=_deadline_s, tick_budget=_tick_budget,
             )
+            # 静息统计（2026-12-31）：累计本次开窗前的沉降/兜底观测，失败不影响推理
+            self._record_rest_stats()
             _es_info = getattr(self.snn, "_last_early_stop_info", None) or {}
             if _es_info.get("reason") in ("time_budget", "tick_budget"):
                 self._stats["budget_early_readout"] = int(
@@ -7497,6 +7511,8 @@ class SNNRegion:
             outputs, boundary_detected, window_fires, activity_trace = snn.step_with_learning(
                 inputs, strength,
             )
+            # 静息统计（2026-12-31）：内源迭代同样开窗，计入累计沉降/兜底
+            self._record_rest_stats()
             # 活动流：内源迭代的逐帧放电序列
             self._last_activity_trace = activity_trace
             self._stats["last_activity_trace"] = activity_trace
@@ -8195,6 +8211,46 @@ class SNNRegion:
         if res.get("ok"):
             self.save()
         return res
+
+    def _record_rest_stats(self, info: Optional[dict] = None) -> None:
+        """把最近一次开窗前的静息信息累计进 _stats（2026-12-31）。
+
+        只做加法：纯观测计数，不改推理行为；任何异常都吞掉，绝不影响推理。
+        调用点：reason() / snn_iterate() 里 step_with_learning() 返回之后
+        （此时 SNN._prepare_rest() 已写好 _last_rest_info）。
+        写入发生在 _GRAPH_LOCK 串行化的路径上；status() 侧只读。
+        """
+        try:
+            if info is None:
+                info = getattr(self.snn, "_last_rest_info", None)
+            if not isinstance(info, dict) or not info:
+                return
+            st = self._stats
+            st["rest_windows"] = int(st.get("rest_windows", 0) or 0) + 1
+            try:
+                ticks = int(info.get("settle_ticks", 0) or 0)
+            except (TypeError, ValueError):
+                ticks = 0
+            st["rest_settle_ticks_sum"] = int(
+                st.get("rest_settle_ticks_sum", 0) or 0) + ticks
+            st["rest_settle_ticks_max"] = max(
+                int(st.get("rest_settle_ticks_max", 0) or 0), ticks)
+            st["rest_settle_ticks_last"] = ticks
+            fb = bool(info.get("fallback_reset", False))
+            st["rest_fallback_last"] = fb
+            if fb:
+                st["rest_fallback_count"] = int(
+                    st.get("rest_fallback_count", 0) or 0) + 1
+            try:
+                ma = float(info.get("max_adapt", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                ma = 0.0
+            st["rest_max_adapt_last"] = round(ma, 4)
+            st["rest_max_adapt_peak"] = round(max(
+                float(st.get("rest_max_adapt_peak", 0.0) or 0.0), ma), 4)
+            st["rest_mode_last"] = str(info.get("mode", "") or "")
+        except Exception:
+            pass
 
     def status(self) -> dict:
         """网络状态快照。"""

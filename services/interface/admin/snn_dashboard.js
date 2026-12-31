@@ -328,6 +328,22 @@ function drawSnn(container, status, graph, decisions) {
       </div>
     </div>
 
+    <!-- 静息 / 节律面板（静息契约 + 放电适应，2026-12-31）：
+         数据来自 /brain/snn/status 的 rest 段（mode/rest_leak/ahp_u/last）
+         与 stats 的 rest_* 累计计数；字段缺失一律容错。 -->
+    <div class="panel">
+      <div class="panel-title">
+        <span>静息 / 节律（静息契约 + 放电适应）</span>
+        <div style="display:flex;align-items:center;gap:10px">
+          <span id="rest-tag" class="tag tag-yellow">加载中</span>
+          <button class="btn btn-sm" onclick="refreshRestPanel()">刷新</button>
+        </div>
+      </div>
+      <div class="panel-body" id="rest-panel-body" style="min-height:auto">
+        <div class="loading">静息状态加载中...</div>
+      </div>
+    </div>
+
     <!-- SNN 拓扑可视化 -->
     <div class="panel">
       <div class="panel-title">
@@ -446,6 +462,9 @@ function drawSnn(container, status, graph, decisions) {
 
   // 工具通道面板（/brain/snn/tools）：渲染时主动拉一次
   refreshToolsPanel();
+
+  // 静息 / 节律面板（status.rest + stats.rest_*）：直接用首屏 status 渲染
+  renderRestPanel(status);
 
   // 填充 readiness 分量（drawSnn 里未展示的 5 个分量）
   fillReadinessComponents(status);
@@ -2288,6 +2307,103 @@ async function refreshToolsPanel() {
   } catch (e) {
     if (tag) { tag.className = 'tag tag-red'; tag.textContent = '加载失败'; }
     body.innerHTML = `<div class="error-box">工具通道加载失败：${e.message}</div>`;
+  }
+}
+
+// ── 静息 / 节律面板（静息契约 + 放电适应，2026-12-31）──
+// status.rest = {mode, rest_leak, max_rest_ticks, ahp_u, ahp_tau, last:{...}}
+// stats.rest_* = 累计沉降/最大沉降/兜底次数（snn_region._record_rest_stats 累计）
+// 所有字段都可能缺失（旧后端 / 首次启动），一律用 ?. / 默认值容错。
+function _restFmt(v, digits) {
+  if (v === null || v === undefined || v === '') return '—';
+  const n = Number(v);
+  if (!isFinite(n)) return String(v);
+  return n.toFixed(digits === undefined ? 3 : digits);
+}
+
+function renderRestPanel(status) {
+  const body = document.getElementById('rest-panel-body');
+  const tag = document.getElementById('rest-tag');
+  if (!body) return;
+  const rest = (status && status.rest) || {};
+  const st = (status && status.stats) || {};
+  const last = rest.last || {};
+  const mode = rest.mode || '—';
+  const fallback = !!last.fallback_reset;
+  const windows = Number(st.rest_windows || 0);
+  const settleSum = Number(st.rest_settle_ticks_sum || 0);
+  const settleMax = Number(st.rest_settle_ticks_max || 0);
+  const settleLast = (last.settle_ticks ?? st.rest_settle_ticks_last ?? null);
+  const fallbackCnt = Number(st.rest_fallback_count || 0);
+  const settleAvg = windows > 0 ? settleSum / windows : 0;
+  const maxAdapt = last.max_adapt;
+  const adaptPeak = st.rest_max_adapt_peak;
+  const maxTicks = rest.max_rest_ticks;
+
+  if (tag) {
+    if (fallback) {
+      tag.className = 'tag tag-red';
+      tag.textContent = `兜底强清 · ${mode}`;
+    } else if (mode === 'relax' || mode === 'persist') {
+      tag.className = 'tag tag-green';
+      tag.textContent = `静息 ${mode}`;
+    } else {
+      tag.className = 'tag tag-yellow';
+      tag.textContent = `静息 ${mode}`;
+    }
+  }
+
+  const fallbackBanner = fallback
+    ? `<div class="error-box" style="margin-bottom:8px;padding:8px 12px;color:var(--red);border-color:var(--red)">
+         ⚠ 最近一次开窗沉降超过 max_rest_ticks=${maxTicks ?? '—'}，已走兜底强制 reset（膜电位/适应量被清零）
+       </div>`
+    : '';
+
+  const quiescentTxt = last.quiescent === undefined ? '—' : (last.quiescent ? '是' : '否');
+  const adaptSettledTxt = last.adapt_settled === undefined ? '—' : (last.adapt_settled ? '是' : '否');
+
+  body.innerHTML = `
+    ${fallbackBanner}
+    <div class="grid" style="margin-bottom:8px">
+      <div class="card">
+        <div class="card-label">静息模式</div>
+        <div class="card-value sm">${mode}</div>
+        <div class="card-sub">rest_leak ${_restFmt(rest.rest_leak, 2)} · max_rest_ticks ${maxTicks ?? '—'}</div>
+      </div>
+      <div class="card">
+        <div class="card-label">最近一次沉降</div>
+        <div class="card-value sm ${fallback ? 'red' : 'green'}">${settleLast ?? '—'} tick</div>
+        <div class="card-sub">静默 ${quiescentTxt} · 适应沉降 ${adaptSettledTxt} · 膜峰 ${_restFmt(last.max_membrane, 2)} · 在途 ${last.pending ?? '—'} · 不应期 ${last.refractory ?? '—'}</div>
+      </div>
+      <div class="card">
+        <div class="card-label">兜底强清</div>
+        <div class="card-value sm ${fallbackCnt > 0 ? 'red' : ''}">${fallbackCnt} 次</div>
+        <div class="card-sub">最近一次：${fallback ? '是（已强清）' : '否'}</div>
+      </div>
+      <div class="card">
+        <div class="card-label">累计 / 最大沉降</div>
+        <div class="card-value sm">Σ ${settleSum} / max ${settleMax} tick</div>
+        <div class="card-sub">平均 ${settleAvg.toFixed(2)} tick · 开窗 ${windows} 次</div>
+      </div>
+      <div class="card">
+        <div class="card-label">放电适应（AHP）</div>
+        <div class="card-value sm">max_adapt ${_restFmt(maxAdapt, 4)}</div>
+        <div class="card-sub">ahp_u ${_restFmt(rest.ahp_u, 4)} · τ ${rest.ahp_tau ?? '—'} · 峰值 ${_restFmt(adaptPeak, 4)}</div>
+      </div>
+    </div>
+    <div class="card-sub">沉降 = 推理开窗前零输入静息 tick（叠加 rest_leak 静息漏电）；超 max_rest_ticks 仍未静默 → 兜底强清。AHP：每次放电阈值上抬 ahp_u，τ tick 衰减。</div>
+  `;
+}
+
+async function refreshRestPanel() {
+  const body = document.getElementById('rest-panel-body');
+  if (!body) return;
+  try {
+    const resp = await apiGet('/brain/snn/status');
+    const d = (resp && resp.data) ? resp.data : resp;
+    renderRestPanel(d);
+  } catch (e) {
+    body.innerHTML = `<div class="error-box">静息状态加载失败：${e.message}</div>`;
   }
 }
 

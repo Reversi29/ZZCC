@@ -1898,6 +1898,11 @@ class SNN:
         self.rest_eps: float = float(_os.environ.get("BRAIN_SNN_REST_EPS", "0.01") or 0.01)
         self.rest_leak: float = float(_os.environ.get("BRAIN_SNN_REST_LEAK", "0.8") or 0.8)
         self.max_rest_ticks: int = int(_os.environ.get("BRAIN_SNN_MAX_REST_TICKS", "60") or 60)
+        #   rest_quench: 决策后"主动熄灭"（2026-12-31）——relax 开窗前若网络非静默，
+        #          先施加一次全局抑制脉冲，把全部膜电位一次性乘 rest_quench
+        #          （如 0.2 = 压到 20%），再走原来的零输入沉降。
+        #          默认 0=关闭（零行为变化）；仅 (0,1) 有效；reset/persist 不受影响。
+        self.rest_quench: float = self._parse_rest_quench(_os.environ.get("BRAIN_SNN_REST_QUENCH", "0"))
         self._last_rest_info: dict = {"mode": self.rest_mode, "settle_ticks": 0, "fallback_reset": False}
 
         # 探索元参数提升为实例属性(原为类属性/硬编码字面量, 写死; 现可自适应+持久化)
@@ -2052,6 +2057,22 @@ class SNN:
         # 不清空 time,让学习计数器继续累积
 
     # ── 放电适应（AHP）与静息契约（2026-12-31）─────────────────
+    @staticmethod
+    def _parse_rest_quench(v) -> float:
+        """解析 quench 倍率：仅 (0,1) 有效，其余（含非法/None）一律 0.0=关闭。"""
+        try:
+            q = float(v)
+        except (TypeError, ValueError):
+            return 0.0
+        if q != q:      # NaN
+            return 0.0
+        return q if 0.0 < q < 1.0 else 0.0
+
+    def set_rest_quench(self, q) -> float:
+        """运行时设置决策后主动熄灭倍率（0=关闭；仅 (0,1) 有效）。"""
+        self.rest_quench = self._parse_rest_quench(q)
+        return self.rest_quench
+
     def set_ahp(self, u: float, tau: Optional[int] = None,
                 ahp_max: Optional[float] = None) -> dict:
         """运行时设置放电适应（u=0 关闭）。"""
@@ -2163,8 +2184,32 @@ class SNN:
             self.reset_learning_state()
             self._last_rest_info = {"mode": "reset", "settle_ticks": 0, "fallback_reset": False}
             return self._last_rest_info
+        if mode == "persist":
+            # 持久模式：不沉降也不清——跨窗口保留膜电位/在途脉冲/适应量，
+            # 供持久子网（工作记忆、振荡时钟）用；读数照常返回供观测。
+            ok, info = self.is_quiescent(self.rest_eps)
+            self._last_rest_info = {"mode": "persist", **info, "settle_ticks": 0,
+                                    "fallback_reset": False}
+            return self._last_rest_info
         ok, info = self.is_quiescent(self.rest_eps)
         res = {"mode": mode, **info}
+        # 决策后主动熄灭（rest_quench，2026-12-31）：网络非静默时，开窗前先施加
+        # 一次全局抑制脉冲——把全部膜电位一次性乘 quench（<1），再走原来的
+        # 零输入沉降。quench=0（默认）时完全跳过 → 零行为变化。
+        quench = self._parse_rest_quench(getattr(self, "rest_quench", 0.0))
+        res["quench"] = quench
+        res["quench_applied"] = False
+        if not ok and quench > 0.0:
+            self._scale_membranes(quench)
+            res["quench_applied"] = True
+            try:
+                _, _qi = self.is_quiescent(self.rest_eps)
+                res["max_membrane_after_quench"] = _qi.get("max_membrane")
+            except Exception:
+                pass
+            logger.debug("snn: rest quench applied factor=%.3f max_membrane %s→%s",
+                         quench, info.get("max_membrane"),
+                         res.get("max_membrane_after_quench"))
         if not ok:
             s = self.settle_to_rest(self.max_rest_ticks, self.rest_eps)
             res["settle_ticks"] = s["ticks"]

@@ -64,8 +64,11 @@ r = _mk_region()
 r._stats["exploration_rate"] = 0.02  # 收敛
 r._stats["agreement"] = 95
 r._stats["disagreement"] = 5         # 对齐
-for k in [(0, 16), (16, 20), (20, 34), (16, 21), (17, 34)]:
-    r.snn._ewc_importance[k] = 2.0   # 固化
+# 成熟网络 = 全部边已固化（2026-12-31 修：原硬编码 5 个 key 是旧拓扑遗留，
+# (16,20)/(16,21) 在 create_default 里根本不是边，5/87=0.0575 永远过不了 >0.8）
+for _src, _tgts in r.snn.out_edges.items():
+    for _tgt in _tgts:
+        r.snn._ewc_importance[(_src, _tgt)] = 2.0   # 固化
 # 决策日志一致
 r._decision_log_path = os.path.join(tempfile.mkdtemp(), "dl.jsonl")
 for _ in range(20):

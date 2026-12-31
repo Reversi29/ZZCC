@@ -77,6 +77,7 @@ def _window_net(cls):
 
 def test_ahp_default_off():
     net = SNN(4)
+    net.set_ahp(0.0)          # 显式关闭（环境可能配了 BRAIN_SNN_AHP_U）
     assert net.ahp_u == 0.0
     net.neurons[1].threshold = 1.0
     net.enable_hebbian = False
