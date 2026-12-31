@@ -77,9 +77,18 @@
     ``weight``（必填，> 0 的有限数）、``step``（必填，1..6 的整数）。边不存在
     → ``connect`` 创建；已存在 → ``weight``（|差| <= 1e-6）与 ``step`` 必须
     一致，否则报错。端点必须在「现有网络 ∪ 本次声明的 neurons」里。
+``edges_drop``
+    对象列表（2026-12-31 扩展）。字段：``src`` / ``tgt``（int >= 0，必填，不能
+    相同）。语义：**按 (src, tgt) 删除现有边**（``disconnect``）——用于清理候选
+    区的遗留边（实测：线上 22234 除环边外还挂着旧实验的 5 条入边，会把时钟周期
+    从 11 拉成 5–6）。**幂等**：边已不存在 → 不算错，记入 ``edges_drop_missing``
+    （删过一次后配置每次加载重放都走这条分支）。端点必须在「现有网络 ∪ 本次声明
+    的 neurons」里；同一对 (src,tgt) 不能同时出现在 ``edges`` 与 ``edges_drop``
+    （schema 报错）。落地在 edges 之后、子网之前（被声明删除的越权出边删掉后
+    ``set_subnet`` 的越权检查才通过）。
 
-两个键都可省。**都省时行为与扩展前逐位一致**：``load`` 的规范化结果不含这两
-个键（「缺省为空」体现在 apply / validate 内部按 ``[]`` 处理），``dump`` 也不
+三个键都可省。**都省时行为与扩展前逐位一致**：``load`` 的规范化结果不含这些
+键（「缺省为空」体现在 apply / validate 内部按 ``[]`` 处理），``dump`` 也不
 输出它们（拓扑导出不在本模块范围内）。
 
 声明式触发（可选，2026-12-31 扩展）
@@ -124,8 +133,8 @@
 - **原子性**：strict=True 时任何错误（schema / 拓扑 / 子网）→ 一个神经元、
   一条边、一个子网都不创建。拓扑错误与 strict 无关：拓扑非法就什么都不落地
   （拓扑是子网的前提，没有「跳过某条边」的语义）。
-- **落地顺序**：neurons → edges → persist 子网（含临时白名单重放）→ 非
-  persist 子网 → 重放临时白名单 → ``stp="off"`` 的边级置 0 → ``invalidate_cache``。
+- **落地顺序**：neurons → edges → edges_drop → persist 子网（含临时白名单重放）
+  → 非 persist 子网 → 重放临时白名单 → ``stp="off"`` 的边级置 0 → ``invalidate_cache``。
   persist 先于非 persist：``set_subnet`` 的越权检查扫「全部 P」的出边，网上已有
   旧 persist 子网（如线上 clock，``allow_out_to=[]``）时，本次配置新增的读出边
   只有在 persist 子网（带新白名单）先应用后才会被授权。
@@ -141,7 +150,8 @@
   回，``snn`` 零改动）；``strict=False`` 跳过有错的子网、继续应用其余（被跳
   过的子网若牵连其它子网，按「划完后」的 P 集合反复预演，直到稳定）。
   返回 ``applied / errors / skipped / mode / stp_off_edges / warnings /
-  neurons_created / edges_created / edges_existing``。
+  neurons_created / edges_created / edges_existing / edges_dropped /
+  edges_drop_missing``。
 - ``dump_subnet_config(snn)``：从活网导出声明（按 ``neurons[*].subnet`` 分组）。
 - ``save_subnet_config(path, cfg)``：原子写（同目录临时文件 + ``os.replace``）。
 - ``config_to_json(cfg)``：规范化后的 JSON 文本（日志 / 看板展示）。
@@ -190,10 +200,12 @@ SUBNET_MODES = ("live", "shadow")
 #: 一条子网声明允许的字段（顺序即落盘顺序）
 _FIELDS = ("name", "neurons", "rest_mode", "ahp_u", "allow_out_to", "stp", "mode")
 #: 顶层允许的字段
-_TOP_FIELDS = ("version", "neurons", "edges", "firings", "subnets")
+_TOP_FIELDS = ("version", "neurons", "edges", "edges_drop", "firings", "subnets")
 #: 拓扑声明里神经元 / 边允许的字段
 _NEURON_FIELDS = ("id", "type", "threshold", "decay")
 _EDGE_FIELDS = ("src", "tgt", "weight", "step")
+#: 声明式删边（edges_drop）允许的字段
+_EDGE_DROP_FIELDS = ("src", "tgt")
 #: 声明式触发（firings）允许的字段与默认值
 _FIRING_FIELDS = ("neurons", "strength", "every_n", "max_total", "if_quiet", "quiet_ticks")
 FIRING_DEFAULTS = {"strength": 2.0, "every_n": 0, "max_total": 0,
@@ -325,6 +337,38 @@ def _topology_schema_errors(cfg: dict) -> List[str]:
                     if key in seen_e and seen_e[key] != val:
                         errs.append("edges: 边 %d→%d 被重复声明且参数不一致" % (src, tgt))
                     seen_e.setdefault(key, val)
+    if "edges_drop" in cfg:
+        ds = cfg["edges_drop"]
+        if not isinstance(ds, list):
+            errs.append("edges_drop 必须是对象列表，当前为 %s" % type(ds).__name__)
+        else:
+            decl_keys = set()
+            if isinstance(cfg.get("edges"), list):
+                for d in cfg["edges"]:
+                    if (isinstance(d, dict) and _is_int(d.get("src"))
+                            and _is_int(d.get("tgt"))):
+                        decl_keys.add((int(d["src"]), int(d["tgt"])))
+            for j, d in enumerate(ds):
+                tag = "edges_drop[%d]" % j
+                if not isinstance(d, dict):
+                    errs.append("%s 必须是对象，当前为 %s" % (tag, type(d).__name__))
+                    continue
+                unknown = sorted(k for k in d if k not in _EDGE_DROP_FIELDS)
+                if unknown:
+                    errs.append("%s: 未知字段 %s（允许字段: %s）"
+                                % (tag, unknown, list(_EDGE_DROP_FIELDS)))
+                src = d.get("src")
+                tgt = d.get("tgt")
+                if not _is_int(src) or src < 0:
+                    errs.append("%s.src 必须是非负整数，当前为 %r" % (tag, src))
+                if not _is_int(tgt) or tgt < 0:
+                    errs.append("%s.tgt 必须是非负整数，当前为 %r" % (tag, tgt))
+                if _is_int(src) and _is_int(tgt) and src == tgt:
+                    errs.append("%s: src 与 tgt 不能相同（%r）" % (tag, src))
+                if (_is_int(src) and _is_int(tgt)
+                        and (int(src), int(tgt)) in decl_keys):
+                    errs.append("%s: 边 %d→%d 同时出现在 edges 声明里"
+                                "（不能既声明创建又声明删除）" % (tag, src, tgt))
     return errs
 
 
@@ -469,7 +513,7 @@ def _schema_errors(cfg: Any) -> List[str]:
 def _normalize(cfg: dict) -> dict:
     """补默认值 + 排序去重（假定 schema 已通过校验）。
 
-    拓扑键 ``neurons`` / ``edges`` 只在输入声明了它们时出现在结果里（旧配置
+    拓扑键 ``neurons`` / ``edges`` / ``edges_drop`` 只在输入声明了它们时出现在结果里（旧配置
     的规范化结果与扩展前逐位一致）；内部一律按 ``norm.get(...) or []`` 取。
     """
     out: Dict[str, Any] = {"version": SCHEMA_VERSION}
@@ -495,6 +539,9 @@ def _normalize(cfg: dict) -> dict:
             seen[key] = {"src": key[0], "tgt": key[1],
                          "weight": float(d["weight"]), "step": int(d["step"])}
         out["edges"] = [seen[k] for k in sorted(seen)]
+    if "edges_drop" in cfg:
+        drop_keys = sorted({(int(d["src"]), int(d["tgt"])) for d in cfg["edges_drop"]})
+        out["edges_drop"] = [{"src": k[0], "tgt": k[1]} for k in drop_keys]
     if "firings" in cfg:
         fs: List[dict] = []
         for d in cfg["firings"]:
@@ -673,6 +720,8 @@ def _virtual_topology(snn, norm: dict) -> _VirtualTopology:
         out[int(src)] = set(d.keys())
     for e in edges:
         out.setdefault(e["src"], set()).add(e["tgt"])
+    for e in (norm.get("edges_drop") or []):
+        (out.get(e["src"]) or set()).discard(e["tgt"])
     return _VirtualTopology(neurons, out,
                             dict(getattr(snn, "subnet_rest", None) or {}),
                             dict(getattr(snn, "subnet_out_allow", None) or {}))
@@ -731,6 +780,16 @@ def _topology_errors(snn, norm: dict) -> List[str]:
         if cur_st != e["step"]:
             errs.append("edges: 边 %d→%d 已存在且 step=%r 与声明的 %r 不一致"
                         "（声明式：不静默改已存在边）" % (src, tgt, cur_st, e["step"]))
+    # edges_drop（2026-12-31）：只查端点存在；「边本身已不存在」不算错——
+    # 删过一次之后网络里就没有这条边了，配置每次加载都要幂等（记入
+    # apply 结果的 edges_drop_missing）。
+    for j, e in enumerate(norm.get("edges_drop") or []):
+        src, tgt = e["src"], e["tgt"]
+        missing = [x for x in (src, tgt) if x not in known]
+        if missing:
+            errs.append("edges_drop[%d]: 边 %d→%d 的端点 %s 既不在现有网络中，"
+                        "也未在本次声明的 neurons 中（现有网络共 %d 个神经元）"
+                        % (j, src, tgt, missing, n_real))
     for j, f in enumerate(norm.get("firings") or []):
         missing = [x for x in f["neurons"] if x not in known]
         if missing:
@@ -888,6 +947,7 @@ def _snapshot(snn) -> dict:
         "num_neurons": getattr(snn, "num_neurons", None),
         "registered": dict(getattr(snn, "_registered_at", None) or {}),
         "created_edges": [],
+        "dropped_edges": [],               # [(src, tgt, Connection)] 供回滚还原
     }
 
 
@@ -907,6 +967,13 @@ def _restore(snn, snap: dict) -> None:
             out_edges.pop(src, None)       # 不留空壳（defaultdict 访问过就会留键）
         if tgt in in_edges and not in_edges[tgt]:
             in_edges.pop(tgt, None)
+    # 拓扑回滚：把本次删掉的边（原 Connection 对象）放回去
+    for src, tgt, conn in snap.get("dropped_edges") or []:
+        try:
+            out_edges.setdefault(src, {})[tgt] = conn
+            in_edges.setdefault(tgt, {})[src] = conn
+        except Exception:
+            pass
     n0 = snap.get("n_neurons")
     if n0 is not None and len(snn.neurons) > n0:
         del snn.neurons[n0:]
@@ -929,12 +996,13 @@ def _restore(snn, snap: dict) -> None:
 
 
 def apply_subnet_config(snn, cfg: dict, strict: bool = True) -> dict:
-    """把子网声明（含可选拓扑 neurons / edges）应用到 ``snn``。
+    """把子网声明（含可选拓扑 neurons / edges / edges_drop）应用到 ``snn``。
 
     返回 ``{"applied": [names], "errors": [str], "skipped": [names],
     "mode": {name: mode}, "stp_off_edges": int, "warnings": [str],
     "neurons_created": [ids], "edges_created": [[src, tgt], ...],
-    "edges_existing": int, "firings": [归一化后的触发声明, ...]}``：
+    "edges_existing": int, "edges_dropped": [[src, tgt], ...],
+    "edges_drop_missing": [[src, tgt], ...], "firings": [归一化后的触发声明, ...]}``：
 
     - ``strict=True``（默认）：先全量校验（schema → 拓扑 → 子网），有任何错误
       → 一个神经元、一条边、一个子网都不创建（``applied=[]``、``skipped``
@@ -946,8 +1014,11 @@ def apply_subnet_config(snn, cfg: dict, strict: bool = True) -> dict:
       一个都不创建、全部子网记 skipped——拓扑是子网的前提，没有「跳过某条
       边」的语义。
     - 落地顺序：neurons（按 id 升序，不存在才 ``add_neuron``）→ edges（不存在
-      才 ``connect``）→ persist 子网（含临时白名单重放）→ 非 persist 子网 →
+      才 ``connect``）→ edges_drop（按 ``(src,tgt)`` ``disconnect``；边已不存在
+      记入 ``edges_drop_missing``，不算错——删过一次后配置重放必须幂等）→
+      persist 子网（含临时白名单重放）→ 非 persist 子网 →
       重放临时白名单 → ``stp="off"`` 的读出边置 0 → ``invalidate_cache``。
+      （edges_drop 在子网之前：被声明删除的越权出边删掉后 set_subnet 才通过。）
       （persist 先于非 persist：旧 persist 子网的白名单要先被本次配置更新，
       否则它的新读出边会在应用非 persist 子网时被误报越权。）
     - 同一批多个 persist 子网互相有边时，先临时把「指向尚未应用的 persist 子
@@ -961,7 +1032,7 @@ def apply_subnet_config(snn, cfg: dict, strict: bool = True) -> dict:
       stp="off" 的按边关闭不生效」。
     - 幂等：同一 ``snn`` 重复 apply 同一 cfg 不抛错、结果一致；第二次起
       ``neurons_created == []``、``edges_created == []``、``edges_existing``
-      为声明边数。
+      为声明边数、``edges_dropped == []``、``edges_drop_missing`` 为声明删除边数。
     - ``firings``（声明式触发）只做校验 + 回传（本模块不执行触发，见模块
       docstring）；有错按拓扑错误处理（什么都不落地）。
     - 应用途中若意外抛错：回滚到应用前状态（含本次新建的边 / 神经元）并把
@@ -970,7 +1041,8 @@ def apply_subnet_config(snn, cfg: dict, strict: bool = True) -> dict:
     res: Dict[str, Any] = {"applied": [], "errors": [], "skipped": [],
                            "mode": {}, "stp_off_edges": 0, "warnings": [],
                            "neurons_created": [], "edges_created": [],
-                           "edges_existing": 0, "firings": []}
+                           "edges_existing": 0, "edges_dropped": [],
+                           "edges_drop_missing": [], "firings": []}
     schema_errs = _schema_errors(cfg)
     if schema_errs:
         res["errors"] = list(schema_errs)
@@ -1025,6 +1097,8 @@ def apply_subnet_config(snn, cfg: dict, strict: bool = True) -> dict:
     n_existing = 0
     created_neurons: List[int] = []
     created_edges: List[List[int]] = []
+    dropped_edges: List[List[int]] = []
+    drop_missing: List[List[int]] = []
     try:
         # 3) neurons → edges（ensure：不存在才创建）
         for d in decl_neurons:
@@ -1045,6 +1119,26 @@ def apply_subnet_config(snn, cfg: dict, strict: bool = True) -> dict:
                                    % (e["src"], e["tgt"]))
             created_edges.append([int(e["src"]), int(e["tgt"])])
             snap["created_edges"].append((int(e["src"]), int(e["tgt"])))
+        # 3.5) edges_drop（2026-12-31）：按 (src,tgt) 删边。
+        # 幂等：边已不存在 → 记入 edges_drop_missing，不算错（配置每次加载都会重放）。
+        # 放在子网应用之前：若某条越权出边被声明删除，删掉后 set_subnet 的越权检查才通过。
+        for e in (norm.get("edges_drop") or []):
+            _src, _tgt = int(e["src"]), int(e["tgt"])
+            _cur = ((getattr(snn, "out_edges", None) or {}).get(_src) or {})
+            if _tgt not in _cur:
+                drop_missing.append([_src, _tgt])
+                continue
+            _conn = _cur[_tgt]
+            if hasattr(snn, "disconnect"):
+                _ok = bool(snn.disconnect(_src, _tgt))
+            else:
+                (getattr(snn, "out_edges", None) or {}).get(_src, {}).pop(_tgt, None)
+                (getattr(snn, "in_edges", None) or {}).get(_tgt, {}).pop(_src, None)
+                _ok = True
+            if not _ok:
+                raise RuntimeError("disconnect(%d→%d) 失败" % (_src, _tgt))
+            snap["dropped_edges"].append((_src, _tgt, _conn))
+            dropped_edges.append([_src, _tgt])
         # 4) 子网：**先 persist、后非 persist**（2026-12-31 修）
         # 为什么是这个顺序：set_subnet 的越权检查扫的是「全部 P」的出边。若网上
         # 已有旧 persist 子网（线上实测：clock 已以 allow_out_to=[] 落盘），而
@@ -1111,6 +1205,8 @@ def apply_subnet_config(snn, cfg: dict, strict: bool = True) -> dict:
     res["neurons_created"] = created_neurons
     res["edges_created"] = created_edges
     res["edges_existing"] = n_existing
+    res["edges_dropped"] = dropped_edges
+    res["edges_drop_missing"] = drop_missing
     res["firings"] = [dict(f) for f in (norm.get("firings") or [])]
     return res
 

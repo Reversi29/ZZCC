@@ -2041,6 +2041,14 @@ class DevelopmentDriver:
         evolved = 0
         t = time if time > 0 else self.snn.time
         recent_fire = getattr(self.snn, "_recent_fire", {})
+        # 2026-12-31：声明式 persist 子网（snn_subnets.json 的 clock 环等）的边不参与
+        # 步长演化——发育器按「最近邻时延分位」改写边 step（实测线上 22234→22235 从
+        # 6 被改成 3，时钟周期 11→8，节律不可复现）。凡端点落在 P（persist 子网）的
+        # 边一律冻结：环内边 + 种子入边 + 专用读出边（相位才不会漂）。
+        try:
+            _P = self.snn._persist_ids() or frozenset()
+        except Exception:
+            _P = frozenset()
         # 候选发育边（40-199，冷却期外，且权重≥keep_weight——将被保留的边）
         # 弱边（<keep_weight）会被修剪，演化无意义，不纳入候选。
         candidates = []
@@ -2053,6 +2061,8 @@ class DevelopmentDriver:
                 # 核心区(<40，固定拓扑)冻结；专用槽 200-219 也冻结（感受/中继固定），
                 # 概念区 220+ 参与演化。
                 if src < _CORE_OUTPUTS[0] or tgt < _CORE_OUTPUTS[0]:
+                    continue
+                if src in _P or tgt in _P:          # persist 子网边冻结（2026-12-31）
                     continue
                 if src < _CONCEPT_START and src >= 200 and src < 220:
                     continue

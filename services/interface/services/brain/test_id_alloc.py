@@ -59,6 +59,7 @@ def test_loaded_by_path_without_package_import():
         print("HEAVY:" + ",".join(heavy))
         print("ZONES:" + str(len(m.ZONES)))
         print("PLAN:" + str(m.ZONES["plan.attractor"][:2]))
+        print("READOUT:" + str(m.ZONES["readout.clock"][:2]))
         """
     ) % _MOD_PATH
     proc = subprocess.run([sys.executable, "-c", code],
@@ -66,8 +67,9 @@ def test_loaded_by_path_without_package_import():
     assert proc.returncode == 0, proc.stderr[-2000:]
     assert "HEAVY:" in proc.stdout
     assert proc.stdout.strip().splitlines()[0] == "HEAVY:"
-    assert "ZONES:23" in proc.stdout
+    assert "ZONES:24" in proc.stdout
     assert "PLAN:(22234, 22270)" in proc.stdout
+    assert "READOUT:(208, 209)" in proc.stdout
 
 
 # ── 1. 正常分配 / 连续 / 不重复 ───────────────────────────────
@@ -264,7 +266,7 @@ def test_audit_reports_declared_conflicts_and_usage_shape():
     for name, u in rep["zone_usage"].items():
         assert set(u) == {"declared", "used", "free", "pct"}
         assert u["declared"] == u["used"] + u["free"]
-    # 22 个声明区全部有 usage
+    # 全部声明区（数量随 ZONES 动态变化）都有 usage
     assert len(rep["zone_usage"]) == len(id_alloc.ZONES)
 
 

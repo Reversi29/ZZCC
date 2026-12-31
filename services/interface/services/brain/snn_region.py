@@ -8366,6 +8366,7 @@ class SNNRegion:
         info = {"path": "", "found": False, "applied": [], "errors": [],
                 "mode": {}, "warnings": [], "shadow": False,
                 "neurons_created": [], "edges_created": [], "edges_existing": 0,
+                "edges_dropped": [], "edges_drop_missing": [],
                 "firings": [], "firing_state": []}
         try:
             path = self._subnet_config_path()
@@ -8383,6 +8384,8 @@ class SNNRegion:
             info["neurons_created"] = list(res.get("neurons_created", []) or [])
             info["edges_created"] = list(res.get("edges_created", []) or [])
             info["edges_existing"] = int(res.get("edges_existing", 0) or 0)
+            info["edges_dropped"] = [list(x) for x in (res.get("edges_dropped", []) or [])]
+            info["edges_drop_missing"] = [list(x) for x in (res.get("edges_drop_missing", []) or [])]
             info["firings"] = [dict(f) for f in (res.get("firings", []) or [])]
             info["firing_state"] = [
                 {"window": 0, "fired": 0, "last_fire_window": None,
@@ -8398,10 +8401,11 @@ class SNNRegion:
                                path, info["errors"][:3])
             elif info["applied"]:
                 logger.info("snn: subnet config applied=%s mode=%s shadow=%s "
-                            "neurons_created=%s edges_created=%s firings=%d",
+                            "neurons_created=%s edges_created=%s edges_dropped=%s "
+                            "firings=%d",
                             info["applied"], info["mode"], info["shadow"],
                             info["neurons_created"], info["edges_created"],
-                            len(info["firings"]))
+                            info["edges_dropped"], len(info["firings"]))
         except Exception as e:  # 配置问题绝不阻断启动
             info["errors"] = [str(e)]
             logger.warning("snn: subnet config load failed: %s", e)

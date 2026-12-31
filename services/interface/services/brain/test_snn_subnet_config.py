@@ -251,7 +251,8 @@ def test_apply_clock_and_shadow(cls, runtime, monkeypatch):
     assert res == {"applied": ["clock", "readout"], "errors": [], "skipped": [],
                    "mode": {"clock": "live", "readout": "live"}, "stp_off_edges": 0,
                    "warnings": [], "neurons_created": [], "edges_created": [],
-                   "edges_existing": 0, "firings": []}
+                   "edges_existing": 0, "edges_dropped": [],
+                   "edges_drop_missing": [], "firings": []}
     assert net._persist_ids_cache is None            # P 缓存被置空
     assert net.subnet_rest == {"clock": "persist"}
     assert net.subnet_ahp == {"clock": 0.0, "readout": 0.0}
@@ -961,3 +962,193 @@ def test_topology_rollback_on_unexpected_error(cls, monkeypatch):
     assert _full(net) == snap0
     assert len(net.neurons) == N_NEURONS and NEW_N not in net.out_edges
     assert NEW_N not in net._registered_at
+
+
+# ── 10. 声明式删边 edges_drop（2026-12-31）────────────────────
+
+@pytest.mark.parametrize("bad,needle", [
+    ({"version": 1, "edges_drop": "x", "subnets": []}, "edges_drop"),
+    ({"version": 1, "edges_drop": ["x"], "subnets": []}, "对象"),
+    ({"version": 1, "edges_drop": [{"tgt": 2}], "subnets": []}, "src"),
+    ({"version": 1, "edges_drop": [{"src": 1}], "subnets": []}, "tgt"),
+    ({"version": 1, "edges_drop": [{"src": -1, "tgt": 2}], "subnets": []}, "非负"),
+    ({"version": 1, "edges_drop": [{"src": 1, "tgt": 1}], "subnets": []}, "不能相同"),
+    ({"version": 1, "edges_drop": [{"src": 1, "tgt": 2, "weight": 1.0}], "subnets": []},
+     "未知字段"),
+    ({"version": 1, "edges": [{"src": 1, "tgt": 2, "weight": 1.0, "step": 1}],
+      "edges_drop": [{"src": 1, "tgt": 2}], "subnets": []}, "同时出现"),
+])
+def test_load_rejects_invalid_edges_drop(tmp_path, bad, needle):
+    p = tmp_path / "bad_drop.json"
+    p.write_text(json.dumps(bad), encoding="utf-8")
+    with pytest.raises(ValueError) as ei:
+        sc.load_subnet_config(str(p))
+    assert needle in str(ei.value), str(ei.value)
+
+
+def test_load_normalizes_edges_drop(tmp_path):
+    """edges_drop 排序去重；未声明该键时规范化结果不含它（旧配置逐位一致）。"""
+    p = tmp_path / "drop.json"
+    p.write_text(json.dumps({
+        "version": 1,
+        "edges_drop": [{"src": 9, "tgt": 3}, {"src": 2, "tgt": 5},
+                       {"src": 9, "tgt": 3}],
+        "subnets": []}), encoding="utf-8")
+    cfg = sc.load_subnet_config(str(p))
+    assert cfg["edges_drop"] == [{"src": 2, "tgt": 5}, {"src": 9, "tgt": 3}]
+    p2 = tmp_path / "nodrop.json"
+    p2.write_text(json.dumps({"version": 1, "subnets": []}), encoding="utf-8")
+    assert "edges_drop" not in sc.load_subnet_config(str(p2))
+
+
+@pytest.mark.parametrize("cls,runtime", CASES)
+def test_apply_edges_drop_removes_edges_and_is_idempotent(cls, runtime, monkeypatch):
+    """edges_drop 真删边（out/in 两侧），重复 apply 幂等（第二次记 missing）。"""
+    monkeypatch.setenv("BRAIN_SNN_RUNTIME", runtime)
+    net = _build(cls)
+    assert 2 in net.out_edges[1] and SEED in net.in_edges[0]
+    cfg = {"version": 1, "edges_drop": [{"src": 1, "tgt": 2}, {"src": SEED, "tgt": 0}],
+           "subnets": []}
+    assert sc.validate_subnet_config(net, cfg) == []
+    res = sc.apply_subnet_config(net, cfg)
+    assert res["errors"] == [] and res["applied"] == []
+    assert res["edges_dropped"] == [[1, 2], [SEED, 0]]     # 按声明顺序（规范化已排序）
+    assert res["edges_drop_missing"] == []
+    assert 2 not in net.out_edges[1] and SEED not in net.in_edges[0]
+    assert 1 not in net.in_edges[2] and 0 not in net.out_edges[SEED]
+    # 环断了：1→2 与 种子→0 都没了（1→5 相位读出边是另一条，不受影响）
+    assert 2 not in net.out_edges[1] and 5 in net.out_edges[1]
+    assert not net.out_edges[SEED]
+    st = _full(net)
+    # 幂等：第二次同配置 → 不再删（记 missing），状态不变、校验仍通过
+    res2 = sc.apply_subnet_config(net, cfg)
+    assert res2["errors"] == [] and res2["edges_dropped"] == []
+    assert res2["edges_drop_missing"] == [[1, 2], [SEED, 0]]
+    assert _full(net) == st
+    assert sc.validate_subnet_config(net, cfg) == []
+
+
+@pytest.mark.parametrize("cls", CLASSES)
+def test_edges_drop_missing_edge_is_noop(cls, monkeypatch):
+    """要删的边本来就不存在（如 16→19）→ 不算错，记 edges_drop_missing。"""
+    monkeypatch.setenv("BRAIN_SNN_RUNTIME", "objects")
+    net = _build(cls)
+    st0 = _full(net)
+    cfg = {"version": 1, "edges_drop": [{"src": INP, "tgt": SINK}], "subnets": []}
+    assert sc.validate_subnet_config(net, cfg) == []
+    res = sc.apply_subnet_config(net, cfg)
+    assert res["errors"] == [] and res["edges_dropped"] == []
+    assert res["edges_drop_missing"] == [[INP, SINK]]
+    assert _full(net) == st0
+
+
+@pytest.mark.parametrize("cls", CLASSES)
+def test_edges_drop_unknown_endpoint_is_atomic(cls, monkeypatch):
+    """edges_drop 端点不存在（999）→ 拓扑错误，strict 下什么都不动。"""
+    monkeypatch.setenv("BRAIN_SNN_RUNTIME", "objects")
+    net = _build(cls)
+    snap0 = _full(net)
+    cfg = {"version": 1, "edges_drop": [{"src": 0, "tgt": 999}], "subnets": []}
+    msgs = sc.validate_subnet_config(net, cfg)
+    assert any("edges_drop" in m and "999" in m for m in msgs), msgs
+    res = sc.apply_subnet_config(net, cfg)
+    assert res["errors"] == msgs and res["applied"] == []
+    assert _full(net) == snap0
+
+
+@pytest.mark.parametrize("cls,runtime", CASES)
+def test_edges_drop_runs_before_subnet_validation(cls, runtime, monkeypatch):
+    """P 有一条越权出边 0→16：不删 → 校验报越权；同一配置用 edges_drop 删掉 → 通过并真删。"""
+    monkeypatch.setenv("BRAIN_SNN_RUNTIME", runtime)
+    net = _build(cls)
+    net.connect(0, INP, weight=1.0, step=1)         # 环 0 指向主网 INPUT（不在白名单）
+    if hasattr(net, "invalidate_cache"):
+        net.invalidate_cache(rebuild=True)
+    bad = _clock_cfg()
+    msgs = sc.validate_subnet_config(net, bad)
+    assert any("越权" in m for m in msgs), msgs
+    good = dict(bad)
+    good["edges_drop"] = [{"src": 0, "tgt": INP}]
+    assert sc.validate_subnet_config(net, good) == []
+    res = sc.apply_subnet_config(net, good)
+    assert res["errors"] == [] and res["applied"] == ["clock", "readout"]
+    assert res["edges_dropped"] == [[0, INP]]
+    assert INP not in net.out_edges[0] and 0 not in net.in_edges[INP]
+    assert net._persist_ids() == frozenset(RING)
+    assert net.subnet_out_allow == {"clock": frozenset({READOUT, PHASE_OUT})}
+
+
+@pytest.mark.parametrize("cls", CLASSES)
+def test_edges_drop_rollback_on_unexpected_error(cls, monkeypatch):
+    """删边后应用途中 set_subnet 抛错：删掉的边（原 Connection 对象）一并还原。"""
+    monkeypatch.setenv("BRAIN_SNN_RUNTIME", "objects")
+    net = _build(cls)
+    snap0 = _full(net)
+    conn_before = net.out_edges[1][2]
+    cfg = _topo_cfg()
+    cfg["edges_drop"] = [{"src": 1, "tgt": 2}]
+
+    def _boom(*a, **k):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(cls, "set_subnet", _boom)
+    with pytest.raises(RuntimeError):
+        sc.apply_subnet_config(net, cfg)
+    monkeypatch.undo()
+    assert _full(net) == snap0
+    assert net.out_edges[1][2] is conn_before
+    assert net.in_edges[2][1] is conn_before
+    assert NEW_N not in net.out_edges and NEW_N not in net._registered_at
+
+
+# ── 11. 发育器不碰 persist 子网的边（2026-12-31）──────────────
+
+@pytest.mark.parametrize("cls", CLASSES)
+def test_development_step_evolution_skips_persist_edges(cls, monkeypatch):
+    """_evolve_steps 的候选排除「任一端点在 P」的边：环边 / 种子边 / 读出边 step 不被改。"""
+    from services.brain.development import DevelopmentDriver
+    monkeypatch.setenv("BRAIN_SNN_RUNTIME", "objects")
+    net = cls(64)
+    _tune(net)
+    for i in RING:
+        net.add_neuron(i, NeuronType.EXCITATORY)
+    net.add_neuron(SEED, NeuronType.INPUT)
+    net.connect(SEED, 0, weight=1.2, step=1)
+    net.connect(0, 1, weight=1.2, step=2)
+    net.connect(1, 2, weight=1.2, step=3)
+    net.connect(2, 0, weight=1.2, step=1)
+    net.add_neuron(READOUT, NeuronType.EXCITATORY)
+    net.connect(0, READOUT, weight=1.2, step=1)
+    # P 外的对照边（id >= 40 才在发育器的演化区里）
+    for nid in (40, 41):
+        net.add_neuron(nid, NeuronType.EXCITATORY)
+    net.connect(40, 41, weight=1.0, step=1)
+    net.connect(41, 40, weight=1.0, step=1)
+    net.set_ahp(0.15, 15)
+    net._sync_stp_params_to_edges()
+    if hasattr(net, "invalidate_cache"):
+        net.invalidate_cache(rebuild=True)
+    net.reset_stp()
+    sc.apply_subnet_config(net, {"version": 1, "subnets": [
+        {"name": "clock", "neurons": list(RING), "rest_mode": "persist",
+         "ahp_u": 0.0, "allow_out_to": [READOUT]}]})
+    P = net._persist_ids()
+    assert P == frozenset(RING)
+    steps0 = {(s, t): c.step for s, d in net.out_edges.items() for t, c in d.items()}
+    drv = DevelopmentDriver(net, {"step_evolve_rate": 1.0, "step_evolve_cooldown": 0})
+    # 「最近邻时延」证据：40→41 lag 4（会被分位映射改步长）；环上也有证据
+    net._recent_fire = {0: [1, 11, 21], 1: [3, 13, 23], 2: [6, 16, 26],
+                        40: [1, 11, 21], 41: [5, 15, 25]}
+    calls = []
+
+    def _rec(s, t_, st):
+        calls.append((int(s), int(t_), int(st)))
+        return True
+
+    monkeypatch.setattr(net, "set_step", _rec)
+    drv._evolve_steps(time=60)
+    monkeypatch.undo()
+    assert calls, "P 外的对照边应仍在演化候选里（证明演化真的跑了）"
+    assert all(s not in P and t_ not in P for s, t_, _ in calls), calls
+    steps1 = {(s, t): c.step for s, d in net.out_edges.items() for t, c in d.items()}
+    assert steps1 == steps0                 # 真实 step 一个都没变（_rec 未落值）

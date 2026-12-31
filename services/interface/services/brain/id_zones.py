@@ -85,6 +85,10 @@ ZONES: Dict[str, Tuple[int, int, str]] = {
     "semantic.domain":   (260,  280,   "语义域神经元（_DOMAIN_NEURON_BASE）"),
     "plan.attractor":    (22234, 22270, "规划吸引子（_PLAN_BASE，2026-12-26 从 240 迁出）"),
     "bitcode.pool":      (600,  620,   "bitcode 池（BIT_POOL_START）"),
+    # 读出神经元（单点区）：snn_subnets.json 里 clock 子网 [22234,22235] 的
+    # 读出神经元 208（EXC, thr=1.0, 无出边, subnet="readout"）。登记为专属区，
+    # 避免 id_alloc 把 208 当空闲 id 再分配出去。
+    "readout.clock":     (208,  209,   "时钟子网专用读出神经元（208）"),
 }
 
 # 冲突白名单：某些「重叠」是设计上有意的。键是 frozenset(zone_a, zone_b)。

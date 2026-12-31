@@ -185,18 +185,20 @@ docker exec nebula-interface sh -c 'cd /app && PYTHONPATH=/app python tools/snn_
     读出有残余膜电位（`quench=0.2` 后仍 ≥ 阈值）。
   - 相位不单值 → 读出被多相位触发：`decay≈0.2 / refractory=0` 重调（§4 坑 3）。
   - 决策不一致 → 影子开关没接上（读出边仍在传播），回到"读出边静音"。
-- **实测读数样例（2026-12-31 线上首轮，`clock` 子网 `[22234,22235]` + 种子 `22270` + 读出 `208`）**：
+- **实测读数样例（2026-12-31 线上，`clock` 子网 `[22234,22235]` + 种子 `22270` + 读出 `208`）**：
   - `status()["subnet_config"]`：`applied=["clock","readout"]`、`errors=[]`、`neurons_created=[22270]`、
-    `edges_created=[[22234,208],[22270,22234]]`、`firings=[{neurons:[22270],strength:2.0,if_quiet:true,quiet_ticks:20}]`；
-    `firing_state=[{window:12,fired:1,last_fire_window:1,last_skip:"not_quiet"}]`（首窗踢一次，之后时钟自持）。
+    `edges_created=[[22234,208],[22270,22234]]`、`edges_dropped=[[22250,22234],…,[22262,22234]]`（6 条）、
+    `edges_drop_missing=[]`（重启重放后为 6）、`firings=[{neurons:[22270],strength:2.0,if_quiet:true,quiet_ticks:20}]`；
+    `firing_state=[{window:11,fired:1,last_fire_window:3,last_skip:"not_quiet"}]`（时钟停/重启时补踢一次，之后自持）。
   - `status()["subnet_shadow"]`：`readout_fires=0`（影子静音生效）、`fallback_windows=0`、`phase_hist={"1":N}`
-    单值、`by_target={"208":N}`、`readout_ticks` 间隔 5–6 拍；`period_ok_windows=11/12`。
-  - **注意 `clock_period` 会被「旧实验遗留入边」拉低**：线上 22234 除环边（`→22235 step6` / `←22235 step5`，
-    理论周期 11）外还挂着 `22251/22254/22262` 兴奋、`22250/22252` 抑制（都是之前时钟实验留下的邻居）。
-    主网活跃时这些邻居会额外推 22234 放电 → 观测到的周期众数变成 5–6（`clock_cadence=5`）。这不是子网机制
-    的问题，而是候选区没清干净：内化前应确认候选 SCC 的**入边**也干净（`structure` 审计只看出边）。
-  - 离线副本（主网静默）同一配置 6 窗：`clock_period=10`、`clock_cadence=5`、`rotating=false`、
-    `phase_hist={"1":6}`、`events_dropped=6`、`readout_fires=0`、`period_ok_windows=5/6`。
+    单值、`by_target={"208":N}`；清完遗留入边后 **`clock_period=11` 逐窗一致**（9 窗里 8 窗 `period_ok`，
+    首窗为刚启动无跨窗样本）、`clock_cadence=5–6`（环边 step 6+5，交替）、`readout_ticks` 间隔 11 拍。
+  - **两条实测教训**（都写进 §4 坑 18）：① 旧实验遗留在候选区上的入边（`22250/22251/22252/22254/22262`）会把
+    周期众数拉成 5–6，用 `edges_drop` 删干净才稳定——`structure` 审计只看出边，**入边也要查**；
+    ② 发育器 `_evolve_steps` 会改概念区（220+）边的 step，环边 step 被从 6 改成 3（周期 11→8）→ 已冻结
+    「任一端点在 P」的边（环边 / 种子入边 / 读出边）。
+  - 离线副本（主网静默、6 窗）：`readout_fires=0`、`fallback_windows=0`、`phase_hist={"1":N}` 单值、
+    `period_ok_windows` 逐窗累计。
 
 ### S3 上线（`mode: "live"` + 消费者 + 灰度与回滚）
 
@@ -245,6 +247,7 @@ docker exec nebula-interface sh -c 'cd /app && PYTHONPATH=/app python tools/snn_
 | 9 | □ 线上冒烟通过（一次真实推理后 settle/fallback 正常） | 线上日志/看板 | 正常 |
 | 10 | □ 看板有数（settle_ticks / fallback / 读出事件 / 相位直方图） | 看板 | 有 |
 | 11 | □ 时钟有种子（否则 persist 子网从不动）；种子用 `if_quiet` 只在静默时踢 | `status()["subnet_config"]["firing_state"]` | `fired>0` 且后续 `last_skip="not_quiet"` |
+| 12 | □ 候选区入边干净（旧实验遗留入边已用 `edges_drop` 删掉）；周期逐窗稳定 | `status()["subnet_config"]["edges_dropped"]` + `subnet_shadow.clock_period` | `edges_drop_missing` 数 = 声明数；`clock_period` 逐窗一致 |
 
 ---
 
@@ -319,6 +322,15 @@ docker exec nebula-interface sh -c 'cd /app && PYTHONPATH=/app python tools/snn_
     `SNN._meta_dict()` 旁表 `neuron_meta` 兜底（只写偏离派生值的条目，45k 神经元默认零条目）；旧存档
     无此键 → 默认值。`load_snn` / `SNN.load` 末尾的 `set_ahp(全局值)` 会把逐神经元 AHP 覆盖重派生
     （子网级 `subnet_ahp` 仍被尊重）；线上字段全是派生值，不受影响。
+18. **发育器会改写非核心边的 step（含概念区 220+），时钟环被它改周期**：`development._evolve_steps()`
+    的候选区是「全部非核心边（≥40 且 ≥220）」——线上 `22234→22235` 的 step 被从 6 改成 3
+    （`22235→22234` 仍是 5），时钟周期从 11 变成 8；而它还会来回改，节律不可复现。
+    修法（2026-12-31）：`_evolve_steps` 的候选排除「任一端点在 P」的边（环内边 + 种子入边 +
+    专用读出边一起冻结，相位才不漂）；`_prune_weakest` / `prune_weak_synapses` 只动发育区
+    （40–199）与 `ported:` 边，不会碰子网。**注意**：冻结只停在「当时」的 step 上——周期取决于
+    冻结那一刻环边的 step；要完全可复现需在配置里显式钉住环边（待做：`edges` 的显式覆盖语义）。
+    另：旧实验遗留在候选区上的入边（`22250/22251/22252/22254/22262`）会把周期众数拉成 5–6，
+    用 `edges_drop` 删干净后线上 `clock_period` 稳定在 11（8/9 窗 period_ok）。
 
 ---
 
@@ -380,13 +392,19 @@ docker exec nebula-interface sh -c 'cd /app && PYTHONPATH=/app python tools/snn_
 ```json
 {
   "version": 1,
-  "neurons": [{"id": 208, "type": "exc", "threshold": 1.0}],
+  "neurons": [{"id": 208, "type": "exc", "threshold": 1.0},
+              {"id": 22270, "type": "input"}],
   "edges": [
-    {"src": 15, "tgt": 22234, "weight": 1.2, "step": 1},
+    {"src": 22270, "tgt": 22234, "weight": 1.2, "step": 1},
     {"src": 22234, "tgt": 208, "weight": 1.2, "step": 1}
   ],
+  "edges_drop": [
+    {"src": 22250, "tgt": 22234}, {"src": 22251, "tgt": 22234},
+    {"src": 22252, "tgt": 22234}, {"src": 22252, "tgt": 22235},
+    {"src": 22254, "tgt": 22234}, {"src": 22262, "tgt": 22234}
+  ],
   "firings": [
-    {"neurons": [15], "strength": 2.0, "if_quiet": true, "quiet_ticks": 20,
+    {"neurons": [22270], "strength": 2.0, "if_quiet": true, "quiet_ticks": 20,
      "max_total": 0, "every_n": 0}
   ],
   "subnets": [
@@ -398,12 +416,16 @@ docker exec nebula-interface sh -c 'cd /app && PYTHONPATH=/app python tools/snn_
 }
 ```
 
+> 注：`22270` 是未登记占位槽（可被声明创建为 `input`）；`208` 是已登记 EXC（直接引用）。
+> `edges_drop` 的 6 条是旧时钟实验遗留在 `22234`/`22235` 上的入边（见 §4 坑 18）。
+
 顶层可选键（都可省；省了规范化结果就不含该键，与扩展前逐位一致）：
 
 | 键 | 语义 |
 | --- | --- |
 | `neurons` | 拓扑声明：`[{id, type, threshold?, decay?}]`；`type` 短名 `exc/inh/input/output/mod`；**ensure**（不存在才 `add_neuron`，已存在须 type/threshold/decay 一致，否则报错） |
 | `edges` | 拓扑声明：`[{src, tgt, weight, step}]`（step 1..6）；**ensure**（不存在才 `connect`，已存在须 weight/step 一致，否则报错）；端点须在「现网 ∪ 声明 neurons」 |
+| `edges_drop` | 声明式删边：`[{src, tgt}]`；按 `(src,tgt)` `disconnect`；**幂等**（边已不存在 → 记入 `edges_drop_missing`，不算错）；端点须在「现网 ∪ 声明 neurons」；同一对不能既在 `edges` 又在 `edges_drop`；落地在 edges 之后、子网之前（删掉越权出边后 `set_subnet` 才通过） |
 | `firings` | 声明式触发：`[{neurons, strength?, every_n?, max_total?, if_quiet?, quiet_ticks?}]`（见下表） |
 
 | `firings` 字段 | 默认 | 语义 |
@@ -424,14 +446,14 @@ docker exec nebula-interface sh -c 'cd /app && PYTHONPATH=/app python tools/snn_
 `load_subnet_config(path)`（不存在 → `None`，非法 → `ValueError`）/ `validate_subnet_config(snn, cfg)`
 （返回错误列表，不改网）/ `apply_subnet_config(snn, cfg, strict=True)`（返回
 `{applied, errors, skipped, mode, stp_off_edges, warnings, neurons_created, edges_created,
-edges_existing, firings}`）/ `dump_subnet_config(snn)` / `save_subnet_config(path, cfg)`（原子写）/
+edges_existing, edges_dropped, edges_drop_missing, firings}`）/ `dump_subnet_config(snn)` / `save_subnet_config(path, cfg)`（原子写）/
 `config_to_json(cfg)`。缺省字段：`rest_mode=null`、`ahp_u=null`、`allow_out_to=[]`、
 `stp="reset"`、`mode="live"`；未知字段（含顶层未知键）算错误。
 **`SNNRegion` 加载后自动应用**（`__init__` 里 `_apply_subnet_config_on_load()`，路径 env
 `BRAIN_SNN_SUBNET_CONFIG` 或 `<config_dir>/snn_subnets.json`；失败不阻断、errors 进
 `status()["subnet_config"]`）；`mode=="shadow"` 的子网 → 打开 `SNN.shadow_mode`（读出边全程静音只记账）；
 `reload_subnet_config()` 运行期重读；`status()["subnet_config"]` 给出 `applied/mode/errors/firings/
-firing_state/neurons_created/edges_created`。
+firing_state/neurons_created/edges_created/edges_dropped/edges_drop_missing`。
 
 ### 5.2 审计命令
 
