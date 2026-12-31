@@ -353,6 +353,7 @@ class SNNVectorized(SNN):
 
         不能沿用基类（缩对象+置 _needs_sync）：下次 step 的 _sync_all 会用
         陈旧的对象膜电位覆盖数组，漏电与残余膜电位一起丢。
+        persist 子网（P）不缩：数组与对象都跳过 P。
         """
         f = float(f)
         if not (0.0 <= f < 1.0):
@@ -363,18 +364,50 @@ class SNNVectorized(SNN):
         if not getattr(self, "_cache_valid", False):
             super()._scale_membranes(f)
             return
-        self._mem *= f
-        for nid in np.nonzero(self._mem != 0.0)[0]:
+        P = self._persist_ids()
+        if not P:
+            self._mem *= f
+            for nid in np.nonzero(self._mem != 0.0)[0]:
+                self.neurons[int(nid)].membrane = float(self._mem[int(nid)])
+            return
+        keep = np.ones(self._mem.size, dtype=bool)
+        for pid in P:
+            if 0 <= pid < keep.size:
+                keep[pid] = False
+        self._mem[keep] *= f
+        for nid in np.nonzero((self._mem != 0.0) & keep)[0]:
             self.neurons[int(nid)].membrane = float(self._mem[int(nid)])
 
     def reset_learning_state(self):
         # 2026-12-31：对象清零后数组也要同步清零，否则下次 step 若没有注入
         # （_needs_sync 未置位）会把旧膜电位/适应量"复活"。
+        # 2026-12-31：persist 子网（P）不清——数组只清非 P 位置，并把 P 的
+        # 对象态回写成数组值，保证随后 _sync_all（对象→数组）不会把陈旧
+        # 对象值盖回去。
+        P = self._persist_ids()
+        if P and getattr(self, "_needs_sync", False) and self._cache_valid:
+            self._sync_all()          # 对象侧有未同步的外部注入 → 先对齐
+            self._needs_sync = False
         super().reset_learning_state()
         if self._cache_valid:
-            self._mem[:] = 0.0
-            self._ref[:] = -1
-            self._adp[:] = 0.0
+            if not P:
+                self._mem[:] = 0.0
+                self._ref[:] = -1
+                self._adp[:] = 0.0
+            else:
+                keep = np.ones(self._mem.size, dtype=bool)
+                for pid in P:
+                    if 0 <= pid < keep.size:
+                        keep[pid] = False
+                self._mem[keep] = 0.0
+                self._ref[keep] = -1
+                self._adp[keep] = 0.0
+                for pid in P:
+                    if 0 <= pid < self._mem.size:
+                        n = self.neurons[pid]
+                        n.membrane = float(self._mem[pid])
+                        n.refractory_until = int(self._ref[pid])
+                        n.adapt = float(self._adp[pid])
         self._needs_sync = True
 
     def reset(self):
@@ -460,8 +493,10 @@ class SNNVectorized(SNN):
             n.membrane = 0.0
             self._mem[nid] = 0.0
             self._ref[nid] = t + int(self._refr[nid])
-            if self.ahp_u > 0.0:
-                n.adapt = min(self.ahp_max, n.adapt + self.ahp_u)
+            # 2026-12-31：按神经元读 ahp_u（子网级 AHP 覆盖：subnet_ahp 为空时
+            # n.ahp_u 恒等于 self.ahp_u，与旧行为逐位一致）
+            if n.ahp_u > 0.0:
+                n.adapt = min(n.ahp_max, n.adapt + n.ahp_u)
                 self._adp[nid] = n.adapt
             dirty.add(nid)
 
@@ -514,7 +549,8 @@ class SNNVectorized(SNN):
 
         # 6. 衰减（向量化）+ dirty 写回
         self._mem = self._mem * self._decay
-        if self.ahp_u > 0.0:
+        # 衰减段：子网级 AHP 存在（subnet_ahp 非空）时也要衰减——即使全网 ahp_u=0
+        if self.ahp_u > 0.0 or getattr(self, "subnet_ahp", None):
             self._adp *= float(max(0.0, 1.0 - 1.0 / max(1, int(self.ahp_tau))))
             for _aid in np.nonzero(self._adp > 1e-6)[0]:
                 self.neurons[int(_aid)].adapt = float(self._adp[int(_aid)])

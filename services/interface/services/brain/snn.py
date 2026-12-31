@@ -99,6 +99,11 @@ class Neuron:
     # 决定出边参数（step/weight/target）：PV 快强、SST 慢调制、VIP 去抑制。
     inh_subtype: str = "pv"
 
+    # ── 子网归属（按子网隔离的静息契约，2026-12-31）──
+    # 空串 = 主网。子网的静息模式/放电适应记在 SNN.subnet_rest / SNN.subnet_ahp
+    # （按名字索引），神经元只记名字。不落盘（纯内存实验能力）。
+    subnet: str = ""
+
     # ── 放电适应（AHP / spike-frequency adaptation，2026-12-31）──
     # 生物对应：放电后慢后超极化电流（K(Ca) 等）使阈值上抬，按 tau 回落；
     # 高频放电的节点自己"累"，回路跑几拍自然熄火——让静默成为网络自己
@@ -1905,6 +1910,15 @@ class SNN:
         self.rest_quench: float = self._parse_rest_quench(_os.environ.get("BRAIN_SNN_REST_QUENCH", "0"))
         self._last_rest_info: dict = {"mode": self.rest_mode, "settle_ticks": 0, "fallback_reset": False}
 
+        # ── 按子网隔离的静息契约（2026-12-31）──
+        # subnet_rest: 子网名 → 静息模式（目前只有 "persist" 有隔离语义：
+        #              该子网不被沉降/漏电/quench/兜底强清触碰，可当内部时钟）
+        # subnet_ahp : 子网名 → 该子网每次放电的阈值上抬量（ahp_u=0 → 不自熄）
+        # 默认两个 dict 都为空 → 所有路径逐位走原逻辑（零行为变化）。
+        self.subnet_rest: Dict[str, str] = {}
+        self.subnet_ahp: Dict[str, float] = {}
+        self._persist_ids_cache: Optional[frozenset] = None
+
         # 探索元参数提升为实例属性(原为类属性/硬编码字面量, 写死; 现可自适应+持久化)
         self.exploration_decay: float = float(self.EXPLORATION_DECAY)
         self.exploration_boost: float = float(self.EXPLORATION_BOOST)
@@ -2047,13 +2061,25 @@ class SNN:
 
         与 reset() 不同:保留权重和 EWC 重要性,只清理事件队列和神经元状态。
         这样学习历史可以跨推理保留,实现真正的持续学习。
+
+        2026-12-31：persist 子网（P）不受此清理影响——不 reset_state、在途脉冲
+        只保留「源在 P」的、放电历史只清非 P 键。P 为空时逐位等于原实现。
         """
+        P = self._persist_ids()
+        if not P:
+            for n in self.neurons:
+                n.reset_state()
+            self._pending_events.clear()
+            self._inhibitory_inputs.clear()
+            self._fire_history.clear()
+            self._recent_fire.clear()
+            return
         for n in self.neurons:
-            n.reset_state()
-        self._pending_events.clear()
+            if n.id not in P:
+                n.reset_state()
+        self._keep_pending_events_from(P)
         self._inhibitory_inputs.clear()
-        self._fire_history.clear()
-        self._recent_fire.clear()
+        self._clear_fire_history(P)
         # 不清空 time,让学习计数器继续累积
 
     # ── 放电适应（AHP）与静息契约（2026-12-31）─────────────────
@@ -2086,14 +2112,127 @@ class SNN:
 
     def _apply_ahp(self) -> int:
         u, tau, mx = float(self.ahp_u), int(self.ahp_tau), float(self.ahp_max)
+        sub_ahp = getattr(self, "subnet_ahp", None) or {}
         changed = 0
         for neu in self.neurons:
-            if neu.ahp_u != u or neu.ahp_tau != tau or neu.ahp_max != mx:
-                neu.ahp_u = u
+            # 子网级 AHP 覆盖（subnet_ahp 为空时 nu 恒等于 u → 零行为变化）
+            nu = float(sub_ahp.get(neu.subnet, u)) if sub_ahp else u
+            if neu.ahp_u != nu or neu.ahp_tau != tau or neu.ahp_max != mx:
+                neu.ahp_u = nu
                 neu.ahp_tau = tau
                 neu.ahp_max = mx
                 changed += 1
         return changed
+
+    # ── 按子网隔离的静息契约（2026-12-31）──────────────────────
+
+    def _persist_ids(self, rest_map: Optional[Dict[str, str]] = None) -> frozenset:
+        """返回 persist 子网的全部神经元 id（P）。无子网时恒为空集（快路径）。"""
+        if rest_map is None:
+            cache = getattr(self, "_persist_ids_cache", None)
+            if cache is not None:
+                return cache
+            rest_map = getattr(self, "subnet_rest", None)
+        if not rest_map:
+            out = frozenset()
+        else:
+            out = frozenset(n.id for n in self.neurons
+                            if rest_map.get(n.subnet) == "persist")
+        if rest_map is getattr(self, "subnet_rest", None):
+            self._persist_ids_cache = out
+        return out
+
+    def set_subnet(self, nids, name: str, rest_mode: Optional[str] = None,
+                   ahp_u: Optional[float] = None) -> dict:
+        """把一组神经元划为一个子网，并可选地指定其静息模式 / 放电适应强度。
+
+        - rest_mode: 记入 subnet_rest[name]。目前只有 "persist" 有隔离语义：
+          该子网的神经元不被沉降/漏电/quench/兜底强清触碰（可当内部时钟）。
+        - ahp_u: 逐个设 neu.ahp_u（记入 subnet_ahp[name]），ahp_tau/ahp_max 不变。
+        - **隔离约束**：persist 子网不得有指向非本子网的出边——否则沉降期它的
+          放电会把在途脉冲灌进主网、污染主网静默判定。检测到即 ValueError，
+          且不改动任何状态（原子）。
+        """
+        if not name:
+            raise ValueError("set_subnet: 子网名不能为空")
+        name = str(name)
+        ids = [int(n) for n in nids]
+        for nid in ids:
+            if nid < 0 or nid >= len(self.neurons):
+                raise ValueError("set_subnet: 神经元 id 越界: %s" % (nid,))
+        rm = None
+        if rest_mode is not None:
+            rm = str(rest_mode).strip().lower()
+            if rm not in ("reset", "relax", "persist"):
+                raise ValueError("set_subnet: 不支持的 rest_mode: %r" % (rest_mode,))
+        # 先算「划完之后」的 P 与出边，再落状态（校验失败不留半成品）
+        rest_map = dict(getattr(self, "subnet_rest", {}) or {})
+        if rm is not None:
+            rest_map[name] = rm
+        idset = set(ids)
+        P = self._persist_ids(rest_map) if rest_map else frozenset()
+        if idset:
+            P = frozenset(
+                n.id for n in self.neurons
+                if rest_map.get(name if n.id in idset else n.subnet) == "persist")
+        bad = []
+        for nid in sorted(P):
+            for tgt in self.out_edges.get(nid, {}):
+                if tgt not in P:
+                    bad.append((nid, tgt))
+        if bad:
+            raise ValueError(
+                "set_subnet: persist 子网有 %d 条指向非本子网的出边（例 %s）；"
+                "请先断开这些边（或在实验副本里裁边）再划子网"
+                % (len(bad), bad[:5]))
+        for nid in ids:
+            self.neurons[nid].subnet = name
+        if rm is not None:
+            self.subnet_rest[name] = rm
+        if ahp_u is not None:
+            u = max(0.0, float(ahp_u))
+            self.subnet_ahp[name] = u
+            for nid in ids:
+                self.neurons[nid].ahp_u = u
+        self._persist_ids_cache = None
+        return {"name": name, "n": len(ids),
+                "rest_mode": self.subnet_rest.get(name),
+                "ahp_u": self.subnet_ahp.get(name),
+                "persist_neurons": len(self._persist_ids())}
+
+    def _clear_fire_history(self, keep: frozenset = frozenset()) -> None:
+        """清放电历史；keep 非空时保留这些键（persist 子网）。"""
+        if not keep:
+            self._fire_history.clear()
+            self._recent_fire.clear()
+            return
+        for d in (self._fire_history, self._recent_fire):
+            for k in list(d.keys()):
+                if k not in keep:
+                    del d[k]
+
+    def _keep_pending_events_from(self, keep: frozenset) -> int:
+        """事件队列只保留「源在 keep 里」的事件，返回被丢弃条数。
+
+        对象版（heapq list）与向量化版（EventQueue）都支持。
+        """
+        q = self._pending_events
+        if hasattr(q, "keep_sources"):
+            return int(q.keep_sources(keep))
+        kept = [e for e in q if e[1] in keep]
+        dropped = len(q) - len(kept)
+        if dropped:
+            q[:] = kept
+            heapq.heapify(q)
+        return dropped
+
+    def _count_pending(self, keep: frozenset) -> tuple:
+        """返回 (源不在 keep 的在途事件数, 源在 keep 的在途事件数)。"""
+        q = self._pending_events
+        if hasattr(q, "count_sources"):
+            return q.count_sources(keep)
+        k = sum(1 for e in q if e[1] in keep)
+        return len(q) - k, k
 
     def is_quiescent(self, eps: Optional[float] = None) -> tuple:
         """静默判据：膜电位都 ≤ eps、无在途脉冲、无神经元在不应期。
@@ -2108,18 +2247,35 @@ class SNN:
         max_adapt = 0.0
         refr = 0
         t = self.time
+        # persist 子网（P）：膜电位/不应期/适应量/在途脉冲全部不计入静默判据
+        P = self._persist_ids()
         # 向量化实例：数组才是权威态（对象只在 dirty 时写回）
         if getattr(self, "_cache_valid", False) and hasattr(self, "_mem") and self._mem.size:
             try:
-                max_mem = float(self._mem.max()) if self._mem.max() > -self._mem.min() else float(-self._mem.min())
+                _mem = self._mem
                 _adp = getattr(self, "_adp", None)
+                _ref = self._ref
+                if P:
+                    import numpy as _np   # 向量化实例才走这里（snn.py 本身不依赖 numpy）
+                    _keep = _np.ones(_mem.size, dtype=bool)
+                    for _pid in P:
+                        if 0 <= _pid < _mem.size:
+                            _keep[_pid] = False
+                    _mem = _mem[_keep]
+                    if _adp is not None and _adp.size:
+                        _adp = _adp[_keep]
+                    _ref = _ref[_keep]
+                max_mem = (float(_mem.max()) if _mem.max() > -_mem.min()
+                           else float(-_mem.min())) if _mem.size else 0.0
                 max_adapt = float(_adp.max()) if (_adp is not None and _adp.size) else 0.0
-                refr = int((self._ref > t).sum())
+                refr = int((_ref > t).sum()) if _ref.size else 0
             except Exception:
                 max_mem = 0.0
                 max_adapt = 0.0
                 refr = 0
                 for neu in self.neurons:
+                    if P and neu.id in P:
+                        continue
                     m = abs(neu.membrane)
                     if m > max_mem:
                         max_mem = m
@@ -2129,6 +2285,8 @@ class SNN:
                         refr += 1
         else:
             for neu in self.neurons:
+                if P and neu.id in P:
+                    continue
                 m = abs(neu.membrane)
                 if m > max_mem:
                     max_mem = m
@@ -2136,24 +2294,47 @@ class SNN:
                     max_adapt = neu.adapt
                 if neu.refractory_until > t:
                     refr += 1
-        pending = len(self._pending_events)
+        persist_pending = 0
+        if P:
+            pending, persist_pending = self._count_pending(P)
+        else:
+            pending = len(self._pending_events)
         ok = (max_mem <= eps and pending == 0 and refr == 0)
-        adapt_settled = (self.ahp_u <= 0.0 or max_adapt <= 1e-6)
-        return bool(ok), {"max_membrane": round(max_mem, 6), "pending": pending,
-                          "refractory": refr, "max_adapt": round(max_adapt, 4),
-                          "adapt_settled": bool(adapt_settled)}
+        _ahp_on = self.ahp_u > 0.0 or bool(getattr(self, "subnet_ahp", None))
+        adapt_settled = ((not _ahp_on) or max_adapt <= 1e-6)
+        info = {"max_membrane": round(max_mem, 6), "pending": pending,
+                "refractory": refr, "max_adapt": round(max_adapt, 4),
+                "adapt_settled": bool(adapt_settled)}
+        if P:
+            info["persist_pending"] = int(persist_pending)
+            info["persist_neurons"] = len(P)
+        return bool(ok), info
 
     def _scale_membranes(self, f: float) -> None:
-        """沉降阶段施加额外静息漏电：把全部膜电位乘 f（<1 加速回静息）。"""
+        """沉降阶段施加额外静息漏电：把全部膜电位乘 f（<1 加速回静息）。
+
+        persist 子网（P）不缩（quench / rest_leak 都不作用于它）。
+        """
         f = float(f)
         if not (0.0 <= f < 1.0):
             return
+        P = self._persist_ids()
         for neu in self.neurons:
+            if P and neu.id in P:
+                continue
             if neu.membrane != 0.0:
                 neu.membrane *= f
         if getattr(self, "_cache_valid", False) and hasattr(self, "_mem"):
             try:
-                self._mem *= f
+                if P:
+                    import numpy as _np
+                    _keep = _np.ones(self._mem.size, dtype=bool)
+                    for _pid in P:
+                        if 0 <= _pid < self._mem.size:
+                            _keep[_pid] = False
+                    self._mem[_keep] *= f
+                else:
+                    self._mem *= f
             except Exception:
                 pass
         if hasattr(self, "_needs_sync"):
@@ -2180,9 +2361,12 @@ class SNN:
     def _prepare_rest(self) -> dict:
         """推理开窗前的静息准备（按 rest_mode）。"""
         mode = str(getattr(self, "rest_mode", "reset") or "reset").lower()
+        P = self._persist_ids()
         if mode == "reset":
-            self.reset_learning_state()
+            self.reset_learning_state()          # P 内的神经元/在途脉冲不受影响
             self._last_rest_info = {"mode": "reset", "settle_ticks": 0, "fallback_reset": False}
+            if P:
+                self._last_rest_info["persist_neurons"] = len(P)
             return self._last_rest_info
         if mode == "persist":
             # 持久模式：不沉降也不清——跨窗口保留膜电位/在途脉冲/适应量，
@@ -2193,6 +2377,8 @@ class SNN:
             return self._last_rest_info
         ok, info = self.is_quiescent(self.rest_eps)
         res = {"mode": mode, **info}
+        if P:
+            res["persist_neurons"] = len(P)
         # 决策后主动熄灭（rest_quench，2026-12-31）：网络非静默时，开窗前先施加
         # 一次全局抑制脉冲——把全部膜电位一次性乘 quench（<1），再走原来的
         # 零输入沉降。quench=0（默认）时完全跳过 → 零行为变化。
@@ -2225,8 +2411,8 @@ class SNN:
             res["settle_ticks"] = 0
             res["fallback_reset"] = False
         # 只清放电历史（膜电位/在途脉冲保留——它们已经沉降到静默）
-        self._fire_history.clear()
-        self._recent_fire.clear()
+        # persist 子网的历史保留（它是时钟，历史要跨窗可读）
+        self._clear_fire_history(P)
         self._last_rest_info = res
         return res
 

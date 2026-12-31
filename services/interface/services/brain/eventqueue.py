@@ -79,6 +79,39 @@ class EventQueue:
         self._w[n:n + m] = w
         self._n = n + m
 
+    # ── 按源过滤（persist 子网的在途脉冲，2026-12-31）──────
+
+    def keep_sources(self, keep) -> int:
+        """只保留「源在 keep 集合里」的事件，返回被丢弃条数。
+
+        persist 子网的在途脉冲（源在子网内）在 reset_learning_state 里要保留；
+        其余事件丢弃。相对顺序不变（pop_due 本身按 lexsort 重排，顺序无关）。
+        """
+        n = self._n
+        if n == 0:
+            return 0
+        arr = np.fromiter(keep, np.int32, len(keep))
+        mask = np.isin(self._src[:n], arr)
+        m = int(mask.sum())
+        if m == n:
+            return 0
+        if m:
+            self._arrive[:m] = self._arrive[:n][mask]
+            self._src[:m] = self._src[:n][mask]
+            self._tgt[:m] = self._tgt[:n][mask]
+            self._w[:m] = self._w[:n][mask]
+        self._n = m
+        return n - m
+
+    def count_sources(self, ids) -> tuple:
+        """返回 (源不在 ids 的在途事件数, 源在 ids 的在途事件数)。"""
+        n = self._n
+        if n == 0:
+            return 0, 0
+        arr = np.fromiter(ids, np.int32, len(ids))
+        k = int(np.isin(self._src[:n], arr).sum())
+        return n - k, k
+
     # ── 出队 ────────────────────────────────────────────────
 
     def pop_due(self, t: int):
