@@ -8,6 +8,9 @@
 > 相关机制代码：`services/interface/services/brain/snn.py`（基类）、`snn_vectorized.py`（线上路径）、
 > `snn_region.py`（整合/开关）。
 > 最近更新：2026-12-31（firings 声明式触发 + 拓扑声明 neurons/edges；HEAD `0896cfc` 之上）。
+>
+> ⚠️ **读前必看**：本文早期以 22234/22235 为「时钟环」的配置与结论**已被推翻**——那是
+> `plan_attractor` 的 slot-0 环（见 §4 坑 22）。时钟子网必须另起专属 id，且内化前先查 `id_zones.py`。
 
 ---
 
@@ -376,6 +379,22 @@ docker exec nebula-interface sh -c 'cd /app && PYTHONPATH=/app python tools/snn_
     设 `rest_mode:"persist"`（208 进 P → 沉降拍不再被丢、也不计入静默判据；实测主网沉降拍数不变，
     但 208 一旦有出边到主网，其事件就不受抑制 → 沉降可能永不收敛，是隐患）；或改 `_suppress_clock_out`
     的豁免规则（给 readout 区开洞 + 静默判据豁免）。当前取「窗口期读出」语义：主网睡着时时钟不喂它。
+22. **【重大】22234/22235 不是无主环，是 plan_attractor 的 slot-0 环（2026-12-31 live 实测）**：
+    `plan_attractor.py` 的 `_PLAN_BASE = 22234`，槽 0 的 A/B 就是 22234/22235（`_PLAN_SLOTS=8` →
+    22234–22249 环对，`_SHIFT_NEURON=22250`、`_COMMIT_NEURON=22251`、`_RESET_NEURON=22252`、
+    `_CHECKPOINT_BASE=22254`、`_WRITE_GATE_BASE=22262`，`_PLAN_END=22270`）。本 playbook 前面
+    「把 22234/22235 当时钟环、用 edges_drop 删 6 条入边」的做法，**删的正是 plan 吸引子的驱动边**
+    （shift 抑制 -2.0 / commit 维持 0.8 / reset 抑制 -2.0 / checkpoint 0.6 / 写入 gate 1.0），
+    且 `PlanAttractor.__init__` 每次启动都会用 `_ensure_ring`（step=2）与 `_connect_drivers` 重连它们
+    —— 这就是「live 后旧入边复活、环周期 11→5–6」的真因（不是发育器，也不是回放）。
+    同时 clock 子网把 plan 槽 0 划成 persist/ahp0/stp-reset，也改了 plan 工作记忆的动力学。
+    **修法**：① 时钟子网必须用**自己的专属 id**（`id_zones.py` 里新登记一个区，config 的 `neurons`/`edges`
+    声明可 ensure 建环），绝不能落在 `plan.attractor (22234, 22270)` 区内；② 配置 `edges_drop`
+    现在会在 `snn._subnet_forbidden_edges` 上钉死——任何路径再 `connect()` 同一对都会被拒绝并打
+    warning（带调用栈），防止「声明删了又被别人连回来」；③ 已回滚：清空 `data/snn_subnets.json`
+    的 subnets/edges/edges_drop/firings，离线把 22234/22235/208 的 subnet 清空、ahp_u 还原 0.15、
+    删掉 22270→22234 与 22234→208 两条实验边，`PlanAttractor` 启动时自行重建驱动边。
+    **教训**：内化任何子网前先查 `id_zones.py`，确认候选 id 不属于别的模块（本坑前 3 轮都在用别人的环）。
 
 ---
 

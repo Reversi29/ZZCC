@@ -1055,6 +1055,15 @@ def apply_subnet_config(snn, cfg: dict, strict: bool = True) -> dict:
     subnets = norm["subnets"]
     decl_neurons = norm.get("neurons") or []
     decl_edges = norm.get("edges") or []
+    # 声明式删边集合：钉在 snn 上，任何路径再 connect 同一对都被拒绝
+    # （2026-12-31 线上实测：live 下旧实验入边 22250/22251/22252/22254/22262→22234
+    # 被某条路径复活，把时钟环周期从 11 拉成 5–6；edges_drop 是声明式删除，
+    # 删掉的边不允许被发育重连/回放/撤销重新连回来）。空集 → 零行为变化。
+    try:
+        snn._subnet_forbidden_edges = frozenset(
+            (int(e["src"]), int(e["tgt"])) for e in (norm.get("edges_drop") or []))
+    except Exception:
+        pass
 
     # 1) 拓扑自洽性（先全量校验，失败则一个都不创建）
     topo_errs = _topology_errors(snn, norm)

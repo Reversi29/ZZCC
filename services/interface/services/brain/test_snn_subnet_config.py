@@ -1028,6 +1028,31 @@ def test_apply_edges_drop_removes_edges_and_is_idempotent(cls, runtime, monkeypa
     assert sc.validate_subnet_config(net, cfg) == []
 
 
+@pytest.mark.parametrize("cls,runtime", CASES)
+def test_connect_refuses_declared_dropped_edges(cls, runtime, monkeypatch):
+    """edges_drop 声明删除的边不允许被任何路径重新 connect 回来（防复活）。
+
+    线上实测（2026-12-31 live）：旧实验入边 22250/22251/22252/22254/22262→22234
+    在 live 下复活，把时钟环周期从 11 拉成 5–6 → 声明删除的边必须钉死。
+    """
+    monkeypatch.setenv("BRAIN_SNN_RUNTIME", runtime)
+    net = _build(cls)
+    assert 2 in net.out_edges[1]
+    cfg = {"version": 1, "edges_drop": [{"src": 1, "tgt": 2}], "subnets": []}
+    res = sc.apply_subnet_config(net, cfg)
+    assert res["errors"] == [] and res["edges_dropped"] == [[1, 2]]
+    # 再连同一对 → 拒绝，out/in 两侧都不出现
+    assert net.connect(1, 2, weight=1.0, step=1) is False
+    assert 2 not in net.out_edges[1] and 1 not in net.in_edges[2]
+    # 未声明删除的边照常可连
+    assert net.connect(1, SINK, weight=1.0, step=1) is True
+    assert SINK in net.out_edges[1]
+    # 幂等重放：仍然报 missing，不复活
+    res2 = sc.apply_subnet_config(net, cfg)
+    assert res2["edges_dropped"] == [] and res2["edges_drop_missing"] == [[1, 2]]
+    assert 2 not in net.out_edges[1]
+
+
 @pytest.mark.parametrize("cls", CLASSES)
 def test_edges_drop_missing_edge_is_noop(cls, monkeypatch):
     """要删的边本来就不存在（如 16→19）→ 不算错，记 edges_drop_missing。"""

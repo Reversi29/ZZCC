@@ -543,6 +543,19 @@ class SNN:
             return False
         if source == target:
             return False
+        # 声明式删边（edges_drop，2026-12-31）：配置里明确删掉的边不允许被任何
+        # 路径（发育重连 / 回放 / 撤销）重新连回来——线上实测 live 下旧实验入边
+        # 22250/22251/22252/22254/22262→22234 会复活并把时钟环周期从 11 拉成 5–6。
+        _forb = getattr(self, "_subnet_forbidden_edges", None)
+        if _forb and (int(source), int(target)) in _forb:
+            try:
+                import traceback as _tb
+                logger.warning(
+                    "snn: 拒绝重建已声明删除的边 %d→%d（edges_drop）\n%s",
+                    source, target, "".join(_tb.format_stack()[-8:-1]))
+            except Exception:
+                pass
+            return False
         conn = Connection(source=source, target=target, weight=weight, step=step,
                           provenance=provenance, ewc=ewc,
                           receptor_type=receptor_type)
