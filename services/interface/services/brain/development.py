@@ -46,6 +46,19 @@ from services.brain.snn import NeuronType
 
 logger = logging.getLogger("brain.development")
 
+
+def _declared_subnet_ids() -> frozenset:
+    """声明式子网专属区（id_zones.SUBNET_ZONES）覆盖的 nid：发育器不碰。
+
+    这些神经元由 snn_subnets.json 声明创建（时钟环 / latch），拓扑是手写
+    时序，随机探索边会破坏它。失败返回空集——宁可不保护也不让发育崩。
+    """
+    try:
+        from services.brain.id_zones import subnet_zone_ids
+        return subnet_zone_ids()
+    except Exception:
+        return frozenset()
+
 # 发育区边界：动态区 40-199（输入槽 40-99 / 输出槽 100-199）
 # 概念区 220+ 由 concept_registry 管理，不在发育驱动范围内
 _DEV_START = 40
@@ -1091,6 +1104,7 @@ class DevelopmentDriver:
             _sub_ids = {x.id for x in self.snn.neurons if getattr(x, "subnet", "")}
         except Exception:
             _sub_ids = set()
+        _sub_ids |= _declared_subnet_ids()   # 2027-01-01：声明式子网专属区也不当靶点
         cands = [
             x.id for x in self.snn.neurons
             if x.id not in exclude and x.id not in _sub_ids
@@ -1585,9 +1599,11 @@ class DevelopmentDriver:
         # 概念区：物理存在 + 未回收 + 非 gap-fill 填充（2026-12-30 止血）
         # 正在培育的链节点也不参与常规探索（否则随机边会打破线性链）
         chain_nodes = self._chain_nodes()
+        _sub_ids = _declared_subnet_ids()
         for n in self.snn.neurons:
             if (n.id >= _CONCEPT_START and n.id not in recycled
                     and n.id not in chain_nodes
+                    and n.id not in _sub_ids
                     and not _is_expression_mode_zone(n.id)
                     and not self._is_fill(n.id)):
                 zones["concept"].append(n.id)
@@ -1745,9 +1761,11 @@ class DevelopmentDriver:
         """
         existing = []
         chain_nodes = self._chain_nodes()
+        _sub_ids = _declared_subnet_ids()
         for n in self.snn.neurons:
             if (n.id >= _CONCEPT_START and n.neuron_type.value != "unused"
                     and n.id not in chain_nodes
+                    and n.id not in _sub_ids
                     and not self._is_fill(n.id)):
                 existing.append(n.id)
         return existing
@@ -1770,8 +1788,10 @@ class DevelopmentDriver:
         for nid in range(_DEV_START, _DEV_END + 1):
             if nid < self.snn.num_neurons and nid not in recycled:
                 existing_ids.add(nid)
+        _sub_ids = _declared_subnet_ids()
         for n in self.snn.neurons:
-            if n.id >= _CONCEPT_START and n.id not in recycled:
+            if (n.id >= _CONCEPT_START and n.id not in recycled
+                    and n.id not in _sub_ids):
                 existing_ids.add(n.id)
         if zone_name == "input":
             # 自身输入区 + 感知 → 动作/语义
@@ -2058,6 +2078,10 @@ class DevelopmentDriver:
             _P = self.snn._persist_ids() or frozenset()
         except Exception:
             _P = frozenset()
+        # 2027-01-01：声明式子网专属区（clock/latch）的边同样冻结——它们的 step 是
+        # 手写时序的一部分。实测：latch 的置位入边 45148→45272 被改成 step 5，
+        # 单拍中继脉冲 5 拍后才到，S0 只累到 0.6 永不放电（latch 静默失效）。
+        _Z = _declared_subnet_ids()
         # 候选发育边（40-199，冷却期外，且权重≥keep_weight——将被保留的边）
         # 弱边（<keep_weight）会被修剪，演化无意义，不纳入候选。
         candidates = []
@@ -2072,6 +2096,8 @@ class DevelopmentDriver:
                 if src < _CORE_OUTPUTS[0] or tgt < _CORE_OUTPUTS[0]:
                     continue
                 if src in _P or tgt in _P:          # persist 子网边冻结（2026-12-31）
+                    continue
+                if src in _Z or tgt in _Z:          # 声明式子网专属区边冻结（2027-01-01）
                     continue
                 if src < _CONCEPT_START and src >= 200 and src < 220:
                     continue

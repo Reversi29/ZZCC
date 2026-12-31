@@ -1,0 +1,106 @@
+"""声明式子网专属区（id_zones.SUBNET_ZONES）不被发育器随机探索碰（2027-01-01）。
+
+背景
+----
+latch 上线后检查存档发现：latch 的复位节点 45274（设计上「只当 clear_on 触发者、
+不连边」）被概念区探索连到了 9932（w=0.453, step=5）；而且 45270-45275 六个节点
+都在 `_dev_zones()["concept"]` 源池与 `_concept_targets()` 目标池里——发育器随时
+可以再给它们长随机边（改权重 / 改时序 / 破坏 clear_on 语义）。
+
+修复：`id_zones.SUBNET_ZONES` 声明「声明式子网专属区」，`subnet_zone_ids()` 给出
+覆盖的 nid 集合；发育器四处排除：`_dev_zones`（源池）、`_concept_targets`（目标池）、
+`_zone_targets`（目标池）、`_pick_inh_targets`（抑制靶点）。
+"""
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".."))
+
+from services.brain.snn import SNN, Neuron, NeuronType  # noqa: E402
+from services.brain import development as dev_mod  # noqa: E402
+from services.brain.development import DevelopmentDriver  # noqa: E402
+from services.brain import id_zones  # noqa: E402
+
+
+def _make_net(n=400):
+    net = SNN()
+    for i in range(n):
+        nt = NeuronType.INPUT if i < 200 else NeuronType.EXCITATORY
+        net.neurons.append(Neuron(id=i, neuron_type=nt, threshold=1.0))
+        net.out_edges[i] = {}
+    net.num_neurons = n
+    # 全部登记为「已注册」——否则 _is_fill() 会把无边节点当 gap-fill 填充而排除
+    net._registered_at = set(range(n))
+    return net
+
+
+def test_subnet_zone_ids_covers_declared_blocks():
+    """SUBnet_ZONES 覆盖 clock.subnet(45210-45212) 与 latch.subnet(45270-45275)。"""
+    ids = id_zones.subnet_zone_ids()
+    for nid in (45210, 45211, 45212, 45270, 45271, 45272, 45273, 45274, 45275):
+        assert nid in ids, "%d 应属声明式子网专属区" % nid
+    # 尾部动态分配区（num_neurons 抬升后从 45276 起长）不能被误排除
+    assert 45276 not in ids
+    assert 208 not in ids        # 读出 208 在 readout.clock 单点区，不在 subnet 区
+
+
+def test_dev_zones_excludes_declared_subnet_ids(monkeypatch):
+    net = _make_net(400)
+    monkeypatch.setattr(dev_mod, "_declared_subnet_ids", lambda: frozenset({250, 251}))
+    d = DevelopmentDriver(net)
+    pool = d._dev_zones()["concept"]
+    assert 250 not in pool and 251 not in pool
+    assert 252 in pool, "非专属区节点仍应参与探索"
+
+
+def test_concept_targets_excludes_declared_subnet_ids(monkeypatch):
+    net = _make_net(400)
+    monkeypatch.setattr(dev_mod, "_declared_subnet_ids", lambda: frozenset({250}))
+    d = DevelopmentDriver(net)
+    tg = d._concept_targets()
+    assert 250 not in tg
+    assert 300 in tg
+
+
+def test_zone_targets_excludes_declared_subnet_ids(monkeypatch):
+    net = _make_net(400)
+    monkeypatch.setattr(dev_mod, "_declared_subnet_ids", lambda: frozenset({250}))
+    d = DevelopmentDriver(net)
+    tg = d._zone_targets("concept")
+    assert 250 not in tg
+
+
+def test_inh_targets_exclude_declared_subnet_ids(monkeypatch):
+    net = _make_net(400)
+    net.neurons[300] = Neuron(id=300, neuron_type=NeuronType.INHIBITORY,
+                              threshold=1.0)
+    monkeypatch.setattr(dev_mod, "_declared_subnet_ids", lambda: frozenset({250}))
+    d = DevelopmentDriver(net)
+    cands = d._pick_inh_targets(300, zone=(200, 399))
+    assert 250 not in cands
+
+
+def test_evolve_steps_freezes_declared_subnet_edges(monkeypatch):
+    """专属区边的 step 不被步长演化改写（实测 45148→45272 被改成 5 → latch 静默）。
+
+    单条候选 + 时延证据 → 无保护时会被映射到 step=4；有保护则 step 恒 1。
+    """
+    def _net():
+        net = _make_net(400)
+        net.connect(250, 300, weight=0.6, step=1)
+        net._recent_fire = {250: [10, 20, 30], 300: [11, 21, 31]}
+        return net
+
+    net = _net()
+    monkeypatch.setattr(dev_mod, "_declared_subnet_ids", lambda: frozenset({250}))
+    d = DevelopmentDriver(net)
+    assert d._evolve_steps(0) == 0
+    assert net.out_edges[250][300].step == 1
+
+    net2 = _net()
+    monkeypatch.setattr(dev_mod, "_declared_subnet_ids", lambda: frozenset())
+    d2 = DevelopmentDriver(net2)
+    assert d2._evolve_steps(0) == 1
+    assert net2.out_edges[250][300].step != 1

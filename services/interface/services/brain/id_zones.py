@@ -127,6 +127,22 @@ _ALLOWED_OVERLAP: frozenset = frozenset({
     frozenset(("latch.subnet", "output.region")),
 })
 
+#: 声明式子网专属区（2027-01-01）。**发育器的随机探索 / 增殖 / 抑制补齐
+#: 一律不得进入这些区间**——它们是 snn_subnets.json 声明创建的静态拓扑，
+#: 被随机边改写会破坏时序（实测：latch 的复位节点 45274 被探索连到 9932；
+#: 时钟环的边被步长演化改过 6→3）。新增声明式子网时要把它的 zone 名
+#: 加进来，否则发育器会把它的节点当普通概念神经元对待。
+SUBNET_ZONES: Tuple[str, ...] = ("clock.subnet", "latch.subnet")
+
+
+def subnet_zone_ids() -> frozenset:
+    """声明式子网专属区覆盖的全部 nid（供发育器排除）。"""
+    out = set()
+    for _name in SUBNET_ZONES:
+        _lo, _hi, _ = ZONES[_name]
+        out.update(range(int(_lo), int(_hi)))
+    return frozenset(out)
+
 
 def _overlap(a: Tuple[int, int, str], b: Tuple[int, int, str]) -> Optional[Tuple[int, int]]:
     """两个 [lo, hi) 区间的交集，空则 None。"""
