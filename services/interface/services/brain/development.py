@@ -1083,9 +1083,18 @@ class DevelopmentDriver:
         exclude = exclude if exclude is not None else {inh_id}
         self._yield_point()
         want = ("inh", "INHIBITORY") if inh_only else ("exc", "EXCITATORY", "inh_exc")
+        # 2026-12-31：子网成员（persist 时钟环 22234/22235、声明式 readout 208、
+        # 种子 22270 等，凡 neurons[].subnet != ""）不当抑制靶点——它们是声明式
+        # 内化的结构，抑制边会改写其放电时序（读出被压制 → 周期漂移），且指向
+        # 子网的边会触发 set_subnet 的越权检查。按 subnet 名判定，不依赖具体 ID。
+        try:
+            _sub_ids = {x.id for x in self.snn.neurons if getattr(x, "subnet", "")}
+        except Exception:
+            _sub_ids = set()
         cands = [
             x.id for x in self.snn.neurons
-            if x.id not in exclude and _type_val(x) in want
+            if x.id not in exclude and x.id not in _sub_ids
+            and _type_val(x) in want
             and (zone is None or (zone[0] <= x.id <= zone[1]))
         ]
         if not cands:

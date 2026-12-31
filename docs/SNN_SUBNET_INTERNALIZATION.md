@@ -209,6 +209,10 @@ docker exec nebula-interface sh -c 'cd /app && PYTHONPATH=/app python tools/snn_
   2. 权重余量：`w × STP 第 3 次传播因子 > 阈值`（审计 `readout_phase` 会给「因子 / 有效权重 / 余量」）；
      或配置 `stp: "off"`（把读出边 `conn._stp_u_dep = conn._stp_u_fac = 0`）。
   3. 灰度：先小流量/单入口，观察 `settle_ticks`、`fallback_reset`、读出事件数、决策分布；
+     **消费者先只做记账型**（`memory_updates["clock_readout"]` / `status()["clock_readout"]`，见坑 20），
+     确认 `fires` 逐窗增长、`gap_mode == clock_period` 后再谈调制型（用相位影响 confidence 等，须带 env 默认 0 的闸）。
+     切 live 的操作：`data/snn_subnets.json` 里两个子网的 `mode` 改 `"live"` → `docker compose up -d nebula-interface`
+     （`data/` 是挂载卷，配置即时生效，不需要 build）；反方向改回 `"shadow"` 即回滚。
   4. **回滚**：把配置删掉（或把 `mode` 改回 `shadow`）→ 读出边静音，主网回到无子网行为。
 - **通过标准**：审计 `readout_phase` = PASS；`compat` 无 WARN（或 WARN 已逐条确认）；线上冒烟
   （一次真实推理）后 `settle_ticks`/`fallback_reset` 正常、决策符合预期、无异常日志。
@@ -248,6 +252,7 @@ docker exec nebula-interface sh -c 'cd /app && PYTHONPATH=/app python tools/snn_
 | 10 | □ 看板有数（settle_ticks / fallback / 读出事件 / 相位直方图） | 看板 | 有 |
 | 11 | □ 时钟有种子（否则 persist 子网从不动）；种子用 `if_quiet` 只在静默时踢 | `status()["subnet_config"]["firing_state"]` | `fired>0` 且后续 `last_skip="not_quiet"` |
 | 12 | □ 候选区入边干净（旧实验遗留入边已用 `edges_drop` 删掉）；周期逐窗稳定 | `status()["subnet_config"]["edges_dropped"]` + `subnet_shadow.clock_period` | `edges_drop_missing` 数 = 声明数；`clock_period` 逐窗一致 |
+| 13 | □ live 后子网边权重不被学习改写（STDP/衰减/iSTDP 冻结）；消费者 `fires` 增长、`gap_mode` = 周期 | 离线 live 副本跑 8 窗 + 回归 `test_hebbian_update_freezes_subnet_edges` | `gap_mode == clock_period`；`fired_windows > 0` |
 
 ---
 
@@ -331,6 +336,20 @@ docker exec nebula-interface sh -c 'cd /app && PYTHONPATH=/app python tools/snn_
     冻结那一刻环边的 step；要完全可复现需在配置里显式钉住环边（待做：`edges` 的显式覆盖语义）。
     另：旧实验遗留在候选区上的入边（`22250/22251/22252/22254/22262`）会把周期众数拉成 5–6，
     用 `edges_drop` 删干净后线上 `clock_period` 稳定在 11（8/9 窗 period_ok）。
+19. **live 后 STDP 把时钟环边削到阈值以下 → 环停振（2026-12-31 离线实测）**：`snn._hebbian_update`
+    原先对边没有子网检查——首窗就把 `22235→22234` 用 LTD 从 1.0 削到 **0.95**（< 阈值 1.0，膜电位只到
+    0.902），`22234→22235` 被 LTP 抬到 1.133、读出边 `234→208` 从 1.2 抬到 1.32；**第 2 窗起环不再放电**，
+    周期消失。修法：`_hebbian_update`（LTP/LTD）、全局权重衰减、`_istdp_update` 一律跳过「任一端点
+    `neurons[].subnet != ""`」的边 → 子网边权重恒为声明值。离线 live 复测（冻结后）：8 窗里 208 每
+    11 tick 放一次，`clock_readout.gap_mode=11`、`fired_windows=8/8`。
+    配套：`development._pick_inh_targets` 跳过子网成员（否则抑制重连把 208 / 环当高活动靶点连抑制边）；
+    `reason()` 把 208 排除出 `_actual_firing_exc`（`_pick_inh_targets` 给它 +100000 权重）与语义域观察。
+20. **消费者分两档，先记账后调制**：记账型 = `_decode_output` 每窗调 `_record_clock_readout(active,
+    window_fires)`，把 `{nid, window, fired, fires_in_window, last_fire_tick, ticks_since_last, gap}`
+    写进 `memory_updates["clock_readout"]` 与 `_stats["clock_readout_*"]`，**不改 decision / confidence**；
+    同时暴露在 `status()["clock_readout"]`（windows / fired_windows / fires / last_tick / gap_mode / last）。
+    影子模式下 208 不放电 → `fired_windows`、`fires` 恒 0（只证明链路通）；live 后 `fires` 逐窗增长、
+    `gap_mode` 应等于 `clock_period`。调制型（用相位调 confidence 等）未做，要带 env 默认 0 的灰度闸。
 
 ---
 

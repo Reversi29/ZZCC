@@ -317,6 +317,13 @@ _NEED_INFO_PENALTY_ENV: str = os.environ.get(
     "BRAIN_NEED_INFO_PENALTY", "").strip()
 # 决策窗口速率编码加成系数：fires>=2 时每个额外放电 +0.5 倍竞争分
 _WINDOW_FIRE_BOOST = 0.5
+# 时钟读出消费者（2026-12-31）：208 = data/snn_subnets.json 里 readout 子网的
+# 读出神经元（id_zones 的 readout.clock 区，EXC thr=1.0，无出边）。
+# 「消费者」= 下游谁读 208 的读出脉冲。本版只做**记账型**：_decode_output 每窗
+# 把「208 是否在 active / 距上次读出多少 tick / 相邻读出间隔」写进
+# memory_updates["clock_readout"] 与 _stats（不改 decision / confidence）。
+# 调制型（用相位去调 confidence 等）留给下一步，且要带灰度闸。
+_CLOCK_READOUT_NID = 208
 # 表征稳定判据的成熟边下限（ZZCC8）：低于此权重的边是未成熟探索边
 # （权重刚起步、CV 高、未定型），不纳入表征稳定评估。
 # 生产实测权重 U 型分布：<0.3 共 3740 条（mean=0.097）探索边、
@@ -934,6 +941,11 @@ class SNNRegion:
         # 而非累加增量——重启后 _stats 归零但 _proliferated_ids 已回填，需一致。
         self.dev_driver._stats["proliferated"] = len(self.dev_driver._proliferated_ids)
 
+        # 时钟读出消费者（记账型，2026-12-31）：208 读出账本的进程内状态
+        # （last_tick=上次记账到的放电 tick，gaps/gap_hist=相邻读出间隔）。
+        self._last_clock_readout: Optional[dict] = None
+        self._clock_readout_state: dict = {"last_tick": -1, "gaps": [], "gap_hist": {}}
+
         self._stats = {
             "reason_calls": 0,
             "reason_hits": 0,
@@ -990,6 +1002,14 @@ class SNNRegion:
             "shadow_windows": 0,                  # 影子开启期间的观测窗数
             "shadow_fallback_windows": 0,         # 其中走了兜底强清的窗数
             "shadow_clock_period_ok_windows": 0,  # 其中时钟周期稳定（周期众数+逐拍轮转）的窗数
+            # 时钟读出消费者（记账型，2026-12-31，只做加法）：208 的读出账本。
+            # 只观测、不改 decision / confidence；影子模式下 208 不放电 → fired 恒 0。
+            "clock_readout_windows": 0,        # 观测窗数（每次 _decode_output 记 1）
+            "clock_readout_fired_windows": 0,  # 208 落在 active 里的窗数
+            "clock_readout_fires": 0,          # 208 累计新放电次数（按 last_fire_time 变化计）
+            "clock_readout_last_tick": -1,     # 208 最近一次放电 tick
+            "clock_readout_gap_mode": 0,       # 相邻读出间隔的众数（tick，应≈clock_period）
+            "clock_readout_last": None,        # 最近一窗的账本 dict
         }
         self._load_stats()
         # 兜底：合并默认与文件值（文件可能缺某些概念键，保留已学习的值）
@@ -5012,6 +5032,9 @@ class SNNRegion:
         多输出时不直接全部采信:按当前激活/膜势强的前驱连接强度排序,
         选择最强输出,并把竞争输出写入 memory_updates 供调试。
         """
+        # 时钟读出消费者（记账型，2026-12-31）：每次解码记 1 窗 208 的读出账本
+        # （不改 decision / confidence；无输出提前返回也照记，见 _record_clock_readout）。
+        _clock_rd = self._record_clock_readout(active, window_fires)
         # 检查输出神经元是否在推理期间放电过(last_fire_time >= 0)
         # 注意:放电后 membrane 会重置为 0,不能用 membrane > 0 判断
         # 同时包含 outputs dict 标记 + 所有 last_fire_time>=0 的输出神经元。
@@ -5132,6 +5155,9 @@ class SNNRegion:
                 # （chat 路由）决定是否采信——不是算术引擎的结果。
                 # 空 dict = 本次推理没有数学概念放电（普通对话）。
                 "math_concepts": self._fired_math_concepts(active),
+                # 时钟读出消费者（记账型，2026-12-31）：208 的读出账本。
+                # 只观测，不参与打分/置信度；上层（chat 路由/看板/调试）可读。
+                "clock_readout": _clock_rd,
             },
         )
 
@@ -5606,10 +5632,14 @@ class SNNRegion:
             # 供抑制重连（_pick_inh_targets）接入**真实推理路径**——而非
             # fire_count 排序的业务路径（业务路径 chitchat 不放电，
             # 导致抑制永远沉默）。累积保留，上限 2000 防无限增长。
+            # 2026-12-31：排除时钟读出神经元 208——它不是业务兴奋；若进此集，
+            # 抑制重连（_pick_inh_targets 给它 +100000 权重）会把它当高活动
+            # 靶点连上抑制边 → 读出被压制，时钟周期被拖漂。
             try:
                 _snn_obj = self.snn
                 _exc_now = [nid for nid in active
-                            if nid < len(_snn_obj.neurons)
+                            if nid != _CLOCK_READOUT_NID
+                            and nid < len(_snn_obj.neurons)
                             and _snn_obj.neurons[nid].neuron_type == NeuronType.EXCITATORY]
                 if _exc_now:
                     _af = getattr(_snn_obj, "_actual_firing_exc", None)
@@ -5648,9 +5678,13 @@ class SNNRegion:
             # 下一次同输入时 active_firing_domains 按指纹匹配激活 → 真闭环。
             try:
                 if self._has_semantic_domain():
-                    if active:
+                    # 2026-12-31：时钟读出神经元 208 不进语义域——它是时钟，
+                    # 不是语义；否则它会出现在每个指纹域的成员里，把域的
+                    # 判别力稀释成「大家都有 208」。
+                    _act_dom = [n for n in active if n != _CLOCK_READOUT_NID]
+                    if _act_dom:
                         self._semantic_domain.observe_firing(
-                            active, input_fingerprint=input_neurons)
+                            _act_dom, input_fingerprint=input_neurons)
             except Exception as _e_firing:
                 logger.debug("snn_region: observe_firing failed: %s", _e_firing)
 
@@ -8278,6 +8312,88 @@ class SNNRegion:
         except Exception:
             pass
 
+    def _record_clock_readout(self, active, window_fires=None) -> dict:
+        """时钟读出消费者（记账型，2026-12-31）：把 208 的读出脉冲抄进账本。
+
+        只记账、不改决策：写 `_stats["clock_readout_*"]`，返回值随
+        `memory_updates["clock_readout"]` 交给上层（供调试 / 后续调制型消费者）。
+          - 每次 `_decode_output` 记 1 个观测窗（windows）；
+          - 208 落在 `active`（最近 10 tick 放电）→ fired_windows +1；
+          - 208 的 `last_fire_time` 出现新 tick → fires +1，并把相邻两次读出的
+            tick 间隔计入 gap_hist，众数写 `clock_readout_gap_mode`（应≈clock_period）；
+          - `ticks_since_last` = 当前 tick - 上次读出 tick（相位年龄）。
+        影子模式下 208 不放电 → fired 恒 False，只证明链路通；切 live 后才有读数。
+        任何异常都吞掉（返回 {}），绝不影响解码。
+        """
+        try:
+            st = self._stats
+            for _k, _d in (("clock_readout_windows", 0),
+                           ("clock_readout_fired_windows", 0),
+                           ("clock_readout_fires", 0),
+                           ("clock_readout_last_tick", -1),
+                           ("clock_readout_gap_mode", 0),
+                           ("clock_readout_last", None)):
+                st.setdefault(_k, _d)
+            snn = self.snn
+            nid = _CLOCK_READOUT_NID
+            neurons = getattr(snn, "neurons", None) or []
+            now = int(getattr(snn, "time", 0) or 0)
+            last = -1
+            if 0 <= nid < len(neurons):
+                try:
+                    last = int(neurons[nid].last_fire_time)
+                except Exception:
+                    last = -1
+            st["clock_readout_windows"] = int(st.get("clock_readout_windows", 0) or 0) + 1
+            try:
+                fired = nid in active
+            except Exception:
+                fired = False
+            wf = 0
+            if window_fires:
+                try:
+                    wf = int(window_fires.get(nid, 0) or 0)
+                except Exception:
+                    wf = 0
+            stt = getattr(self, "_clock_readout_state", None)
+            if not isinstance(stt, dict):
+                stt = {"last_tick": -1, "gaps": [], "gap_hist": {}}
+                self._clock_readout_state = stt
+            gap = None
+            if last >= 0 and int(stt.get("last_tick", -1)) != int(last):
+                _prev_tick = int(stt.get("last_tick", -1))
+                if _prev_tick >= 0:
+                    gap = int(last) - _prev_tick
+                if gap is not None and gap > 0:
+                    gaps = stt.setdefault("gaps", [])
+                    gaps.append(gap)
+                    if len(gaps) > 64:
+                        stt["gaps"] = gaps[-64:]
+                    hist = stt.setdefault("gap_hist", {})
+                    hist[str(gap)] = int(hist.get(str(gap), 0)) + 1
+                    st["clock_readout_gap_mode"] = int(
+                        max(hist.items(), key=lambda kv: kv[1])[0])
+                stt["last_tick"] = int(last)
+                st["clock_readout_fires"] = int(st.get("clock_readout_fires", 0) or 0) + 1
+                st["clock_readout_last_tick"] = int(last)
+            if fired:
+                st["clock_readout_fired_windows"] = int(
+                    st.get("clock_readout_fired_windows", 0) or 0) + 1
+            info = {
+                "nid": nid,
+                "window": int(st["clock_readout_windows"]),
+                "fired": bool(fired),
+                "fires_in_window": wf,
+                "last_fire_tick": int(last) if last >= 0 else None,
+                "ticks_since_last": (now - int(last)) if last >= 0 else None,
+                "gap": gap,
+            }
+            st["clock_readout_last"] = info
+            self._last_clock_readout = info
+            return info
+        except Exception:
+            return {}
+
     def _record_shadow_stats(self, fallback: bool = False) -> None:
         """把 SNN 的影子观测读数增量并入 _stats（2026-12-31）。
 
@@ -8634,6 +8750,17 @@ class SNNRegion:
             # 子网影子观测模式（2026-12-31）：影子开关 + 各 persist 子网的
             # 丢弃事件/时钟周期/相位分布/最近 8 窗读数（来自 SNN.shadow_stats()）
             "subnet_shadow": _subnet_shadow,
+            # 时钟读出消费者（记账型，2026-12-31）：208 的读出账本（不改决策）。
+            # 影子模式下 fired_windows/fires 恒 0（读出边静音）；切 live 后才增长。
+            "clock_readout": {
+                "nid": _CLOCK_READOUT_NID,
+                "windows": int(self._stats.get("clock_readout_windows", 0) or 0),
+                "fired_windows": int(self._stats.get("clock_readout_fired_windows", 0) or 0),
+                "fires": int(self._stats.get("clock_readout_fires", 0) or 0),
+                "last_tick": int(self._stats.get("clock_readout_last_tick", -1) or -1),
+                "gap_mode": int(self._stats.get("clock_readout_gap_mode", 0) or 0),
+                "last": self._stats.get("clock_readout_last"),
+            },
             # 子网声明式配置（2026-12-31）：文件路径 / 是否找到 / 已应用子网 / 错误
             "subnet_config": dict(getattr(self, "_subnet_config_info", {}) or {}),
             "health": self.health(),

@@ -919,6 +919,15 @@ class SNN:
 
             for src_id, conn in self.in_edges.get(target_id, {}).items():
                 src_neuron = self.neurons[src_id]
+                # ── 声明式子网边权重冻结（2026-12-31）──
+                # 任一端点在子网（neurons[].subnet != ""：persist 时钟环 22234/22235、
+                # readout 208、种子 22270）→ 不参与 STDP。这些边的权重由
+                # snn_subnets.json 声明、承担时钟节律：离线实测 live 第 1 窗
+                # STDP 就把 22235→22234 从 1.0 削到 0.95（< 阈值 1.0）→ 环停振、
+                # 周期消失。冻结后环权重恒为声明值（1.0），节律可复现。
+                if (getattr(src_neuron, "subnet", "")
+                        or getattr(tgt_neuron, "subnet", "")):
+                    continue
                 # ── iSTDP 分离（阶段1）──
                 # 抑制性源不参与兴奋性 STDP——否则负权重边会被 LTP/LTD 规则
                 # 错误增强（向 0 方向）或错误削弱，与反 Hebbian 的 iSTDP 冲突。
@@ -997,8 +1006,16 @@ class SNN:
         # 全局权重衰减(防止权重爆炸)
         # EWC 感知：移植突触衰减缩放；负权重保号
         if self.weight_decay > 0:
+            _neurons = self.neurons
+            _n_n = len(_neurons)
             for src in list(self.out_edges.keys()):
+                _src_sub = getattr(_neurons[src], "subnet", "") if 0 <= src < _n_n else ""
                 for tgt, conn in list(self.out_edges[src].items()):
+                    # 声明式子网边不衰减（2026-12-31）：与 STDP 冻结同一条规则，
+                    # 否则衰减会慢慢把环边权重磨到阈值以下。
+                    if _src_sub or (0 <= tgt < _n_n
+                                    and getattr(_neurons[tgt], "subnet", "")):
+                        continue
                     _ewc = self._ewc_importance.get((src, tgt), 0.0)
                     scale = 1.0 / (1.0 + _ewc)
                     w = conn.weight - self.weight_decay * scale
@@ -1030,6 +1047,11 @@ class SNN:
             return
         for inh_id in fired_inh:
             for tgt_id, conn in self.out_edges.get(inh_id, {}).items():
+                # 声明式子网成员不做 iSTDP 靶点（2026-12-31）：抑制权重变化会
+                # 改写子网放电时序（与 _hebbian_update 的冻结规则一致）。
+                if (getattr(self.neurons[inh_id], "subnet", "")
+                        or getattr(self.neurons[tgt_id], "subnet", "")):
+                    continue
                 # EWC 保护：固化突触（ewc 高）更新量缩放，防打断已固化知识
                 _ewc = self._ewc_importance.get((inh_id, tgt_id), 0.0)
                 scale = 1.0 / (1.0 + _ewc)
