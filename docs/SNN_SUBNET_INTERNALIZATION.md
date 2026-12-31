@@ -454,6 +454,7 @@ docker exec nebula-interface sh -c 'cd /app && PYTHONPATH=/app python tools/snn_
 | `rest_mode` | `"reset" \| "relax" \| "persist"` | 只有 `persist` 有隔离语义（不被沉降/漏电/quench/兜底触碰） |
 | `ahp_u` | ≥0 或 `null` | 子网级 AHP；**时钟/读出必须 `0.0`** |
 | `allow_out_to` | int 列表 | 专用读出边落点（persist 子网的全部 P→外 出边都必须在此） |
+| `clear_on` | int 列表（可省） | 采样即清零的**触发者**：其中任一神经元在 t 拍放电 → 本子网全部神经元在 **t+1 拍末**清零（`SNN.subnet_clear_on`，2026-12-31）。未声明 → 空 dict → 零行为变化 |
 | `stp` | `"reset" \| "off"` | `off` = 把读出边 STP 参数置 0（无 STP 抑制） |
 | `mode` | `"live" \| "shadow"` | `shadow` = 读出边全程静音、只观测不影响决策；**一律先 shadow** |
 
@@ -723,3 +724,80 @@ def test_persist_out_edge_requires_allow():
 - **`firings` 计数是每进程内存态**：进程重启 / `reload_subnet_config()` 后 `max_total` / `every_n` 从头算
   （`if_quiet: true` 保证时钟在响时不会重复踢，所以重启安全）；`_stats["subnet_trigger"]` 里的累计数
   随 `_stats.json` 落盘，仅供观测。
+
+---
+
+## 8. 附：神经元版逻辑门 + 采样即清零（2026-12-31）
+
+这一节回答「网络能不能自己搭门」的第一步：**门能容忍多大的到达时差**，以及
+「流数据停下来寄存」到底要什么配方。探针：`tools/snn_gate_probe.py`（离线只读）。
+
+### 8.1 门的接受窗（实测）
+
+5 神经元：A→G(0.6,step1)、B→G(0.6,step1)（0.6+0.6=1.2 ≥ 阈值 1.0），
+时钟环 c0↔c1（step 5/6，周期 11）。扫 delay = A 与 B 的到达间隔：
+
+| 配置 | 接受窗宽（delay 0 起连续命中） |
+| --- | --- |
+| `decay=0.95` | 8（0–7） |
+| `decay=0.95` + persist 子网 | 8（0–7）**← persist 不豁免 decay** |
+| `decay=1.0` | ≥21（扫到的上限，实际无限） |
+| `decay=1.0` + persist | ≥21 |
+| `decay=1.0` + persist + `clear_on` 时钟沿 | 11（偏移 1）/ 8（偏移 4）/ 4（偏移 8） |
+
+**两条结论**：
+
+1. `Neuron.step()` 的 `membrane *= decay` 是**无条件**的；`persist` 只豁免
+   沉降 / quench / 漏电，**不豁免 decay**（`decay=0.95` 时 persist 与非 persist
+   的膜电位轨迹逐拍相同：0.57, 0.541, 0.514, …）。
+2. 所以「等待另一信号」的正确配方是 **`persist`（跨窗不被沉降清）+ `decay: 1.0`
+   （跨拍不衰减）**。`decay` 本来就是 `neurons` 声明的合法字段，不需要改代码。
+
+### 8.2 采样即清零（`clear_on`）
+
+`clear_on: [id...]` 是子网级字段：**其中任一神经元在 t 拍放电 → 本子网全部神经元
+在 t+1 拍末（衰减之后）膜电位清零**。等价于一条 step=1 的「清零沿」：
+
+- 先让目标在 t+1 拍照常判阈 / 放电（**采样**）→ 已存值被顶过阈值就放电；
+- 拍末再清零（**清零**）→ 未读出的残留（含被顶到 0.6 的空值）一起清掉。
+
+⇒ **最大可容忍间隔 = 周期 − 相位偏移**（偏移越大窗越窄），每个周期从 0 开始，
+不会跨周期累积（不清零时第二个周期的 0.6+0.6 会假阳性过阈——探针里有对照）。
+
+实现位置：`SNN.step()` / `SNNVectorized.step()` 的**衰减之后**各 4 行；状态在
+`SNN.subnet_clear_on`（子网名 → 触发者集合）+ `SNN._clear_due`（tick → 待清 id，
+落盘，1 拍寿命）；配置 schema 的 `clear_on` 只在非空时出现在规范化结果里
+（旧配置逐位不变）。
+
+### 8.3 8 神经元最小 latch（2-bit 寄存器）
+
+```
+0,1  时钟环（persist, decay=1.0, 周期 11）      ← 读出沿 + 清零沿
+2,3  保持位 H0,H1（persist, decay=1.0）          ← 子网 latch，clear_on=[0,6]
+4,5  置位 S0→H0 / S1→H1（各 0.6，低于阈值）       ← 只给 0.6，不会立刻放
+6    复位 R（只当清零沿触发者，不连边）
+7    读出 O（H0/H1 → O，各 1.2）
+```
+
+时间线（`python tools/snn_gate_probe.py --latch`）：t=1 种时钟环 → t=3 置位 S0
+→ t=4 起 H0 恒 0.6（保持）→ t=12 时钟沿 → t=13 H0 被 0.6+0.6 顶过阈值放电、拍末清零
+→ t=14 O 放电一次 → 之后不再放；给 reset（t=6）则 H0 在 t=7 被清、O 永不放。
+`settle_to_rest` 之后 H0 仍是 0.6（persist 豁免沉降）。
+
+⇒ 这就是「寄存」的地基：**置位一次 → 跨窗保持 → 时钟沿读出一次 → 自动归零**。
+
+### 8.4 坑 24：`inject_input` 的同步复活（探针踩到）
+
+`SNNVectorized.inject_input()` 置 `_needs_sync=True`，下一步 `_sync_all()` 会把
+**所有非 P 节点**的 `_mem` 从对象值重读；而对象值对非 P 节点滞后一拍（衰减后没
+写回）→ 正在衰减的门被「复活」到上一拍的值。实测把 `decay=0.95` 的接受窗从 8
+拉成 21（假窗）。**探针/单测注入要双写**（`_mem[nid] += s` 且
+`neurons[nid].membrane = 新值`，见 `tools/snn_gate_probe._inject`）。
+线上注入的是 INPUT 神经元（放完即归零），暂未暴露此问题，但这是个隐患。
+
+### 8.5 边界
+
+- 只验证了**单门 / 单 latch**，没有接线上（live 配置未声明 `clear_on`，零行为变化）。
+- 门神经元「大概率是特定几种」：目前看到的就是 `exc` 阈值门 + `inh` 抑制 + `input`
+  种子，参数（权重 0.6 / 阈值 1.0 / decay）比神经元类型更重要。
+- 网络→程序的反向编译（行为等价提取）还没做，见 §8.1 的表就是它的第一步读数。

@@ -618,6 +618,9 @@ class SNN:
         self._pending_events.clear()
         self.time = 0
         self._inhibitory_inputs.clear()
+        # 采样即清零的跨拍暂存（tick 基准随 time=0 归零，必须一起清）
+        if getattr(self, "_clear_due", None):
+            self._clear_due = {}
         # 清空激活历史（_recent_fire 同步清，防跨推理泄漏，v3）
         self._fire_history.clear()
         self._recent_fire.clear()
@@ -862,6 +865,11 @@ class SNN:
         # 5. 膜电位衰减(本步结束后,旧信号消退)
         for n in self.neurons:
             n.step(t)
+
+        # 5b. 时钟沿清零（sample-and-clear，2026-12-31）：衰减之后执行，膜电位严格 0.0。
+        # subnet_clear_on 为空 → 不进此分支（零行为变化）。
+        if getattr(self, "subnet_clear_on", None) or getattr(self, "_clear_due", None):
+            self._step_clear_edges(t, fired_this_step)
 
         # 6. 记录历史
         for n_id in fired_this_step:
@@ -2010,6 +2018,15 @@ class SNN:
         # 在途事件在到达时被丢弃（时钟照走但不污染主网）；窗口内照常传递。
         # 默认空 dict → 所有路径逐位走原逻辑（零行为变化）。
         self.subnet_out_allow: Dict[str, frozenset] = {}
+        # subnet_clear_on: 子网名 → 触发 id 集合（2026-12-31 采样即清零原语）。
+        # 语义：当集合里任一神经元在 t 拍放电时，该子网的全部神经元在 **t+1 拍末**
+        # （衰减之后）膜电位被清零。等价于一条 step=1 的「清零沿」：
+        # 先在本拍让目标神经元照常判阈/放电（采样），下一拍把残留清掉（清零），
+        # 于是跨窗不累积。未声明的子网 → 空 dict → 全路径零行为变化。
+        self.subnet_clear_on: Dict[str, frozenset] = {}
+        self._clear_map_cache: Optional[Dict[int, frozenset]] = None
+        # _clear_due: tick → 该拍末待清零的目标神经元 id 集合（跨拍暂存，落盘）
+        self._clear_due: Dict[int, set] = {}
         # 沉降期丢弃「源在 P 且目标不在 P」的在途事件（仅 settle_to_rest 期间为真）
         self._suppress_clock_out: bool = False
         self._persist_ids_cache: Optional[frozenset] = None
@@ -2118,6 +2135,9 @@ class SNN:
         self._pending_events.clear()
         self.time = 0
         self._inhibitory_inputs.clear()
+        # 采样即清零的跨拍暂存（tick 基准随 time=0 归零，必须一起清）
+        if getattr(self, "_clear_due", None):
+            self._clear_due = {}
         # 清空激活历史
         self._fire_history.clear()
 
@@ -2268,9 +2288,58 @@ class SNN:
             self._persist_ids_cache = out
         return out
 
+    def _clear_targets(self) -> Dict[int, frozenset]:
+        """clear_on 反查表：触发神经元 id → 该触发放电时要清零的目标 id 集合。
+
+        只在 subnet_clear_on 非空时被调用；结果缓存，set_subnet / from_dict 置空。
+        """
+        cache = getattr(self, "_clear_map_cache", None)
+        if cache is not None:
+            return cache
+        cmap: Dict[int, set] = {}
+        for sname, trig in (getattr(self, "subnet_clear_on", None) or {}).items():
+            tgt_ids = {n.id for n in self.neurons if n.subnet == sname}
+            if not tgt_ids:
+                continue
+            for tid in trig:
+                cmap.setdefault(int(tid), set()).update(tgt_ids)
+        out = {k: frozenset(v) for k, v in cmap.items()}
+        self._clear_map_cache = out
+        return out
+
+    def _step_clear_edges(self, t: int, fired_this_step) -> set:
+        """时钟沿清零（sample-and-clear，2026-12-31）。
+
+        每拍末调用一次（衰减之后）：
+        1. 执行本拍 (t) 到期的清零：目标膜电位严格置 0.0；
+        2. 把本拍放电的触发者登记为 (t+1) 到期 —— 与 step=1 的边同拍到，
+           所以「采样（目标放电）」与「清零」落在相邻两拍，互不吞掉。
+
+        返回本拍被清零的 id 集合（向量化路径据此同步 _mem / dirty）。
+        """
+        due_map = getattr(self, "_clear_due", None)
+        if due_map is None:
+            due_map = self._clear_due = {}
+        cleared = due_map.pop(int(t), None) or set()
+        for nid in cleared:
+            n = self.neurons[nid] if 0 <= nid < len(self.neurons) else None
+            if n is not None:
+                n.membrane = 0.0
+        if fired_this_step and (getattr(self, "subnet_clear_on", None) or None):
+            cmap = self._clear_targets()
+            if cmap:
+                nxt = None
+                for fid in fired_this_step:
+                    tg = cmap.get(fid)
+                    if tg:
+                        if nxt is None:
+                            nxt = due_map.setdefault(int(t) + 1, set())
+                        nxt.update(tg)
+        return cleared
+
     def set_subnet(self, nids, name: str, rest_mode: Optional[str] = None,
                    ahp_u: Optional[float] = None,
-                   allow_out_to=None) -> dict:
+                   allow_out_to=None, clear_on=None) -> dict:
         """把一组神经元划为一个子网，并可选地指定其静息模式 / 放电适应强度。
 
         - rest_mode: 记入 subnet_rest[name]。目前只有 "persist" 有隔离语义：
@@ -2280,6 +2349,9 @@ class SNN:
           的落点：persist 子网允许向这些目标保留出边（记入 subnet_out_allow[name]）。
           读出边在沉降期（settle_to_rest）被静音——在途事件到达时丢弃，时钟照走
           但不污染主网静默判定；窗口内（非沉降）照常传递。
+        - clear_on: 可迭代的神经元 id 集合（默认 None=空）。采样即清零的触发者：
+          其中任一神经元在 t 拍放电 → 本子网全部神经元在 t+1 拍末膜电位清零
+          （记入 subnet_clear_on[name]）。传空列表/None 会清掉该子网的声明。
         - **隔离约束**：persist 子网不得有指向「非本子网且不在 allow_out_to」的
           出边——否则沉降期它的放电会把在途脉冲灌进主网、污染主网静默判定。
           检测到即 ValueError，且不改动任何状态（原子）。指向子网内部的边永远允许。
@@ -2303,6 +2375,13 @@ class SNN:
                 allow = frozenset(int(x) for x in allow_out_to)
             except (TypeError, ValueError):
                 raise ValueError("set_subnet: allow_out_to 必须是整数 id 的可迭代集合")
+        # 采样即清零的触发者（默认空 = 该子网无清零沿）
+        clear = frozenset()
+        if clear_on is not None:
+            try:
+                clear = frozenset(int(x) for x in clear_on)
+            except (TypeError, ValueError):
+                raise ValueError("set_subnet: clear_on 必须是整数 id 的可迭代集合")
         # 先算「划完之后」的 P 与出边，再落状态（校验失败不留半成品）
         rest_map = dict(getattr(self, "subnet_rest", {}) or {})
         if rm is not None:
@@ -2340,11 +2419,19 @@ class SNN:
             for nid in ids:
                 self.neurons[nid].ahp_u = u
         self.subnet_out_allow = out_allow_map
+        _cm = dict(getattr(self, "subnet_clear_on", None) or {})
+        if clear:
+            _cm[name] = clear
+        else:
+            _cm.pop(name, None)
+        self.subnet_clear_on = _cm
+        self._clear_map_cache = None
         self._persist_ids_cache = None
         return {"name": name, "n": len(ids),
                 "rest_mode": self.subnet_rest.get(name),
                 "ahp_u": self.subnet_ahp.get(name),
                 "allow_out_to": sorted(int(x) for x in self.subnet_out_allow.get(name, ())),
+                "clear_on": sorted(int(x) for x in self.subnet_clear_on.get(name, ())),
                 "persist_neurons": len(self._persist_ids())}
 
     # ── 子网影子观测模式（2026-12-31）──────────────────────────
@@ -3942,6 +4029,16 @@ class SNN:
         if _so:
             d["subnet_out_allow"] = {str(k): sorted(int(i) for i in v)
                                      for k, v in _so.items() if v}
+        # 采样即清零的触发者（2026-12-31）：仅非空时写；旧存档无键 → 空 dict。
+        _sc = getattr(self, "subnet_clear_on", None)
+        if _sc:
+            d["subnet_clear_on"] = {str(k): sorted(int(i) for i in v)
+                                    for k, v in _sc.items() if v}
+        # 跨拍暂存（tick → 待清零 id）：只有 1 拍寿命，仍落盘保证存读等价。
+        _cd = getattr(self, "_clear_due", None)
+        if _cd:
+            d["clear_due"] = {str(int(k)): sorted(int(i) for i in v)
+                              for k, v in _cd.items() if v}
         # 神经元级旁表（subnet / AHP / adapt）：bin 定长记录装不下的字段。
         # 仅在有非派生值时写（全网默认 → 整键不出现，存档零膨胀）。
         # 向后兼容：旧存档无此键 → from_dict 用默认值（等价现状）。
@@ -4114,6 +4211,34 @@ class SNN:
                 if _ids:
                     _allow_map[str(k)] = _ids
             net.subnet_out_allow = _allow_map
+        # 采样即清零触发者（2026-12-31）。向后兼容：旧存档无键 → 空 dict。
+        _sc = data.get("subnet_clear_on") or {}
+        if isinstance(_sc, dict):
+            _clear_map = {}
+            for k, v in _sc.items():
+                if not str(k):
+                    continue
+                try:
+                    _ids = frozenset(int(x) for x in (v or []))
+                except (TypeError, ValueError):
+                    continue
+                if _ids:
+                    _clear_map[str(k)] = _ids
+            net.subnet_clear_on = _clear_map
+        # 跨拍暂存（tick → 待清零 id）：旧存档无键 → 空 dict。
+        _cd = data.get("clear_due") or {}
+        if isinstance(_cd, dict):
+            _due = {}
+            for k, v in _cd.items():
+                try:
+                    _t = int(k)
+                    _ids = {int(x) for x in (v or [])}
+                except (TypeError, ValueError):
+                    continue
+                if _ids:
+                    _due[_t] = _ids
+            net._clear_due = _due
+        net._clear_map_cache = None
         net._persist_ids_cache = None
 
         # 神经元级旁表恢复（subnet / AHP / adapt，2026-12-31）：bin 的定长

@@ -198,7 +198,8 @@ STP_MODES = ("reset", "off")
 SUBNET_MODES = ("live", "shadow")
 
 #: 一条子网声明允许的字段（顺序即落盘顺序）
-_FIELDS = ("name", "neurons", "rest_mode", "ahp_u", "allow_out_to", "stp", "mode")
+_FIELDS = ("name", "neurons", "rest_mode", "ahp_u", "allow_out_to",
+           "clear_on", "stp", "mode")
 #: 顶层允许的字段
 _TOP_FIELDS = ("version", "neurons", "edges", "edges_drop", "firings", "subnets")
 #: 拓扑声明里神经元 / 边允许的字段
@@ -499,6 +500,18 @@ def _schema_errors(cfg: Any) -> List[str]:
             neg = [x for x in al if _is_int(x) and x < 0]
             if neg:
                 errs.append("%s.allow_out_to 含负 id: %r" % (tag, neg[:5]))
+        # clear_on（采样即清零的触发者，2026-12-31）
+        cl = s.get("clear_on", [])
+        if not isinstance(cl, list):
+            errs.append("%s.clear_on 必须是整数 id 列表，当前为 %s"
+                        % (tag, type(cl).__name__))
+        else:
+            bad = [x for x in cl if not _is_int(x)]
+            if bad:
+                errs.append("%s.clear_on 含非整数项: %r" % (tag, bad[:5]))
+            neg = [x for x in cl if _is_int(x) and x < 0]
+            if neg:
+                errs.append("%s.clear_on 含负 id: %r" % (tag, neg[:5]))
         # stp
         stp = s.get("stp", "reset")
         if not isinstance(stp, str) or stp.strip().lower() not in STP_MODES:
@@ -574,6 +587,10 @@ def _normalize(cfg: dict) -> dict:
             "stp": str(s.get("stp", "reset")).strip().lower(),
             "mode": str(s.get("mode", "live")).strip().lower(),
         })
+        # clear_on 只在非空时出现（旧配置的规范化结果逐位不变，2026-12-31）
+        _cl = sorted({int(x) for x in (s.get("clear_on") or [])})
+        if _cl:
+            subs[-1]["clear_on"] = _cl
     out["subnets"] = subs
     return out
 
@@ -942,6 +959,7 @@ def _snapshot(snn) -> dict:
         "rest": dict(getattr(snn, "subnet_rest", None) or {}),
         "ahp_map": dict(getattr(snn, "subnet_ahp", None) or {}),
         "allow": dict(getattr(snn, "subnet_out_allow", None) or {}),
+        "clear_on": dict(getattr(snn, "subnet_clear_on", None) or {}),
         "cache": getattr(snn, "_persist_ids_cache", None),
         "n_neurons": len(snn.neurons),
         "num_neurons": getattr(snn, "num_neurons", None),
@@ -989,6 +1007,9 @@ def _restore(snn, snap: dict) -> None:
     snn.subnet_rest = dict(snap["rest"])
     snn.subnet_ahp = dict(snap["ahp_map"])
     snn.subnet_out_allow = dict(snap["allow"])
+    snn.subnet_clear_on = dict(snap.get("clear_on") or {})
+    if hasattr(snn, "_clear_map_cache"):
+        snn._clear_map_cache = None
     if hasattr(snn, "_persist_ids_cache"):
         snn._persist_ids_cache = None
     if hasattr(snn, "invalidate_cache"):
@@ -1170,17 +1191,20 @@ def apply_subnet_config(snn, cfg: dict, strict: bool = True) -> dict:
                             if tgt in later and tgt not in real_allow})
             allow = sorted(real_allow | set(extra)) if extra else s["allow_out_to"]
             snn.set_subnet(s["neurons"], s["name"], rest_mode="persist",
-                           ahp_u=s["ahp_u"], allow_out_to=(allow or None))
+                           ahp_u=s["ahp_u"], allow_out_to=(allow or None),
+                           clear_on=(s.get("clear_on") or None))
             if extra:
                 temp_applied.append(s)
         for s in non_persist:
             snn.set_subnet(s["neurons"], s["name"], rest_mode=s["rest_mode"],
                            ahp_u=s["ahp_u"],
-                           allow_out_to=(s["allow_out_to"] or None))
+                           allow_out_to=(s["allow_out_to"] or None),
+                           clear_on=(s.get("clear_on") or None))
         for s in temp_applied:
             snn.set_subnet(s["neurons"], s["name"], rest_mode="persist",
                            ahp_u=s["ahp_u"],
-                           allow_out_to=(s["allow_out_to"] or None))
+                           allow_out_to=(s["allow_out_to"] or None),
+                           clear_on=(s.get("clear_on") or None))
         # stp="off"：读出边（源在本子网、靶不在本子网）关掉 STP
         for s in active:
             if s["stp"] != "off":
@@ -1199,6 +1223,8 @@ def apply_subnet_config(snn, cfg: dict, strict: bool = True) -> dict:
         snn.invalidate_cache(rebuild=True)   # 重建 numpy 缓存（P 的数组态会被保留）
     if hasattr(snn, "_persist_ids_cache"):
         snn._persist_ids_cache = None        # 置空：下次 _persist_ids() 按新归属重算
+    if hasattr(snn, "_clear_map_cache"):
+        snn._clear_map_cache = None          # 清零触发者反查表按新归属重算
     if n_off and hasattr(snn, "_edge_view"):
         try:
             _rt = str(snn._runtime())
@@ -1244,6 +1270,7 @@ def dump_subnet_config(snn) -> dict:
     rest_map = getattr(snn, "subnet_rest", None) or {}
     ahp_map = getattr(snn, "subnet_ahp", None) or {}
     allow_map = getattr(snn, "subnet_out_allow", None) or {}
+    clear_map = getattr(snn, "subnet_clear_on", None) or {}
     out_edges = getattr(snn, "out_edges", None) or {}
     subs: List[dict] = []
     for nm in sorted(groups):
@@ -1273,4 +1300,7 @@ def dump_subnet_config(snn) -> dict:
             "stp": stp,
             "mode": "live",
         })
+        _cl = sorted(int(v) for v in (clear_map.get(nm) or ()))
+        if _cl:
+            subs[-1]["clear_on"] = _cl
     return {"version": SCHEMA_VERSION, "subnets": subs}

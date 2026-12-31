@@ -698,6 +698,14 @@ class SNNVectorized(SNN):
             self._adp *= float(max(0.0, 1.0 - 1.0 / max(1, int(self.ahp_tau))))
             for _aid in np.nonzero(self._adp > 1e-6)[0]:
                 self.neurons[int(_aid)].adapt = float(self._adp[int(_aid)])
+        # 6a. 时钟沿清零（sample-and-clear，2026-12-31）：与基类 step() 同口径——
+        # 衰减之后执行，膜电位严格 0.0；同时把数组态 _mem 归零并标脏（否则下一拍
+        # 从 _mem 累加会把残留读回来）。subnet_clear_on 为空 → 不进此分支。
+        if getattr(self, "subnet_clear_on", None) or getattr(self, "_clear_due", None):
+            for _cid in self._step_clear_edges(t, fired_this_step):
+                if 0 <= _cid < len(self._mem):
+                    self._mem[_cid] = 0.0
+                    dirty.add(_cid)
         for nid in dirty:
             self.neurons[nid].membrane = float(self._mem[nid])
 
