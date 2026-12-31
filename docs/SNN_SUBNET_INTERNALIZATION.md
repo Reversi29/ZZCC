@@ -1,0 +1,534 @@
+# SNN 子网内化 Playbook（把一种结构内化为子网）
+
+> **一句话**：把一种「需要跨窗保留状态 / 常驻节律」的结构，从主网里**声明**成一个子网
+> （`persist` + `ahp_u=0` + 专用读出边白名单），先用**影子观测**证明它不扰动主网，
+> 再灰度上线，最后**固化**（落盘 + 回归测试 + 看板）。
+>
+> 配套工具：`services/interface/tools/snn_subnet_audit.py`（离线审计，只读网络）。
+> 相关机制代码：`services/interface/services/brain/snn.py`（基类）、`snn_vectorized.py`（线上路径）、
+> `snn_region.py`（整合/开关）。
+> 最近更新：2026-12-31（HEAD `6327bde`）。
+
+---
+
+## 0. 速查（TL;DR）
+
+```bash
+# 0) 在容器内操作（宿主机 python 无依赖；绝不 restart/stop 容器）
+docker cp services/interface/tools/snn_subnet_audit.py nebula-interface:/app/tools/
+
+# 1) 自检（内置 24 神经元小网；应得到 verdict=PASS）
+docker exec nebula-interface sh -c 'cd /app && PYTHONPATH=/app python tools/snn_subnet_audit.py --demo --readout 4'
+
+# 2) 只读复制线上网络（绝不写 /app/config_data）
+docker exec nebula-interface sh -c 'cp /app/config_data/snn_network.bin /tmp/prod_copy.bin'
+
+# 3) 审计候选（S0/S1）：结构 + AHP 存活 + relax + 兼容性
+docker exec nebula-interface sh -c 'cd /app && PYTHONPATH=/app python tools/snn_subnet_audit.py \
+    --net /tmp/prod_copy.bin --neurons 22234,22235 --name clock --windows 6 --out /tmp/audit.json'
+
+# 4) 带上读出（S3）：无读出边时可加 --synth-readout 只做试算
+docker exec nebula-interface sh -c 'cd /app && PYTHONPATH=/app python tools/snn_subnet_audit.py \
+    --net /tmp/prod_copy.bin --neurons 22234,22235 --readout 208 --synth-readout --out /tmp/audit_ro.json'
+```
+
+流程：**S0 候选发现 → S1 声明 → S2 影子 → S3 上线 → S4 固化**；每阶段的通过标准由审计工具
+的 6 个检查项（`existence / structure / ahp_survival / relax / readout_phase / compat`）给出。
+
+---
+
+## 1. 目的与适用
+
+### 1.1 「内化」是什么
+
+主网（rest_mode=relax）每次开窗前都会**沉降到静默**（quench → 零输入沉降 + 漏电 → 仍不静默则兜底强清）。
+任何「需要跨窗保留状态」的结构都会被这一步抹掉。**内化**就是给它一个**子网身份**：
+
+| 机制 | 作用 | 代码位置 |
+| --- | --- | --- |
+| `Neuron.subnet: str = ""` | 神经元归属（空串 = 主网） | `snn.py` Neuron 类 |
+| `SNN.subnet_rest[name] ∈ {"reset","relax","persist"}` | 子网静息模式；**只有 `persist` 有隔离语义** | `set_subnet()` |
+| `SNN.subnet_ahp[name]: float` | 子网级 AHP 覆盖（时钟/读出必须 `0.0`） | `_apply_ahp()` |
+| `SNN.subnet_out_allow[name]: frozenset` | persist 子网的**专用读出边**落点白名单 | `set_subnet(allow_out_to=...)` |
+| `set_subnet(nids, name, rest_mode=None, ahp_u=None, allow_out_to=None)` | 原子校验后落状态；返回 `{name,n,rest_mode,ahp_u,allow_out_to,persist_neurons}` | `snn.py:2191` |
+| `_prepare_rest()` | 每窗开头：quench（膜电位一次乘 `rest_quench`）→ `settle_to_rest()`（零输入沉降 + `rest_leak`，到 `is_quiescent` 或 `max_rest_ticks`，超时兜底强清 + `logger.warning`） | `snn.py:2439` |
+| `_suppress_clock_out` | 沉降期丢弃「源在 P、靶不在 P」的**到达**事件（读出边静音）；窗口内照常传递 | `snn.py:727` / `snn_vectorized.py:569` |
+| `reset_stp()` | STP 瞬态重置；**只豁免「源和靶都在 P」的内部边** | `snn.py:2061` |
+| `to_dict/from_dict` | 已持久化 `subnet_rest / subnet_ahp / subnet_out_allow` 与 `neuron.subnet` | `snn.py:3340/3511` |
+
+**P（persist 子网）= 满足 `subnet_rest[neuron.subnet] == "persist"` 的全部神经元**。对 P 的保证：
+
+- 沉降 / `rest_leak` / `rest_quench` / 兜底强清 **都不触碰 P**；`is_quiescent` 不计 P 的膜电位/不应期/在途脉冲；
+- `reset_learning_state()` 保留 P（不 reset_state、在途事件只留源在 P 的、放电历史只清非 P 键）；
+- **`reset()` 是全量清（含 P），不受子网豁免**——这是有意为之（"重启级"操作）。
+
+### 1.2 适合内化的结构
+
+- **常驻振荡器 / 时钟**：小环（SCC），内部边权重 ≥ 目标阈值，能自持；跨窗连续走拍。
+- **需要跨窗保留状态的模块**：工作记忆类、计数器类（由时钟 + 读出边驱动）。
+- **对主网是"只读"的**：它只通过**专用读出边**影响主网（落点必须列进 `allow_out_to`）。
+
+### 1.3 不适合内化的（反例）
+
+- **依赖外部强制清**的结构：它要的就是每窗从零开始（用主网 `relax` 即可）。
+- **依赖实时时钟 / 墙钟**：SNN 只有 tick 时间（`net.time` 跨窗连续），没有真实时间。
+- **出边落点说不清**的结构：persist 子网有指向「非本子网且不在 `allow_out_to`」的出边 →
+  `set_subnet` 直接 `ValueError`（**原子**，不留半成品）。要么列白名单，要么先裁掉。
+- **权重余量不足的环**：`ahp_u>0` 会抬阈；`w≈阈值` 的环在 `u=0.05` 就会自熄（见 §4）。
+- **期望"时钟直接调制主网时序"**：真实网 SCC 上主网 relax 后对时钟**相位本身不可见**
+  （差异只来自投递步）。要产生计数/时序效应，必须「时钟 → 专用读出边」+ 同拍重合的相位解码读出
+  （`decay≈0.2`、`refractory=0` 调参）。这是已实测的机制边界，不要指望"时钟连着主网就自动产生节律"。
+
+---
+
+## 2. 五个阶段
+
+> 每个阶段都给出：**目的 / 输入 / 操作 / 通过标准 / 失败处置**。
+> 审计工具在 S0–S3 都能用：`--net` 走真实网副本，`--demo` 走内置小网。
+
+### S0 候选发现（找结构）
+
+- **目的**：在真实网上找出「值得内化」的小 SCC / 环，并量出它的周期与存活。
+- **输入**：线上网络存档（只读副本 `/tmp/prod_copy.bin`）。
+- **操作**：
+
+  1. **找 SCC**。仓库**没有**通用的 SCC 工具函数在 `snn.py` 里；现成的在
+     `services/interface/tools/snn_subnet_experiment.py`：迭代 Tarjan `tarjan_sccs(adj, n)` +
+     `analyze_graph(data)`（返回 SCC 概览 + 2–8 节点「自持度」候选：内部边 `w ≥ 目标阈值` 的比例）。
+
+     ```bash
+     docker exec nebula-interface sh -c 'cd /app && PYTHONPATH=/app python - <<EOF
+     import sys; sys.path.insert(0, "/app"); sys.path.insert(0, "/app/tools")
+     from services.brain import netbin
+     import snn_subnet_experiment as se
+     data = netbin.read_bin("/tmp/prod_copy.bin", verify=True)
+     ov, cands = se.analyze_graph(data)
+     print("SCC", ov["scc_total"], "非平凡", ov["scc_nontrivial"], "大小", ov["nontrivial_sizes"][:30])
+     for c in cands[:10]: print(c["nodes"], "ratio", c["ratio"], c["internal"])
+     EOF'
+     # 2026-12-31 实测：45138 神经元 / 202668 边；SCC 37471 个，非平凡 12 个
+     # （2×8、4、5、8 节点 + 一个 7646 节点巨分量）；8 对 2 节点环 22234/22235 … 22248/22249
+     # （w=1.0, step=5，ratio=1.0），22234/22235 即当前线上时钟候选。
+     ```
+
+  2. **量周期**：`周期 = 环长 × 内部步长`（同一节点两次放电的间隔）；**相邻两次 P 放电的间隔 = 步长**。
+     例：22234↔22235（step=5）→ 同一节点每 10 拍放一次，事件间隔 5 拍。
+  3. **AHP 存活扫描 + 结构 + 出边清单**：交给审计工具（一次跑完）：
+
+     ```bash
+     docker exec nebula-interface sh -c 'cd /app && PYTHONPATH=/app python tools/snn_subnet_audit.py \
+         --net /tmp/prod_copy.bin --neurons 22234,22235 --out /tmp/audit_s0.json'
+     ```
+
+     工具在**内存副本**上做 `ahp_u ∈ {0, 0.05, 0.10, 0.20}` 四档扫描（裁掉外→P 入边，播种 1 个 P 节点，
+     跑 `--scan-ticks` 拍），报告每档「首拍 / 末拍 / 是否自熄 / 轮转是否保持 / 间隔」。
+- **通过标准**（S0 出口）：
+  - `structure` = PASS：候选是**强连通环**（每个节点子图内有出边且互相可达）；给出环序与期望周期；
+    `P→外` 出边落点清单已列出（= `allow_out_to` 或裁剪集）；
+  - `ahp_survival` = PASS：`ahp_u=0` 下**活过 30+ 拍**、**轮转保持**、**事件间隔恒定且等于步长**；
+  - 期望周期、每窗预算（10 tick）与周期可比（周期 ≫ 窗长 → 每窗只看到 1–2 拍，读出会稀疏）。
+- **失败处置**：
+  - 不是 SCC（`structure` FAIL）→ 换候选（回到 1，看 `analyze_graph` 的其它候选）；或先补边把它闭合成环（要另开 PR）。
+  - `ahp_u=0` 也自熄 → 权重余量不足（`w ≈ 阈值`）或内部步长过大；先补权重/调阈值再谈内化。
+  - `ahp_u>0` 就自熄 → **正常**，说明必须 `ahp_u=0.0`（§4 坑 2）；不是失败。
+  - 真实网跑不动 → 先只跑结构（见 §7 限制）；实测 45k 神经元整轮 16–18s、峰值 ~950MB，跑得动。
+
+### S1 声明（写配置 + 隔离约束 + 原子校验）
+
+- **目的**：把候选写成**配置**（schema 见 §5.1，由 `services/brain/snn_subnet_config.py` 实现），并满足隔离约束。
+- **输入**：S0 的 `allow_out_to` 清单、`ahp_u=0.0`、`rest_mode="persist"`。
+- **操作**：
+  1. 写配置（字段语义见 §5.1）；`allow_out_to` 必须**覆盖全部 P→外 出边落点**，否则 `set_subnet` 抛
+     `ValueError`（原子：不改任何状态）。不想列白名单的边 → 先裁掉。
+  2. 外部入边（外→P）：`set_subnet` 不强制裁，但主网活动会扰动时钟相位；
+     审计 `compat` 会对「非 INPUT 源的外部入边」报 WARN。建议在副本上裁掉（配置里如需裁剪，由
+     `snn_subnet_config` 的加载器/调用方负责；本 playbook 的审计与实验脚本都在副本上 `disconnect`）。
+  3. **校验配置（不落盘、不改网）**：`from services.brain import snn_subnet_config as sc;
+     errs = sc.validate_subnet_config(net, cfg)`，返回错误消息列表（`[]` = 可应用），不抛异常、不改 `net`。
+     实测审计工具产出的 `suggested_config` 在真实网副本上 `validate_subnet_config` 返回 `[]`。
+  4. **应用**：`res = sc.apply_subnet_config(net, cfg, strict=True)`，返回
+     `{applied, errors, skipped, mode, stp_off_edges, warnings}`；`strict=True` 时任一错误**一个子网都不动**
+     （`snn` 零改动）。落盘/加载：`sc.save_subnet_config(path, cfg)`（原子写）、`sc.load_subnet_config(path)`
+     （不存在 → `None`；非法 → `ValueError`）；从活网导出：`sc.dump_subnet_config(net)`。
+  5. **原子校验**：用审计工具的结构项 + 一条 `pytest.raises(ValueError)` 断言（§5.3 模板）。
+- **通过标准**：`structure` = PASS（含 `allow_out_to` 清单非空/显式为空）；`set_subnet` 在
+  「不带白名单 / 白名单不全 / 白名单含非法 id」三种情况下都 `ValueError` 且状态不变；
+  `validate_subnet_config(net, cfg) == []` 且 `apply_subnet_config(strict=True)` 的 `errors == []`。
+- **失败处置**：`ValueError: persist 子网有 N 条指向非本子网的出边` → 按报错例举的 `(src,tgt)` 补齐
+  `allow_out_to` 或断开该边；白名单含非法 id → 修正配置。`apply_subnet_config` 返回 `errors` 非空 →
+  按消息修配置后重跑 `validate_subnet_config`，不要用 `strict=False` 掩盖（它只跳过有错的子网）。
+
+### S2 影子（`mode: "shadow"`，只观测不影响决策）
+
+- **目的**：证明子网**不扰动主网**：沉降正常、读出只在窗口内、主网决策与「没有读出边」逐位一致。
+- **输入**：S1 的配置（`mode: "shadow"`）。
+- **操作**：
+  1. 影子 = 读出边全程静音（只观测），由主控/region 在整合时接开关（`snn_region` 侧，由并行子任务
+     `shadow-observe` 负责）；配置里 `mode: "shadow"` 起步。
+  2. 跑审计的 `relax` + `readout_phase` 两项（`--readout <落点> --windows N`，建议 N=6）。
+  3. 与「无读出边」基线逐窗比对决策（`window_fires` / `outputs`）——真实网用 §5.2 的脚本或
+     `tools/snn_subnet_experiment.py` 的 `compare` 行（`same_window_fired`）。
+- **通过标准**：
+  - `relax` = PASS：全部窗 `fallback_reset=False` 且 `settle_ticks>0`（首窗允许 0）；`quiescent=True`；
+  - 时钟周期恒定、逐拍轮转（`ahp_survival` 的 u=0 行 + `readout_phase` 的 P 放电计数）；
+  - `readout_phase` = PASS：**相位签名单值**（读出只在固定相位放电）、**沉降期 0 次放电**；
+  - 决策与无读出边**逐位一致**（影子语义）；
+  - 看板：`settle_ticks`、`fallback_reset`、读出事件数、相位直方图有数。
+- **失败处置**：
+  - `fallback_reset=True` → 沉降超过 `max_rest_ticks=60`：查主网残余（漏电/不应期），或加大
+    `max_rest_ticks`；检查 P 是否被误算进静默判据（P 必须 `persist`）。
+  - 沉降期读出放电 → 读出边静音没生效（`allow_out_to` 漏了该落点 → 它就不是"专用读出边"），或
+    读出有残余膜电位（`quench=0.2` 后仍 ≥ 阈值）。
+  - 相位不单值 → 读出被多相位触发：`decay≈0.2 / refractory=0` 重调（§4 坑 3）。
+  - 决策不一致 → 影子开关没接上（读出边仍在传播），回到"读出边静音"。
+
+### S3 上线（`mode: "live"` + 消费者 + 灰度与回滚）
+
+- **目的**：让读出真正影响决策。
+- **输入**：S2 全部通过；消费者参数（读出落点、阈值、decay、refractory、权重余量）。
+- **操作**：
+  1. 配置改 `mode: "live"`；读出边落点加入 `allow_out_to`；读出神经元划入 `ahp_u=0` 子网（如 `readout`）。
+  2. 权重余量：`w × STP 第 3 次传播因子 > 阈值`（审计 `readout_phase` 会给「因子 / 有效权重 / 余量」）；
+     或配置 `stp: "off"`（把读出边 `conn._stp_u_dep = conn._stp_u_fac = 0`）。
+  3. 灰度：先小流量/单入口，观察 `settle_ticks`、`fallback_reset`、读出事件数、决策分布；
+  4. **回滚**：把配置删掉（或把 `mode` 改回 `shadow`）→ 读出边静音，主网回到无子网行为。
+- **通过标准**：审计 `readout_phase` = PASS；`compat` 无 WARN（或 WARN 已逐条确认）；线上冒烟
+  （一次真实推理）后 `settle_ticks`/`fallback_reset` 正常、决策符合预期、无异常日志。
+- **失败处置**：读出静默 → 先查 STP 抑制（`stp:"off"`）、AHP 抬阈（读出 `ahp_u=0`）、权重 < 阈值；
+  主网被扰动 → 回滚到 `shadow`，检查 `allow_out_to` 是否漏边 / 是否有别的出边。
+
+### S4 固化（落盘 + 回归测试 + 看板 + 文档）
+
+- **目的**：让配置与机制**可重现、可回归、可观测**。
+- **操作**：
+  1. **落盘**：`to_dict/from_dict` 已持久化 `subnet_rest / subnet_ahp / subnet_out_allow` 与
+     `neuron.subnet`；旧存档缺键 → 空 dict（安全，读出边按 P 静音）。
+  2. **回归测试**：新增 `services/interface/services/brain/test_snn_*.py`（模板见 §5.3），
+     跑 `pytest -q services/brain/test_snn_*.py`（SNN 与 SNNVectorized 各跑一遍）。
+  3. **看板**：`settle_ticks`、`fallback_reset`、`quiescent`、时钟放电序列/周期、读出事件数、相位直方图。
+  4. **文档**：更新本 playbook 的「已知坑」与 §5 模板（新坑来自实测，不要写猜测）。
+- **通过标准**：回归测试全绿；`to_dict→from_dict→load_snn` 往返后隔离语义仍在；看板有数；
+  配置 schema 与本 playbook 一致。
+- **失败处置**：往返后语义丢失 → 检查 `from_dict` 是否被 `set_ahp(全局值)` 覆盖（应尊重 `subnet_ahp`，
+  `_apply_ahp` 已处理）；旧存档加载后 `subnet_out_allow=={}` 且行为安全。
+
+---
+
+## 3. 检查清单（逐项勾）
+
+| # | 检查项 | 判定方式 | 通过 |
+| --- | --- | --- | --- |
+| 1 | □ 候选是 SCC 且周期稳定 | 审计 `structure` + `ahp_survival`（u=0） | PASS |
+| 2 | □ `ahp_u=0` 下 30+ 拍不自熄、逐拍轮转 | `ahp_survival` | PASS |
+| 3 | □ 出边全部有落点（`allow_out_to` 或已裁） | `structure` 的 `allow_out_to` 清单 | PASS |
+| 4 | □ strict 校验通过（缺白名单/不全/非法 id 都 `ValueError` 且原子） | §5.3 模板 | 断言通过 |
+| 5 | □ 影子 N 窗 `fallback_reset=0` | `relax` | PASS |
+| 6 | □ 相位直方图单峰（相位签名单值） | `readout_phase` | PASS |
+| 7 | □ STP 余量 / 关闭（`stp:"off"`） | `readout_phase` 的因子 + `compat` | PASS 或无 WARN |
+| 8 | □ 回归测试通过 | `pytest -q services/brain/test_snn_*.py` | 全绿 |
+| 9 | □ 线上冒烟通过（一次真实推理后 settle/fallback 正常） | 线上日志/看板 | 正常 |
+| 10 | □ 看板有数（settle_ticks / fallback / 读出事件 / 相位直方图） | 看板 | 有 |
+
+---
+
+## 4. 已知坑（全部来自实测，务必写全）
+
+1. **STP 豁免边界（最容易踩）**：`reset_stp()` **只豁免「源和靶都在 P」的内部边**；P 的**读出边**
+   （靶在 `allow_out_to`）按普通边**每窗重置**，但**窗内**仍会累积 dep。默认 STP 参数
+   （`u_dep=0.25, u_fac=0.12, tau_dep=12, tau_fac=90`）下，单窗内第 3 次传播的因子约 **0.69–0.80**
+   （间隔 1 拍 ≈0.69、2 拍 ≈0.75、3 拍 ≈0.80；**经验值取 0.71**）：`w=0.68 → 0.48 < 阈值 1.0`，
+   读出直接掉到阈值下。**对策**：读出边留权重余量（`w × 因子 > 阈值`，审计会算），或配置
+   `stp: "off"`（把该边 `conn._stp_u_dep = conn._stp_u_fac = 0`，`connect()` 新建边会重新下推全局值，
+   要在建边之后设）。线上当前 `stp_u_dep=0.02 / stp_u_fac=0.05`（fac 为主），第 3 次因子 ≈1.02（余量变大），
+   但**不要依赖线上的 env 值**——测试/实验一律显式设参数。
+   **`stp:"off"` 只在对象传播路径生效**：边级参数是 `Connection._stp_u_dep/_stp_u_fac`，对象路径
+   （`SNN` 与 `SNNVectorized` 的 objects 运行时）读它；`BRAIN_SNN_RUNTIME=view` 时用 `EdgeView` 的
+   **表级全局** `u_dep/u_fac`（取自 `snn.stp_u_dep/stp_u_fac`），**不支持按边关闭**——`apply_subnet_config`
+   仍会把边级参数置 0（落盘 / 切回对象路径后生效，`warnings` 会提示），但 view 传播本身不变。
+   `_sync_stp_params_to_edges()` 是全局覆盖，会把这里的 0 冲掉——apply 之后**不要**再调它。
+2. **全局 AHP 0.15 抬阈熄读出**：`update_firing` 判 `membrane ≥ threshold + adapt`，放电后
+   `adapt += ahp_u`（上限 `ahp_max=0.9`）。主网 `ahp_u=0.15` 下读出阈值 1.0 会被抬到 1.15→1.9；
+   读出必须放进 `ahp_u=0` 的**独立子网**（`subnet_ahp` 覆盖）。**时钟环更甚**：`ahp_u>0` 下环会自熄——
+   实测 22234/22235（w=1.0, step=5）：`u=0.05/0.10/0.20` 都在第 6 拍自熄（每节点只放 1 次）；
+   内置 3 节点环（w=1.2, step=1）：`u=0.05` 约 39 拍后衰减、`u=0.10` 第 9 拍熄、`u=0.20` 第 6 拍熄。
+   早期实测：权重余量更小的 3 节点环在 `u≈0.05–0.10` 约 **18 拍**自熄。→ **时钟子网必须 `ahp_u=0`**。
+3. **相位读出需 `decay≈0.2 / refractory=0`**：默认 `decay=0.95, refractory=3` 下，同拍重合的相位解码读出
+   （两条 P→读出边，不同 step）会累出**假放电**（残值跨拍累积）或**丢边**（不应期挡掉到达）。
+   `refractory=0` + `decay=0.2` 才能做到"只有同拍重合才放电"（单边对照应完全静默）。
+   单边读出（case A）用默认值即可。
+4. **静音在「到达阶段」**：`_suppress_clock_out` 只在 `settle_to_rest` 的循环内为真，丢弃的是
+   **到达时刻**落在沉降期的事件。沉降结束时**仍在途**的事件会在**窗口首拍送达**——这是相位连续性的
+   来源，**不是泄漏**（不要把它当 bug 修掉）。
+5. **旧存档缺 `subnet_out_allow` 键** → `from_dict` 得到空 dict（仍安全：读出边按 P 静音）。
+   **重划子网必须显式带白名单**（`set_subnet(..., allow_out_to=[...])`），否则 `ValueError` 且原子。
+6. **`reset()` 全量清（含 P），不受子网豁免**：`reset_learning_state()` 才保留 P（不 reset_state、在途事件只留源在 P 的、
+   放电历史只清非 P 键）。线上重启级操作会清掉时钟相位。
+7. **EdgeView 重建丢 STP**：`BRAIN_SNN_RUNTIME=view` 时 STP 瞬态只在边视图数组里；边视图在**拓扑变化**
+   （`connect/disconnect/set_step`、`invalidate_cache(rebuild=True)` 之后首次 `_edge_view_ready`）会
+   **重建为 0** → P 内部边的 STP 跨窗态丢一次（回到"首次放电因子 1.0"）。读出边本来就每窗重置，不受影响。
+8. **`persist` 子网跨窗靠 SNN 时间连续**：`net.time` 不因开窗归零，时钟相位是**绝对 tick** 的函数；
+   任何"把时间重置"的操作都会打断相位（`reset()`、重建网络、重载存档）。
+9. **`subnet_ahp` 被 `set_ahp` 覆盖时尊重子网**：`_apply_ahp` 用 `subnet_ahp.get(neu.subnet, u)`，
+   所以 `load_snn`/`from_dict` 末尾的 `set_ahp(全局值)` 不会把子网值盖回全局。
+10. **实验/测试显式设参数，不依赖 env**：容器 env 与宿主机不同（`BRAIN_SNN_AHP_U=0.15`、`BRAIN_SNN_REST_*`、
+    `BRAIN_SNN_RUNTIME=view`、`BRAIN_SNN_BIN=write`）。一律显式设 `rest_mode/rest_eps/rest_leak/rest_quench/
+    max_rest_ticks/stp_u_dep/stp_u_fac/ahp_u`，并关学习开关（`enable_hebbian=False`、`enable_istdp=False`、
+    `enable_structural_plasticity=False`、`enable_homeostatic_ratio=False`、`_exploration_rate=0.0`、
+    `early_stop_stable_n=0`）。
+11. **读出边的落点必须列白名单**：persist 子网有指向「非 P 且不在 `allow_out_to`」的出边 → `set_subnet`
+    `ValueError`。指向 P 内部的边永远允许。真实网 22234/22235 当前**没有出边**（`allow_out_to=[]`），
+    要用就得先补一条 P→readout 边（审计 `--synth-readout` 只做试算，不改存档）。
+12. **窗口预算**：每窗 10 tick（`early_stop_stable_n=0`）；`settle_ticks` 也占 tick（`net.time` 会推进）。
+    真实网 relax 实测 `settle_ticks=16`（首窗 0，因加载后已静默）。周期 ≫ 窗长时每窗只看到 1–2 拍。
+13. **`mode: "shadow"` 目前仅记录**：`apply_subnet_config` 原样应用，`shadow` 只写进返回值的 `mode` 映射，
+    不做「读出边静音」——影子语义的开关由 `SNNRegion` 整合时接（并行子任务 `shadow-observe`）。
+    配置里写 `shadow` ≠ 读出边不传播；验证影子语义要看 `SNNRegion` 侧的行为 + 逐窗决策比对。
+14. **同一批里两个 persist 子网互相有边**：`set_subnet` 的越权检查按「调用时刻」的 P 集合算，逐个调用会误报。
+    `apply_subnet_config` 已处理（先把指向尚未应用的 persist 子网的落点临时并入白名单，全部应用完再按真实
+    白名单重放）；**自己手写 `set_subnet` 循环时**要按同样顺序（先划靶、或先把互相的落点写进白名单）。
+
+---
+
+## 5. 模板
+
+### 5.1 配置样例（schema 由 `services/brain/snn_subnet_config.py` 实现）
+
+```json
+{
+  "version": 1,
+  "subnets": [
+    {
+      "name": "clock",
+      "neurons": [22234, 22235],
+      "rest_mode": "persist",
+      "ahp_u": 0.0,
+      "allow_out_to": [208],
+      "stp": "off",
+      "mode": "shadow"
+    },
+    {
+      "name": "readout",
+      "neurons": [208],
+      "rest_mode": "relax",
+      "ahp_u": 0.0,
+      "allow_out_to": [],
+      "stp": "off",
+      "mode": "shadow"
+    }
+  ]
+}
+```
+
+| 字段 | 取值 | 语义 |
+| --- | --- | --- |
+| `name` | 字符串 | 子网名；`rest_mode`/`ahp_u`/`allow_out_to`/`stp` 按名字索引 |
+| `neurons` | int 列表 | 子网神经元 id |
+| `rest_mode` | `"reset" \| "relax" \| "persist"` | 只有 `persist` 有隔离语义（不被沉降/漏电/quench/兜底触碰） |
+| `ahp_u` | ≥0 或 `null` | 子网级 AHP；**时钟/读出必须 `0.0`** |
+| `allow_out_to` | int 列表 | 专用读出边落点（persist 子网的全部 P→外 出边都必须在此） |
+| `stp` | `"reset" \| "off"` | `off` = 把读出边 STP 参数置 0（无 STP 抑制） |
+| `mode` | `"live" \| "shadow"` | `shadow` = 读出边全程静音、只观测不影响决策；**一律先 shadow** |
+
+**live 样例**（S3 起用，仅 `mode` 不同）：
+
+```json
+{"version": 1, "subnets": [
+  {"name": "clock", "neurons": [22234, 22235], "rest_mode": "persist", "ahp_u": 0.0,
+   "allow_out_to": [208], "stp": "off", "mode": "live"},
+  {"name": "readout", "neurons": [208], "rest_mode": "relax", "ahp_u": 0.0,
+   "allow_out_to": [], "stp": "off", "mode": "live"}
+]}
+```
+
+审计工具会直接打印「建议配置 JSON」（`mode` 起步 `shadow`，`stp` 在全局 STP 开启时建议 `off`）。
+
+**加载/校验/应用**（`services/brain/snn_subnet_config.py`，已定稿）：
+`load_subnet_config(path)`（不存在 → `None`，非法 → `ValueError`）/ `validate_subnet_config(snn, cfg)`
+（返回错误列表，不改网）/ `apply_subnet_config(snn, cfg, strict=True)`（返回
+`{applied, errors, skipped, mode, stp_off_edges, warnings}`）/ `dump_subnet_config(snn)` /
+`save_subnet_config(path, cfg)`（原子写）/ `config_to_json(cfg)`。缺省字段：`rest_mode=null`、
+`ahp_u=null`、`allow_out_to=[]`、`stp="reset"`、`mode="live"`；未知字段算错误。
+**注意 `mode` 目前仅记录、不产生行为**（`shadow` 只写进返回值的 `mode` 映射，「只观测不生效」的开关由
+`SNNRegion` 整合时接）——不要以为写 `mode:"shadow"` 就等于读出边静音。
+
+### 5.2 审计命令
+
+```bash
+# 自检（内置小网，verdict 应 PASS；相位项用 --readout 4）
+docker exec nebula-interface sh -c 'cd /app && PYTHONPATH=/app python tools/snn_subnet_audit.py --demo --readout 4'
+
+# 真实网（先只读复制；--neurons 逗号分隔；--readout 可选；--windows 默认 6）
+docker exec nebula-interface sh -c 'cp /app/config_data/snn_network.bin /tmp/prod_copy.bin'
+docker exec nebula-interface sh -c 'cd /app && PYTHONPATH=/app python tools/snn_subnet_audit.py \
+    --net /tmp/prod_copy.bin --neurons 22234,22235 --name clock --readout 208 --synth-readout \
+    --windows 6 --out /tmp/audit.json'
+
+# 常用开关：--runtime view（线上同路径）| objects（默认）  --inputs 16,17  --seed <id>
+#           --scan-ticks 60  --synth-readout-weight 1.5
+# 退出码：verdict=PASS/WARN → 0；FAIL → 1（可用于 CI）
+```
+
+**输出**：终端表格（项 | 状态 | 说明）+ 末尾「建议配置 JSON」；`--out` 写
+`{"net":..., "neurons":[...], "checks":[...], "suggested_config": {...}, "verdict": "PASS|WARN|FAIL"}`。
+
+审计项与判定：
+
+| id | 判定（PASS 条件） | 不满足 |
+| --- | --- | --- |
+| `existence` | 候选 id 都在 `net.neurons` | FAIL（并 SKIP 后续） |
+| `structure` | 强连通环 + 每点有内部出边；列出环序/周期/出边落点 | 非 SCC → FAIL；一般 SCC（非单环）→ WARN |
+| `ahp_survival` | `ahp_u=0` 活过 30+ 拍、轮转保持、间隔恒定=步长 | FAIL；`u>0` 自熄只提示 |
+| `relax` | 全部 `fallback_reset=False` 且 `settle_ticks>0`（首窗允许 0） | FAIL；只跑 1 窗 → WARN |
+| `readout_phase` | 相位签名单值 + 沉降期 0 次放电 + 读出有放电 | 无读出边 → WARN；多相位 → WARN；沉降期放电/不放电 → FAIL |
+| `compat` | 无 WARN | STP 开 / 全局 AHP 抬阈 / 多入边读出 decay 默认 / 非 INPUT 外部入边 → WARN |
+
+**实测**（容器内，2026-12-31）：
+- `--demo --readout 4`：6 项全 PASS，verdict **PASS**（约 12s，其中 import 占 ~7s；峰值 RSS ~847MB）。
+- 真实网 22234/22235（无读出）：`structure/ahp_survival/relax` PASS，`readout_phase` SKIP，
+  `compat` WARN（外部入边 6 条、STP 开、全局 AHP），verdict **WARN**（16–18s，峰值 ~950MB）。
+- 真实网 + `--readout 208 --synth-readout`：`readout_phase` PASS（相位签名 `[[1]]`，STP 因子 1.016，
+  有效权重 1.22 > 1.0），verdict 仍 WARN（compat）。
+
+### 5.3 最小 pytest 骨架（已验证 2 passed）
+
+```python
+# -*- coding: utf-8 -*-
+"""最小回归模板：建网 → set_subnet → 跑 3 窗 → 断言 settle/fallback/相位。"""
+import os
+import sys
+
+import pytest
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(_HERE, ".."))
+sys.path.insert(0, _HERE)
+
+from services.brain.snn import NeuronType  # noqa: E402
+from services.brain.snn_vectorized import SNNVectorized  # noqa: E402
+
+RING = (0, 1, 2)
+SEED, READOUT = 3, 4
+INP, MID, SINK, OUTP = 16, 17, 19, 20
+
+
+def _build():
+    net = SNNVectorized(24)
+    net.enable_hebbian = False
+    net.enable_istdp = False
+    net.enable_structural_plasticity = False
+    net.enable_homeostatic_ratio = False
+    net.early_stop_stable_n = 0
+    net._exploration_rate = 0.0
+    net.rest_mode = "relax"
+    net.rest_eps = 0.01
+    net.rest_leak = 0.8
+    net.rest_quench = 0.2
+    net.max_rest_ticks = 60
+    net.stp_u_dep = 0.0
+    net.stp_u_fac = 0.0
+    net.add_neuron(INP, NeuronType.INPUT)
+    net.add_neuron(MID, NeuronType.EXCITATORY)
+    net.add_neuron(SINK, NeuronType.EXCITATORY, threshold=10.0)   # 只收不放，留残余迫使沉降
+    net.add_neuron(OUTP, NeuronType.OUTPUT)
+    net.connect(INP, MID, weight=2.0, step=1)
+    net.connect(MID, SINK, weight=2.0, step=1)
+    net.connect(MID, OUTP, weight=2.0, step=2)
+    for i in RING:
+        net.add_neuron(i, NeuronType.EXCITATORY)
+    net.add_neuron(SEED, NeuronType.INPUT)
+    net.add_neuron(READOUT, NeuronType.EXCITATORY)
+    net.connect(SEED, 0, weight=1.2, step=1)
+    net.connect(0, 1, weight=1.2, step=1)
+    net.connect(1, 2, weight=1.2, step=1)
+    net.connect(2, 0, weight=1.2, step=1)
+    net.connect(0, READOUT, weight=1.2, step=1)
+    net.set_ahp(0.15, 15)                       # 主网 AHP 0.15（线上默认）
+    net.set_subnet(list(RING), "clock", rest_mode="persist", ahp_u=0.0,
+                   allow_out_to=[READOUT])
+    net.set_subnet([READOUT], "readout", ahp_u=0.0)
+    net._sync_stp_params_to_edges()
+    net.invalidate_cache(rebuild=True)
+    net.reset_stp()
+    return net
+
+
+def _run_window(net, inputs=()):
+    t0 = int(net.time)
+    rec = []
+    net.post_step_hook = lambda t: rec.append((int(t), [n.id for n in net.neurons if n.is_firing]))
+    net.step_with_learning(list(inputs), 2.0)
+    fires = {t: ids for t, ids in rec}
+    return {"t0": t0, "t1": int(net.time), "fires": fires, "rest": dict(net._last_rest_info)}
+
+
+def test_clock_subnet_relax_and_phase():
+    net = _build()
+    wins = [_run_window(net, [INP, SEED])] + [_run_window(net, [INP]) for _ in range(2)]
+    # 1) 静息契约：每窗 relax 沉降、无兜底强清；窗 2 起真的沉降了
+    for k, w in enumerate(wins):
+        assert w["rest"]["fallback_reset"] is False
+        if k > 0:
+            assert w["rest"]["settle_ticks"] > 0
+    # 2) 时钟逐拍轮转、周期 3
+    ev = [(t, nid) for w in wins for t in sorted(w["fires"]) for nid in w["fires"][t] if nid in RING]
+    assert len(ev) >= 20
+    assert all(b[0] - a[0] == 1 and b[1] == (a[1] + 1) % 3 for a, b in zip(ev, ev[1:]))
+    # 3) 读出只在「环 0 上一拍放电」的 tick 放电，且沉降期不放电
+    ro = [t for w in wins for t in sorted(w["fires"]) if READOUT in w["fires"][t]]
+    r0 = {t for t, nid in ev if nid == 0}
+    assert ro and all((t - 1) in r0 for t in ro)
+    for w in wins:
+        settle = range(w["t0"] + 1, w["t0"] + 1 + int(w["rest"]["settle_ticks"]))
+        assert not [t for t in settle if READOUT in w["fires"].get(t, ())]
+
+
+def test_persist_out_edge_requires_allow():
+    net = _build()
+    # 以「不带 allow_out_to」重划时钟子网 → 0→READOUT 越权 → ValueError，且原子（白名单不变）
+    with pytest.raises(ValueError):
+        net.set_subnet(list(RING), "clock", rest_mode="persist", ahp_u=0.0)
+    assert net.subnet_out_allow == {"clock": frozenset({READOUT})}
+    assert net._persist_ids() == frozenset(RING)
+```
+
+运行（容器内）：`cd /app && PYTHONPATH=/app python -m pytest -q services/brain/test_snn_*.py`
+（现有覆盖：`test_snn_clock_readout.py`、`test_snn_subnet_rest.py`、`test_snn_subnet_persist.py`、
+`test_snn_rest_ahp.py`、`test_snn_rest_quench.py`、`test_snn_vectorized.py`）。
+
+---
+
+## 6. 一页速查
+
+| 阶段 | 做什么 | 命令 / 判定 |
+| --- | --- | --- |
+| S0 | 找 SCC、量周期、AHP 存活、出边清单 | `analyze_graph(data)`；审计 `--neurons <候选>` → `structure` + `ahp_survival` PASS |
+| S1 | 写配置（persist / ahp_u=0 / allow_out_to / stp / mode=shadow） | `validate_subnet_config(net,cfg)==[]`；`apply_subnet_config(strict=True)`；`allow_out_to` ⊇ 全部 P→外 |
+| S2 | 影子：观测不扰动 | 审计 `--readout <落点> --windows 6` → `relax` + `readout_phase` PASS；决策逐位一致 |
+| S3 | 上线：`mode=live` + 消费者 | 读出余量 / `stp:"off"`；灰度；回滚=删配置或回 `shadow` |
+| S4 | 固化：落盘 + 回归 + 看板 + 文档 | `pytest -q services/brain/test_snn_*.py` 全绿 |
+
+**三条铁律**：① 时钟/读出子网 `ahp_u=0`（否则自熄/被抬阈）；② 读出边留权重余量或 `stp:"off"`（STP 窗内累积）；
+③ 一律先 `mode:"shadow"` 观测 N 窗，决策逐位一致再 `live`。
+
+**必背数字**：`rest_leak=0.8 / rest_quench=0.2 / max_rest_ticks=60 / rest_eps=0.01`；每窗 10 tick；
+默认 STP 单窗第 3 次传播因子 ≈0.71；相位解码读出 `decay≈0.2 / refractory=0`；
+22234↔22235 周期 10 拍（事件间隔 5 拍）。
+
+---
+
+## 7. 限制与边界（工具的诚实声明）
+
+- **只读**：审计工具只在**内存副本**上建子网/裁边/补边，绝不写存档；真实网请先 `cp` 到 `/tmp`。
+- **耗时/内存**：真实网（45138 神经元 / 202668 边）单次审计 16–18s、峰值 RSS ~950MB（其中 import 占 ~7s、
+  读 bin 占 ~8–12s、AHP 扫描 ~3.5s、6 窗 ~0.7s）。`--demo` 约 12s（几乎全是 import）。
+- **加载**：`.bin` 走 `netbin.read_bin(verify=True)`，`.json` 走 `json.load`；**不调用** `load_snn`
+  （它按 `BRAIN_SNN_BIN` 双读，会把 `.bin` 路径拼成 `.bin.bin`）。E4 抑制钳制 / R2 组合门（env 开关）
+  **不应用**，审计只看子网机制本身。
+- **运行路径**：`--runtime objects`（默认）或 `view`；线上为 `view`，两者在本次实测中结论一致。
+  但 `stp:"off"` 的**按边关闭只在 objects 路径生效**；`view` 运行时用 `EdgeView` 表级全局 STP，
+  见 §4 坑 1——要"线上无 STP 抑制"需改 `snn.stp_u_dep/stp_u_fac`（全局，影响所有边），或等
+  `snn_region` 侧支持。
+- **真实网候选**：22234/22235 是 2 节点 SCC（step=5），审计不假设环长=3；没有出边时 `allow_out_to=[]`，
+  读出项需先补边（`--synth-readout` 仅试算）。
+- **不做**：不验证"时钟相位对主网决策的因果效应"（那属于 `snn_clock_phase_experiment.py` 的 Q1/Q2/Q3
+  与 `shadow-observe` 的观测）；不改线上服务；不 restart/stop 容器。

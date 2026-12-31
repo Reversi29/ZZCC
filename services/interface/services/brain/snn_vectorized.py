@@ -566,7 +566,10 @@ class SNNVectorized(SNN):
         # 沉降期静音时钟读出边（2026-12-31）：一次 numpy 掩码丢弃「源在 P 且目标
         # 不在 P」的到达事件（_suppress_clock_out 仅 settle_to_rest 期间为真，
         # 其余时刻不进此分支 → 零变化）。时钟照常放电，读出边在沉降期不传递。
-        if getattr(self, "_suppress_clock_out", False) and _asrc:
+        # 影子观测（shadow_mode，2026-12-31）：同一掩码**全时刻**生效（不只沉降
+        # 期），丢弃处逐条记账（与基类 step() 同口径）。默认关 → 零变化。
+        _shadow = bool(getattr(self, "shadow_mode", False))
+        if (getattr(self, "_suppress_clock_out", False) or _shadow) and _asrc:
             _P_sup = self._persist_ids()
             if _P_sup:
                 _p_arr = np.fromiter(_P_sup, dtype=np.int64, count=len(_P_sup))
@@ -574,6 +577,10 @@ class SNNVectorized(SNN):
                 _t_arr = np.asarray(_atgt, dtype=np.int64)
                 _drop = np.isin(_s_arr, _p_arr) & ~np.isin(_t_arr, _p_arr)
                 if bool(_drop.any()):
+                    if _shadow:
+                        for _ds, _dt in zip(_s_arr[_drop].tolist(),
+                                            _t_arr[_drop].tolist()):
+                            self._shadow_on_drop(int(_ds), int(_dt), t)
                     _keep = ~_drop
                     _asrc = _s_arr[_keep].tolist()
                     _atgt = _t_arr[_keep].tolist()
@@ -614,6 +621,11 @@ class SNNVectorized(SNN):
         fired_mask = (eff >= self._thr + self._adp) & (self._ref <= t) & (eff > 0)
         fired_idx = np.nonzero(fired_mask)[0]
         fired_this_step = set(int(x) for x in fired_idx)
+        # 影子观测（2026-12-31）：记录 P 放电 tick（与基类 step() 同口径）
+        if _shadow:
+            _P_sh = self._persist_ids()
+            if _P_sh:
+                self._shadow_on_fires(t, fired_this_step, _P_sh)
 
         # 3. 放电写回（稀疏）
         for nid in fired_this_step:

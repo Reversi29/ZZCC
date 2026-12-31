@@ -59,6 +59,20 @@ def _capture_trajectory_enabled() -> bool:
         return False
 
 
+def _shadow_mode_int(vals):
+    """整数列表的众数（并列取较小值）；空列表 → None。
+
+    影子观测用：时钟周期 = 同一 persist 神经元相邻放电 tick 差的众数；
+    节拍 = P 放电 tick 并集相邻差的众数（逐拍轮转时恒为 1）。
+    """
+    if not vals:
+        return None
+    cnt = {}
+    for v in vals:
+        cnt[v] = cnt.get(v, 0) + 1
+    return max(sorted(cnt), key=lambda k: cnt[k])
+
+
 # ─── 神经元类型 ───────────────────────────────────────────────
 class NeuronType(Enum):
     INPUT = "input"        # 输入端:被动接收外部信号
@@ -412,7 +426,13 @@ class SNN:
     # 现在随 to_dict/from_dict 落盘，冷启动即可拿到真实雪崩样本。
     SUSTAINED_LOG_CAP = 50000          # 内存上限(事件数)；超限一次删旧 SUSTAINED_LOG_TRIM 条
     SUSTAINED_LOG_TRIM = 10000         # 超限时一次删除的旧事件数
-    SUSTAINED_LOG_PERSIST_MAX = 20000  # 落盘上限(只保留最近 N 条)
+    SUSTAINED_LOG_PERSIST_MAX = 20000  # 落盘上限（只保留最近 N 条）
+    # ── 子网影子观测模式的规模（2026-12-31）──
+    # 影子模式：persist 子网（P）→ 非 P 的读出边**全时刻**静音，子网照常运转；
+    # 被丢弃的到达事件按来源子网记账（「如果放行会怎样」的读数）。
+    # readout_ticks 保留最近 N 个到达 tick；windows 每子网保留最近 N 窗。
+    SHADOW_TICKS_KEEP = 256
+    SHADOW_WINDOWS_KEEP = 64
     # 决策槽（与 snn_region.SNNRegion._OUTPUT_NEURONS 同一组）。
     # 早停稳定判据只在这 6 个槽里选 top——若允许从全窗口放电集里选，top 会
     # 在决策槽与 body/output 区的几千个中间神经元之间乱跳，连续同 top 最长
@@ -725,12 +745,17 @@ class SNN:
 
         # 沉降期静音时钟读出边：丢弃「源在 P 且目标不在 P」的在途事件
         # （_suppress_clock_out 仅在 settle_to_rest 期间为真；其余时刻为 None → 零变化）
+        # 影子观测模式（shadow_mode=True，2026-12-31）：同一掩码**全时刻**生效
+        # （不只沉降期），并在丢弃处记账（_shadow_on_drop）。默认关 → 零变化。
+        _shadow = bool(getattr(self, "shadow_mode", False))
         _P_sup = None
-        if getattr(self, "_suppress_clock_out", False):
+        if getattr(self, "_suppress_clock_out", False) or _shadow:
             _P_sup = self._persist_ids() or None
 
         for _, src, tgt, weight in arrived:
             if _P_sup is not None and src in _P_sup and tgt not in _P_sup:
+                if _shadow:
+                    self._shadow_on_drop(src, tgt, t)
                 continue
             src_neuron = self.neurons[src]
             tgt_neuron = self.neurons[tgt]
@@ -754,6 +779,10 @@ class SNN:
             inh = self._inhibitory_inputs.get(n.id, 0.0)
             if n.update_firing(t, inhibitory_input=inh):
                 fired_this_step.add(n.id)
+        # 影子观测（2026-12-31）：记录 P 神经元放电 tick（时钟周期 / 相位基准）。
+        # 影子关 → 不进入（零开销、零状态变化）。
+        if _shadow and _P_sup:
+            self._shadow_on_fires(t, fired_this_step, _P_sup)
 
         # 3. 传播新激活信号
         # 连续调制:传播量 = gain × conn.weight
@@ -1947,6 +1976,17 @@ class SNN:
         # 沉降期丢弃「源在 P 且目标不在 P」的在途事件（仅 settle_to_rest 期间为真）
         self._suppress_clock_out: bool = False
         self._persist_ids_cache: Optional[frozenset] = None
+        # ── 子网影子观测模式（2026-12-31）──
+        # env BRAIN_SNN_SUBNET_SHADOW=1 开启：persist 子网（P）→ 非 P 的读出边在
+        # **所有时刻**静音（不只沉降期）——子网照常运转、主网不受影响；被丢弃的
+        # 到达事件按来源子网记账（「如果放行会怎样」的读数）。默认 "0"=关 →
+        # 全路径零行为变化。运行期观测开关，不落盘（to_dict 不写 shadow 键）。
+        self.shadow_mode: bool = str(
+            _os.environ.get("BRAIN_SNN_SUBNET_SHADOW", "0") or "0"
+        ).strip().lower() in ("1", "true", "yes", "on")
+        self._shadow_stats: Dict[str, dict] = {}        # 子网名 → 累计统计
+        self._shadow_window_cur: Optional[dict] = None  # 当前推理窗累加器
+        self._shadow_last_fire: Dict[int, int] = {}     # P 神经元 → 最近放电 tick
         # persist_hidden：active 读出（get_active_neurons）是否隐藏 persist 子网。
         # env BRAIN_SNN_PERSIST_HIDDEN，默认 "0"=关闭（零行为变化）。运行期显示开关，
         # 不落盘；只影响 get_active_neurons，其他读出路径不动。
@@ -2266,6 +2306,269 @@ class SNN:
                 "ahp_u": self.subnet_ahp.get(name),
                 "allow_out_to": sorted(int(x) for x in self.subnet_out_allow.get(name, ())),
                 "persist_neurons": len(self._persist_ids())}
+
+    # ── 子网影子观测模式（2026-12-31）──────────────────────────
+    # 语义：shadow_mode=True 时，persist 子网（P）→ 非 P 的**所有**在途到达事件
+    # 在到达阶段被丢弃（不只沉降期）——子网照常运转、读出边全程静音，主网不受
+    # 任何影响。被丢弃的事件按「来源子网」记账，回答「如果放行会怎样」：
+    #   events_dropped  累计被丢弃的到达事件数
+    #   readout_ticks   被丢弃事件的到达 tick（保留最近 SHADOW_TICKS_KEEP 个）
+    #   by_target       落点神经元 → 丢弃事件数
+    #   phase_hist      相位分布：相位 = 滞后 mod clock_period（clock_period 为
+    #                   None 时存原始滞后 0..12，其余归 "other"）。滞后 = 事件到达
+    #                   tick − 该事件源神经元（P）最近一次放电 tick（= 该读出边的
+    #                   传播步长；对逐拍轮转的时钟环而言，全局「最近一次 P 放电」
+    #                   恒等于到达 tick−1，相位会退化成全 1，没有信息量）。
+    #   phase_by_target / phase_by_edge  同上的按落点 / 按边细分
+    #   windows         每推理窗（step_with_learning 一次 = 一窗，含窗前的沉降拍）：
+    #                   {t0,t1,settle_ticks,fallback_reset,clock_fires,clock_period,
+    #                    clock_cadence,rotating,readout_events,phase_hist,...}
+    #   readout_fires   读出落点（allow_out_to）实际放电次数（影子下应恒 0）
+    # 影子关时全部记账点短路 → 零行为变化；统计不落盘（运行期观测）。
+
+    def set_shadow_mode(self, on: bool) -> bool:
+        """开/关子网影子观测模式，返回新值。
+
+        开启时用持久雪崩日志回溯「最近一次 P 放电 tick」作为滞后基准；
+        关闭时把未结算的窗口先汇总（不丢已发生的观测），并保留已有统计。
+        """
+        new = bool(on)
+        prev = bool(getattr(self, "shadow_mode", False))
+        self.shadow_mode = new
+        if new and not prev:
+            # 滞后基准：从持久雪崩日志回溯「各 P 神经元最近一次放电 tick」
+            P = self._persist_ids()
+            if P:
+                _lf = self._shadow_last_fire
+                _need = set(P)
+                for _tt, _nid in reversed(getattr(self, "_sustained_fire_log", ()) or ()):
+                    if _nid in _need:
+                        _lf[int(_nid)] = int(_tt)
+                        _need.discard(_nid)
+                        if not _need:
+                            break
+            self._shadow_window_cur = None
+        elif (not new) and prev:
+            self._shadow_roll_window()          # 结算当前窗口（若有）
+        return new
+
+    def reset_shadow_stats(self) -> None:
+        """清空影子统计（不改变 shadow_mode）。"""
+        self._shadow_stats = {}
+        self._shadow_window_cur = None
+
+    def shadow_stats(self) -> dict:
+        """影子观测读数（深拷贝；调用方改动不影响内部状态）。"""
+        out = {"enabled": bool(getattr(self, "shadow_mode", False)),
+               "events_dropped": 0, "subnets": {}}
+        for name, st in (getattr(self, "_shadow_stats", None) or {}).items():
+            out["events_dropped"] += int(st.get("events_dropped", 0))
+            wins = []
+            for w in st.get("windows", ()):
+                wins.append(dict(
+                    w,
+                    phase_hist=dict(w.get("phase_hist", {})),
+                    phase_by_target={k: dict(v) for k, v in (w.get("phase_by_target") or {}).items()},
+                    phase_by_edge={k: dict(v) for k, v in (w.get("phase_by_edge") or {}).items()},
+                    targets=dict(w.get("targets", {})),
+                ))
+            out["subnets"][name] = {
+                "events_dropped": int(st.get("events_dropped", 0)),
+                "readout_ticks": list(st.get("readout_ticks", ())),
+                "by_target": dict(st.get("by_target", {})),
+                "phase_hist": dict(st.get("phase_hist", {})),
+                "readout_fires": int(st.get("readout_fires", 0)),
+                "clock_period": st.get("clock_period"),
+                "clock_cadence": st.get("clock_cadence"),
+                "rotating": st.get("rotating"),
+                "windows_total": int(st.get("windows_total", 0)),
+                "readout_events_total": int(st.get("readout_events_total", 0)),
+                "fallback_windows": int(st.get("fallback_windows", 0)),
+                "period_ok_windows": int(st.get("period_ok_windows", 0)),
+                "windows": wins,
+            }
+        return out
+
+    def _shadow_subnet_name(self, src: int) -> str:
+        """事件源所属的 persist 子网名（取 neurons[src].subnet，空/非 persist → 兜底）。"""
+        name = getattr(self.neurons[src], "subnet", "") or ""
+        rest_map = getattr(self, "subnet_rest", None) or {}
+        if rest_map.get(name) != "persist":
+            name = next((k for k, v in rest_map.items() if v == "persist"), "(persist)")
+        return name
+
+    def _shadow_new_subnet_stats(self) -> dict:
+        return {"events_dropped": 0, "readout_ticks": [], "by_target": {},
+                "windows": [], "windows_total": 0, "phase_hist": {},
+                "readout_fires": 0, "clock_period": None,
+                "clock_cadence": None, "rotating": None,
+                # 累计计数（windows 列表只留最近 N 窗，这些不截断）
+                "readout_events_total": 0, "fallback_windows": 0,
+                "period_ok_windows": 0}
+
+    def _shadow_begin_window(self) -> None:
+        """step_with_learning 开头（_prepare_rest 之前）：影子开 → 建本窗累加器。
+
+        放在 _prepare_rest 之前是为了把「窗前的沉降拍」也计入本窗；影子关或
+        无 persist 子网 → 不建（零记录、零开销、零行为变化）。
+        """
+        self._shadow_window_cur = None
+        if not getattr(self, "shadow_mode", False):
+            return
+        if not self._persist_ids():
+            return
+        self._shadow_window_cur = {
+            "t0": int(self.time), "t1": None,
+            "settle_ticks": 0, "fallback_reset": False,
+            "clock_fires": 0, "p_ticks": [], "p_fires_by_nid": {},
+            "by_subnet": {},
+        }
+
+    def _shadow_note_rest(self) -> None:
+        """_prepare_rest 之后：把本窗的 settle_ticks / fallback_reset 记入累加器。"""
+        cur = getattr(self, "_shadow_window_cur", None)
+        if cur is None:
+            return
+        info = getattr(self, "_last_rest_info", None) or {}
+        try:
+            cur["settle_ticks"] = int(info.get("settle_ticks", 0) or 0)
+        except (TypeError, ValueError):
+            cur["settle_ticks"] = 0
+        cur["fallback_reset"] = bool(info.get("fallback_reset", False))
+
+    def _shadow_on_drop(self, src: int, tgt: int, t: int) -> None:
+        """影子开时：一条「源在 P、靶不在 P」的到达事件被丢弃 → 记账。"""
+        try:
+            name = self._shadow_subnet_name(int(src))
+            st = self._shadow_stats.get(name)
+            if st is None:
+                st = self._shadow_new_subnet_stats()
+                self._shadow_stats[name] = st
+            st["events_dropped"] = int(st.get("events_dropped", 0)) + 1
+            ticks = st["readout_ticks"]
+            ticks.append(int(t))
+            if len(ticks) > self.SHADOW_TICKS_KEEP * 2:
+                del ticks[:-self.SHADOW_TICKS_KEEP]
+            key = str(int(tgt))
+            bt = st["by_target"]
+            bt[key] = int(bt.get(key, 0)) + 1
+            cur = self._shadow_window_cur
+            if cur is not None:
+                sub = cur["by_subnet"].get(name)
+                if sub is None:
+                    sub = {"readout_events": 0, "targets": {}, "lags": []}
+                    cur["by_subnet"][name] = sub
+                sub["readout_events"] = int(sub["readout_events"]) + 1
+                sub["targets"][key] = int(sub["targets"].get(key, 0)) + 1
+                _lf = self._shadow_last_fire.get(int(src))
+                sub["lags"].append(
+                    (key, int(src), -1 if _lf is None else int(t) - int(_lf)))
+        except Exception:
+            pass
+
+    def _shadow_on_fires(self, t: int, fired_this_step, P) -> None:
+        """影子开时：记录本拍 P 神经元的放电（周期/相位基准）+ 读出落点放电守卫。"""
+        if not fired_this_step:
+            return
+        _lf = self._shadow_last_fire
+        p_fired = [nid for nid in fired_this_step if nid in P]
+        if not p_fired:
+            return
+        for nid in p_fired:
+            _lf[int(nid)] = int(t)
+        cur = self._shadow_window_cur
+        if cur is not None:
+            cur["clock_fires"] = int(cur["clock_fires"]) + len(p_fired)
+            cur["p_ticks"].append(int(t))
+            by_nid = cur["p_fires_by_nid"]
+            for nid in p_fired:
+                by_nid.setdefault(int(nid), []).append(int(t))
+        # 读出落点（allow_out_to，非 P）实际放电次数：影子下应恒 0（静音守卫）
+        allow = getattr(self, "subnet_out_allow", None) or {}
+        if allow:
+            for name, tgts in allow.items():
+                if not tgts:
+                    continue
+                hit = 0
+                for nid in fired_this_step:
+                    if nid in tgts and nid not in P:
+                        hit += 1
+                if hit:
+                    st = self._shadow_stats.get(name)
+                    if st is not None:
+                        st["readout_fires"] = int(st.get("readout_fires", 0)) + hit
+
+    def _shadow_roll_window(self) -> None:
+        """step_with_learning 末尾：把本窗累加器汇总进各 persist 子网的统计。"""
+        cur = self._shadow_window_cur
+        self._shadow_window_cur = None
+        if not cur:
+            return
+        try:
+            ticks = cur.get("p_ticks") or []
+            by_nid = cur.get("p_fires_by_nid") or {}
+            diffs = []
+            for ts in by_nid.values():
+                for a, b in zip(ts, ts[1:]):
+                    diffs.append(int(b) - int(a))
+            period = _shadow_mode_int(diffs)
+            cad = [int(b) - int(a) for a, b in zip(ticks, ticks[1:])]
+            cadence = _shadow_mode_int(cad)
+            rotating = bool(cad) and all(d == 1 for d in cad)
+            names = list((cur.get("by_subnet") or {}).keys())
+            for k, v in (getattr(self, "subnet_rest", None) or {}).items():
+                if v == "persist" and k not in names:
+                    names.append(k)
+            for name in names:
+                st = self._shadow_stats.get(name)
+                sub = (cur.get("by_subnet") or {}).get(name) or {}
+                if st is None:
+                    if not sub:
+                        continue
+                    st = self._shadow_new_subnet_stats()
+                    self._shadow_stats[name] = st
+                ph, pbt, pbe = {}, {}, {}
+                for key, src, lag in sub.get("lags", ()):
+                    if period and lag >= 0:
+                        pk = str(int(lag) % int(period))
+                    elif 0 <= lag <= 12:
+                        pk = str(int(lag))
+                    else:
+                        pk = "other"
+                    ph[pk] = ph.get(pk, 0) + 1
+                    d = pbt.setdefault(key, {})
+                    d[pk] = d.get(pk, 0) + 1
+                    e = pbe.setdefault("%d->%s" % (src, key), {})
+                    e[pk] = e.get(pk, 0) + 1
+                rec = {"t0": int(cur.get("t0", 0)), "t1": int(self.time),
+                       "settle_ticks": int(cur.get("settle_ticks", 0)),
+                       "fallback_reset": bool(cur.get("fallback_reset", False)),
+                       "clock_fires": int(cur.get("clock_fires", 0)),
+                       "clock_period": period, "clock_cadence": cadence,
+                       "rotating": rotating,
+                       "readout_events": int(sub.get("readout_events", 0)),
+                       "phase_hist": ph, "phase_by_target": pbt,
+                       "phase_by_edge": pbe,
+                       "targets": dict(sub.get("targets", {}))}
+                wins = st["windows"]
+                wins.append(rec)
+                if len(wins) > self.SHADOW_WINDOWS_KEEP:
+                    del wins[:-self.SHADOW_WINDOWS_KEEP]
+                st["windows_total"] = int(st.get("windows_total", 0)) + 1
+                st["readout_events_total"] = int(
+                    st.get("readout_events_total", 0)) + int(rec["readout_events"])
+                if rec["fallback_reset"]:
+                    st["fallback_windows"] = int(st.get("fallback_windows", 0)) + 1
+                if rec["clock_period"] is not None and rotating:
+                    st["period_ok_windows"] = int(st.get("period_ok_windows", 0)) + 1
+                st["clock_period"] = period
+                st["clock_cadence"] = cadence
+                st["rotating"] = rotating
+                cph = st["phase_hist"]
+                for k, v in ph.items():
+                    cph[k] = int(cph.get(k, 0)) + int(v)
+        except Exception:
+            pass
 
     def _clear_fire_history(self, keep: frozenset = frozenset()) -> None:
         """清放电历史；keep 非空时保留这些键（persist 子网）。"""
@@ -2953,7 +3256,11 @@ class SNN:
         """
         # 重置推理状态（保留学习历史）
         # 2026-12-31：按 rest_mode —— reset=强制清（现状）；relax/persist=零输入沉降到静默
+        # 影子观测（2026-12-31）：影子开 → 开窗前建本窗累加器（把沉降拍也计入本窗）；
+        # 影子关 / 无 persist 子网 → 仅清空，零记录、零行为变化。
+        self._shadow_begin_window()
         self._prepare_rest()
+        self._shadow_note_rest()
 
         # 注入输入：档位槽与连续通道分离
         # - 档位槽：统一 strength，gain 保持 1.0（不扰动 AND 门阈值算术）
@@ -3184,6 +3491,8 @@ class SNN:
         # 与 `_last_activity_trace` 同模式（实例属性 + 空值兜底），零破坏。
         # 未开启采集时置 None，消费方据此判断「没采集」而不是「轨迹全零」。
         self._last_slot_trajectory = _slot_traj if _capture_traj else None
+        # ── 影子观测：结算本窗（影子关 / 无累加器 → 空操作）──
+        self._shadow_roll_window()
         return outputs, boundary_detected, window_fires, activity_trace
 
     def _micro_learn(

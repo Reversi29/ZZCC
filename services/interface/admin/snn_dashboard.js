@@ -344,6 +344,23 @@ function drawSnn(container, status, graph, decisions) {
       </div>
     </div>
 
+    <!-- 子网影子观测面板（2026-12-31）：persist 子网（时钟）照常运转、读出边
+         全程静音时「如果放行会怎样」的读数。数据来自 /brain/snn/status 的
+         subnet_shadow 段（enabled + 各子网 events_dropped / clock_period /
+         phase_hist / 最近 8 窗）与 stats 的 shadow_* 累计计数；字段缺失一律容错。 -->
+    <div class="panel">
+      <div class="panel-title">
+        <span>子网影子（读出边全程静音 · 如果放行会怎样）</span>
+        <div style="display:flex;align-items:center;gap:10px">
+          <span id="shadow-tag" class="tag tag-yellow">加载中</span>
+          <button class="btn btn-sm" onclick="refreshShadowPanel()">刷新</button>
+        </div>
+      </div>
+      <div class="panel-body" id="shadow-panel-body" style="min-height:auto">
+        <div class="loading">影子状态加载中...</div>
+      </div>
+    </div>
+
     <!-- SNN 拓扑可视化 -->
     <div class="panel">
       <div class="panel-title">
@@ -465,6 +482,9 @@ function drawSnn(container, status, graph, decisions) {
 
   // 静息 / 节律面板（status.rest + stats.rest_*）：直接用首屏 status 渲染
   renderRestPanel(status);
+
+  // 子网影子面板（status.subnet_shadow + stats.shadow_*）：直接用首屏 status 渲染
+  renderShadowPanel(status);
 
   // 填充 readiness 分量（drawSnn 里未展示的 5 个分量）
   fillReadinessComponents(status);
@@ -2404,6 +2424,179 @@ async function refreshRestPanel() {
     renderRestPanel(d);
   } catch (e) {
     body.innerHTML = `<div class="error-box">静息状态加载失败：${e.message}</div>`;
+  }
+}
+
+// ── 子网影子面板（persist 子网读出边全程静音，2026-12-31）──
+// status.subnet_shadow = {enabled, subnets:{name:{events_dropped, readout_fires,
+//   clock_period, clock_cadence, rotating, windows_total, fallback_windows,
+//   period_ok_windows, phase_hist, by_target, readout_ticks, windows:[最近 8 窗]}}}
+// stats.shadow_* = _record_shadow_stats 的累计（丢弃事件/读出事件/窗数/兜底窗/周期稳定窗）
+// 字段都可能缺失（旧后端 / 影子未启用），一律用 ?. / 默认值容错。
+
+function _shadowNum(v) {
+  const n = Number(v);
+  return isFinite(n) ? n : 0;
+}
+
+function _shadowPhaseText(hist) {
+  const h = hist || {};
+  const keys = Object.keys(h).sort((a, b) => {
+    const na = parseInt(a, 10), nb = parseInt(b, 10);
+    if (isNaN(na) && isNaN(nb)) return a < b ? -1 : 1;
+    if (isNaN(na)) return 1;
+    if (isNaN(nb)) return -1;
+    return na - nb;
+  });
+  if (!keys.length) return '—';
+  return keys.map(k => `${k === 'other' ? '其他' : k}:${_shadowNum(h[k])}`).join(' · ');
+}
+
+function _shadowPhaseBars(hist) {
+  const h = hist || {};
+  const keys = Object.keys(h).sort((a, b) => {
+    const na = parseInt(a, 10), nb = parseInt(b, 10);
+    if (isNaN(na) && isNaN(nb)) return a < b ? -1 : 1;
+    if (isNaN(na)) return 1;
+    if (isNaN(nb)) return -1;
+    return na - nb;
+  });
+  const total = keys.reduce((s, k) => s + _shadowNum(h[k]), 0);
+  if (!total) return '<div class="card-sub">（暂无被丢弃事件）</div>';
+  return keys.map(k => {
+    const v = _shadowNum(h[k]);
+    const pct = total > 0 ? (v * 100 / total) : 0;
+    const label = (k === 'other') ? '其他' : ('相位 ' + k);
+    return `<div style="display:flex;align-items:center;gap:6px;margin:2px 0;font-size:12px">
+      <span style="width:52px;color:var(--text-dim)">${label}</span>
+      <div style="flex:1;background:rgba(139,148,158,0.15);height:8px;border-radius:4px">
+        <div style="width:${pct.toFixed(1)}%;height:100%;background:var(--accent);border-radius:4px"></div>
+      </div>
+      <span style="width:64px;text-align:right">${v} · ${pct.toFixed(0)}%</span>
+    </div>`;
+  }).join('');
+}
+
+function _shadowBoolText(v) {
+  if (v === true) return '是';
+  if (v === false) return '否';
+  return '—';
+}
+
+function renderShadowPanel(status) {
+  const body = document.getElementById('shadow-panel-body');
+  const tag = document.getElementById('shadow-tag');
+  if (!body) return;
+  const ss = (status && status.subnet_shadow) || {};
+  const st = (status && status.stats) || {};
+  const enabled = !!ss.enabled;
+  const subnets = ss.subnets || {};
+  const names = Object.keys(subnets);
+  const dropped = Number(st.shadow_events_dropped || 0);
+  const readoutEv = Number(st.shadow_readout_events || 0);
+  const readoutFires = Number(st.shadow_readout_fires || 0);
+  const winCnt = Number(st.shadow_windows || 0);
+  const fbCnt = Number(st.shadow_fallback_windows || 0);
+  const okCnt = Number(st.shadow_clock_period_ok_windows || 0);
+
+  if (!enabled && !names.length) {
+    if (tag) {
+      tag.className = 'tag';
+      tag.style.background = 'rgba(139,148,158,0.15)';
+      tag.style.color = '#8b949e';
+      tag.textContent = '影子未启用';
+    }
+    body.innerHTML = `<div class="card-sub" style="color:var(--text-dim)">
+      影子模式未启用（env <code>BRAIN_SNN_SUBNET_SHADOW=0</code>）。开启后：persist 子网（时钟）照常运转、
+      读出边全程静音，此处显示「如果放行会怎样」的读数——被丢弃的读出事件数、时钟周期稳定性、相位分布、最近 8 窗。
+    </div>`;
+    return;
+  }
+  if (tag) {
+    tag.className = enabled ? 'tag tag-green' : 'tag tag-yellow';
+    tag.style.background = '';
+    tag.style.color = '';
+    tag.textContent = enabled ? '影子开启' : '影子已关（保留统计）';
+  }
+
+  const subnetHtml = names.map(name => {
+    const sub = subnets[name] || {};
+    const period = sub.clock_period;
+    const cadence = sub.clock_cadence;
+    const rotating = sub.rotating;
+    const subDropped = Number(sub.events_dropped || 0);
+    const subFires = Number(sub.readout_fires || 0);
+    const wTotal = Number(sub.windows_total || 0);
+    const wFb = Number(sub.fallback_windows || 0);
+    const wOk = Number(sub.period_ok_windows || 0);
+    const byTgt = sub.by_target || {};
+    const byTgtTxt = Object.keys(byTgt).map(k => `→${k}: ${_shadowNum(byTgt[k])}`).join(' · ') || '—';
+    const wins = (sub.windows || []).slice(-8);
+    const rows = wins.map(w => `<tr>
+        <td style="white-space:nowrap">${w.t0 ?? '—'}→${w.t1 ?? '—'}</td>
+        <td class="${w.fallback_reset ? 'red' : ''}">${w.settle_ticks ?? '—'}${w.fallback_reset ? ' (兜底)' : ''}</td>
+        <td>${w.clock_fires ?? '—'}</td>
+        <td>${w.clock_period ?? '—'}</td>
+        <td>${w.readout_events ?? '—'}</td>
+        <td>${_shadowPhaseText(w.phase_hist)}</td>
+      </tr>`).join('');
+    return `
+      <div class="card-sub" style="margin:10px 0 4px;color:var(--text)">子网 <b>${name}</b>（persist · 时钟）</div>
+      <div class="grid" style="margin-bottom:8px">
+        <div class="card">
+          <div class="card-label">时钟周期稳定性</div>
+          <div class="card-value sm ${rotating === true ? 'green' : (rotating === false ? 'yellow' : '')}">周期 ${period ?? '—'}</div>
+          <div class="card-sub">节拍 ${cadence ?? '—'} · 逐拍轮转 ${_shadowBoolText(rotating)} · 最近 ${wTotal} 窗（兜底 ${wFb} · 周期稳定 ${wOk}）</div>
+        </div>
+        <div class="card">
+          <div class="card-label">被丢弃的读出事件</div>
+          <div class="card-value sm">${subDropped}</div>
+          <div class="card-sub">落点：${byTgtTxt} · 读出神经元实际放电 ${subFires}（影子下应恒 0）</div>
+        </div>
+        <div class="card">
+          <div class="card-label">相位分布（滞后 mod 周期）</div>
+          <div style="margin-top:4px">${_shadowPhaseBars(sub.phase_hist)}</div>
+        </div>
+      </div>
+      <table>
+        <thead><tr><th>窗（t0→t1）</th><th>沉降 tick</th><th>时钟放电</th><th>周期</th><th>读出事件</th><th>相位</th></tr></thead>
+        <tbody>${rows || '<tr><td colspan="6">暂无窗口记录</td></tr>'}</tbody>
+      </table>`;
+  }).join('');
+
+  body.innerHTML = `
+    <div class="grid" style="margin-bottom:8px">
+      <div class="card">
+        <div class="card-label">影子开关</div>
+        <div class="card-value sm ${enabled ? 'green' : ''}">${enabled ? '开' : '关'}</div>
+        <div class="card-sub">env BRAIN_SNN_SUBNET_SHADOW · 关时全路径零行为变化</div>
+      </div>
+      <div class="card">
+        <div class="card-label">丢弃事件总数</div>
+        <div class="card-value sm">${dropped}</div>
+        <div class="card-sub">窗内读出事件 ${readoutEv} · 读出神经元实际放电 ${readoutFires}</div>
+      </div>
+      <div class="card">
+        <div class="card-label">影子观测窗</div>
+        <div class="card-value sm">${winCnt}</div>
+        <div class="card-sub">兜底强清窗 ${fbCnt} · 时钟周期稳定窗 ${okCnt}</div>
+      </div>
+    </div>
+    ${subnetHtml || '<div class="card-sub">影子已开启，但暂无 persist 子网（无子网或尚无窗口记录）。</div>'}
+    <div class="card-sub">影子模式：persist 子网（时钟）照常运转，其指向子网外的读出边在到达阶段全程被丢弃（不只沉降期）。
+      丢弃数 = 非影子时读出神经元会收到的脉冲数（A 读出 0→4 一事件一放；相位读出 B 要 0→5 与 1→5 同拍才放，两事件一放）。</div>
+  `;
+}
+
+async function refreshShadowPanel() {
+  const body = document.getElementById('shadow-panel-body');
+  if (!body) return;
+  try {
+    const resp = await apiGet('/brain/snn/status');
+    const d = (resp && resp.data) ? resp.data : resp;
+    renderShadowPanel(d);
+  } catch (e) {
+    body.innerHTML = `<div class="error-box">影子状态加载失败：${e.message}</div>`;
   }
 }
 

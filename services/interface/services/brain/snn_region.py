@@ -43,6 +43,11 @@ from typing import Any, Dict, List, Optional, Tuple
 from models.brain import Action, CognitionResult, NeuralSignal, _now_iso
 from services.brain.snn import SNN, NeuronType
 from services.brain.snn_vectorized import load_snn, create_default_snn
+from services.brain.snn_subnet_config import (
+    load_subnet_config as _load_subnet_config,
+    apply_subnet_config as _apply_subnet_config,
+    DEFAULT_FILENAME as _SUBNET_CFG_FILENAME,
+)
 from services.brain.neuro_registry import (
 
     InputRegistry, OutputRegistry, ConceptRegistry,
@@ -843,6 +848,12 @@ class SNNRegion:
                     "(%s) — preserving corrupt archive for recovery",
                     self.save_path,
                 )
+        # ── 子网声明式配置（2026-12-31）：data/snn_subnets.json（或
+        # BRAIN_SNN_SUBNET_CONFIG 指定的文件）显式声明子网（clock/readout…），
+        # 加载存档后应用；mode=="shadow" 的子网读出边全程静音只观测。
+        # 文件不存在 / 校验失败 → 不阻断启动，结果记入 status()["subnet_config"]。
+        self._subnet_config_info: dict = {}
+        self._apply_subnet_config_on_load()
         # 2026-12-28（阶段 2）：启动快照——发版/重启前的状态留档，保留最近 3 份
         self.snapshot_bin(tag="start")
 
@@ -967,6 +978,17 @@ class SNNRegion:
             "rest_max_adapt_last": 0.0,     # 最近一次开窗前的 max_adapt
             "rest_max_adapt_peak": 0.0,     # 观测到的 max_adapt 峰值
             "rest_mode_last": "",           # 最近一次生效的静息模式
+            # 子网影子观测模式运行统计（2026-12-31，只做加法）：persist 子网
+            # （时钟）照常运转、读出边全程静音时，被丢弃的读出事件读数。
+            # 影子开时由 _record_shadow_stats() 增量并入（与 SNN.shadow_stats()
+            # 的累计值做差，不重复计数）；影子关 → 全为 0。
+            "shadow_enabled": False,              # 影子开关当前是否开启
+            "shadow_events_dropped": 0,           # 累计被丢弃的到达事件数
+            "shadow_readout_events": 0,           # 累计「窗内」被丢弃的读出事件数
+            "shadow_readout_fires": 0,            # 读出落点实际放电次数（应恒 0）
+            "shadow_windows": 0,                  # 影子开启期间的观测窗数
+            "shadow_fallback_windows": 0,         # 其中走了兜底强清的窗数
+            "shadow_clock_period_ok_windows": 0,  # 其中时钟周期稳定（周期众数+逐拍轮转）的窗数
         }
         self._load_stats()
         # 兜底：合并默认与文件值（文件可能缺某些概念键，保留已学习的值）
@@ -8249,8 +8271,131 @@ class SNNRegion:
             st["rest_max_adapt_peak"] = round(max(
                 float(st.get("rest_max_adapt_peak", 0.0) or 0.0), ma), 4)
             st["rest_mode_last"] = str(info.get("mode", "") or "")
+            # 子网影子观测（2026-12-31）：影子开时额外累计 shadow_*（只做加法）
+            self._record_shadow_stats(bool(fb))
         except Exception:
             pass
+
+    def _record_shadow_stats(self, fallback: bool = False) -> None:
+        """把 SNN 的影子观测读数增量并入 _stats（2026-12-31）。
+
+        影子关 → 直接返回（零开销、零变化）。影子开 → 每个观测窗（本方法被
+        reason()/snn_iterate() 各调一次）累计：
+          shadow_windows / shadow_fallback_windows   每调用 +1（按窗计）
+          shadow_events_dropped 等  与 SNN.shadow_stats() 的累计值做差后并入
+        （SNN 侧统计被 reset_shadow_stats()/进程重启清零时，差值取当前值，
+        已累计到 _stats 的历史不抹掉）。任何异常都吞掉，绝不影响推理。
+        """
+        try:
+            snn = self.snn
+            if not bool(getattr(snn, "shadow_mode", False)):
+                return
+            st = self._stats
+            # 旧存档 / 轻量构造的 _stats 可能缺 shadow_* 键 → 先补齐默认值
+            for _k in ("shadow_enabled", "shadow_events_dropped",
+                       "shadow_readout_events", "shadow_readout_fires",
+                       "shadow_windows", "shadow_fallback_windows",
+                       "shadow_clock_period_ok_windows"):
+                st.setdefault(_k, False if _k == "shadow_enabled" else 0)
+            st["shadow_enabled"] = True
+            st["shadow_windows"] = int(st.get("shadow_windows", 0) or 0) + 1
+            if fallback:
+                st["shadow_fallback_windows"] = int(
+                    st.get("shadow_fallback_windows", 0) or 0) + 1
+            ss = snn.shadow_stats() or {}
+            subnets = ss.get("subnets") or {}
+            cur = {
+                "dropped": sum(int(v.get("events_dropped", 0) or 0)
+                               for v in subnets.values()),
+                "readout": sum(int(v.get("readout_events_total", 0) or 0)
+                               for v in subnets.values()),
+                "fires": sum(int(v.get("readout_fires", 0) or 0)
+                             for v in subnets.values()),
+                "period_ok": sum(int(v.get("period_ok_windows", 0) or 0)
+                                 for v in subnets.values()),
+            }
+            seen = getattr(self, "_shadow_seen", None)
+            if not isinstance(seen, dict):
+                seen = {}
+            key_of = {"dropped": "shadow_events_dropped",
+                      "readout": "shadow_readout_events",
+                      "fires": "shadow_readout_fires",
+                      "period_ok": "shadow_clock_period_ok_windows"}
+            for k, sk in key_of.items():
+                delta = int(cur[k]) - int(seen.get(k, 0) or 0)
+                if delta < 0:          # SNN 侧被清零（reset / 重启）→ 以当前值为准
+                    delta = int(cur[k])
+                if delta:
+                    st[sk] = int(st.get(sk, 0) or 0) + delta
+            self._shadow_seen = cur
+        except Exception:
+            pass
+
+    def set_subnet_shadow(self, on: bool) -> dict:
+        """运行期开/关子网影子观测（SNN.set_shadow_mode）。
+
+        没有 HTTP 路由：供运维脚本 / 线上冒烟直接调用
+        （`docker exec nebula-interface python -c "...region.set_subnet_shadow(True)"`）。
+        环境变量 BRAIN_SNN_SUBNET_SHADOW=1 则在进程启动时即开启。
+        """
+        try:
+            v = self.snn.set_shadow_mode(bool(on))
+            self._stats["shadow_enabled"] = bool(v)
+            return {"ok": True, "enabled": bool(v)}
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+    # ── 子网声明式配置（2026-12-31）─────────────────────────────
+    def _subnet_config_path(self) -> str:
+        """子网配置文件路径：env BRAIN_SNN_SUBNET_CONFIG 优先，否则 data/snn_subnets.json。"""
+        env = (os.environ.get("BRAIN_SNN_SUBNET_CONFIG", "") or "").strip()
+        if env:
+            return env
+        return os.path.join(_default_brain_config_dir(), _SUBNET_CFG_FILENAME)
+
+    def _apply_subnet_config_on_load(self) -> dict:
+        """加载存档后应用声明式子网配置（见 snn_subnet_config.py）。
+
+        - 文件不存在 → 不做事（info={"path","found":False,...}）。
+        - 解析/校验/应用失败 → 不阻断启动；strict=True 时 SNN 零改动，
+          errors 记入 status()["subnet_config"]。
+        - mode=="shadow" 的子网 → 打开 SNN.shadow_mode（读出边全程静音，只观测）。
+        """
+        info = {"path": "", "found": False, "applied": [], "errors": [],
+                "mode": {}, "warnings": [], "shadow": False}
+        try:
+            path = self._subnet_config_path()
+            info["path"] = path
+            cfg = _load_subnet_config(path)
+            if cfg is None:
+                self._subnet_config_info = info
+                return info
+            info["found"] = True
+            res = _apply_subnet_config(self.snn, cfg, strict=True)
+            info["applied"] = list(res.get("applied", []) or [])
+            info["errors"] = list(res.get("errors", []) or [])
+            info["mode"] = dict(res.get("mode", {}) or {})
+            info["warnings"] = list(res.get("warnings", []) or [])
+            shadow = any(str(v).strip().lower() == "shadow"
+                         for v in info["mode"].values())
+            if shadow and hasattr(self.snn, "set_shadow_mode"):
+                self.snn.set_shadow_mode(True)
+            info["shadow"] = bool(getattr(self.snn, "shadow_mode", False))
+            if info["errors"]:
+                logger.warning("snn: subnet config %s NOT applied: %s",
+                               path, info["errors"][:3])
+            elif info["applied"]:
+                logger.info("snn: subnet config applied=%s mode=%s shadow=%s",
+                            info["applied"], info["mode"], info["shadow"])
+        except Exception as e:  # 配置问题绝不阻断启动
+            info["errors"] = [str(e)]
+            logger.warning("snn: subnet config load failed: %s", e)
+        self._subnet_config_info = info
+        return info
+
+    def reload_subnet_config(self) -> dict:
+        """运行期重新读取并应用子网配置（运维用；返回 info）。"""
+        return self._apply_subnet_config_on_load()
 
     def status(self) -> dict:
         """网络状态快照。"""
@@ -8324,6 +8469,32 @@ class SNNRegion:
             }
         except Exception as _ie:
             _inner_stats = {"error": str(_ie)}
+        # 子网影子观测（2026-12-31）：persist 子网（时钟）照常运转、读出边全程
+        # 静音时，暴露「如果放行会怎样」的读数（最近 8 窗）；字段缺失一律容错。
+        _subnet_shadow = {"enabled": False, "subnets": {}}
+        try:
+            self._stats["shadow_enabled"] = bool(getattr(snn, "shadow_mode", False))
+            _ss = snn.shadow_stats() or {}
+            _subs = {}
+            for _nm, _sd in (_ss.get("subnets") or {}).items():
+                _subs[_nm] = {
+                    "events_dropped": int(_sd.get("events_dropped", 0) or 0),
+                    "readout_fires": int(_sd.get("readout_fires", 0) or 0),
+                    "clock_period": _sd.get("clock_period"),
+                    "clock_cadence": _sd.get("clock_cadence"),
+                    "rotating": _sd.get("rotating"),
+                    "windows_total": int(_sd.get("windows_total", 0) or 0),
+                    "fallback_windows": int(_sd.get("fallback_windows", 0) or 0),
+                    "period_ok_windows": int(_sd.get("period_ok_windows", 0) or 0),
+                    "phase_hist": dict(_sd.get("phase_hist") or {}),
+                    "by_target": dict(_sd.get("by_target") or {}),
+                    "readout_ticks": list(_sd.get("readout_ticks") or [])[-32:],
+                    "windows": list(_sd.get("windows") or [])[-8:],
+                }
+            _subnet_shadow = {"enabled": bool(_ss.get("enabled", False)),
+                              "subnets": _subs}
+        except Exception:
+            pass
         return {
             "ok": True,
             "save_path": self.save_path,
@@ -8349,6 +8520,11 @@ class SNNRegion:
                 "ahp_tau": getattr(self.snn, "ahp_tau", 0),
                 "last": dict(getattr(self.snn, "_last_rest_info", {}) or {}),
             },
+            # 子网影子观测模式（2026-12-31）：影子开关 + 各 persist 子网的
+            # 丢弃事件/时钟周期/相位分布/最近 8 窗读数（来自 SNN.shadow_stats()）
+            "subnet_shadow": _subnet_shadow,
+            # 子网声明式配置（2026-12-31）：文件路径 / 是否找到 / 已应用子网 / 错误
+            "subnet_config": dict(getattr(self, "_subnet_config_info", {}) or {}),
             "health": self.health(),
             "homeostatic": homeostatic_info,
             "readiness": self._readiness_cached(),
