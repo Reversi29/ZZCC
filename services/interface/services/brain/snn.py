@@ -723,7 +723,15 @@ class SNN:
         # 只保留"本步到达"的门控信息（同步激活判据）
         self._nmda_arrivals.clear()
 
+        # 沉降期静音时钟读出边：丢弃「源在 P 且目标不在 P」的在途事件
+        # （_suppress_clock_out 仅在 settle_to_rest 期间为真；其余时刻为 None → 零变化）
+        _P_sup = None
+        if getattr(self, "_suppress_clock_out", False):
+            _P_sup = self._persist_ids() or None
+
         for _, src, tgt, weight in arrived:
+            if _P_sup is not None and src in _P_sup and tgt not in _P_sup:
+                continue
             src_neuron = self.neurons[src]
             tgt_neuron = self.neurons[tgt]
 
@@ -1930,6 +1938,14 @@ class SNN:
         # 默认两个 dict 都为空 → 所有路径逐位走原逻辑（零行为变化）。
         self.subnet_rest: Dict[str, str] = {}
         self.subnet_ahp: Dict[str, float] = {}
+        # subnet_out_allow: 子网名 → 允许的出边目标集合（2026-12-31 时钟读出边）。
+        # persist 子网默认不得有指向子网外的出边；allow_out_to 里列出的目标
+        # 是「专用读出边」的落点。沉降期（_suppress_clock_out=True）这些出边的
+        # 在途事件在到达时被丢弃（时钟照走但不污染主网）；窗口内照常传递。
+        # 默认空 dict → 所有路径逐位走原逻辑（零行为变化）。
+        self.subnet_out_allow: Dict[str, frozenset] = {}
+        # 沉降期丢弃「源在 P 且目标不在 P」的在途事件（仅 settle_to_rest 期间为真）
+        self._suppress_clock_out: bool = False
         self._persist_ids_cache: Optional[frozenset] = None
         # persist_hidden：active 读出（get_active_neurons）是否隐藏 persist 子网。
         # env BRAIN_SNN_PERSIST_HIDDEN，默认 "0"=关闭（零行为变化）。运行期显示开关，
@@ -2054,16 +2070,17 @@ class SNN:
         12 万条边（实测 6.9ms/推理，占一次推理耗时约 30%）。
         全量扫描仅在首次调用 / 外部直接改过 conn.st_*（测试场景）时执行一次。
 
-        2026-12-31：persist 子网（P）内部边豁免——P 不允许有出边，源在 P 即
-        子网内部边；这些边是常驻振荡器，STP 瞬态跨窗保留（不因每窗重置而
-        被打回"首次放电"）。豁免边的 _stp_touched 保持 True，不再重复入列。
+        2026-12-31：persist 子网（P）内部边豁免——这些边是常驻振荡器，STP 瞬态
+        跨窗保留（不因每窗重置而被打回"首次放电"）。豁免边保留 _stp_touched
+        标记，不再重复入列。注意豁免只针对「源和靶都在 P」的内部边：P 的专用
+        读出边（源在 P、靶在 allow_out_to，2026-12-31 时钟读出）按普通边重置。
         P 为空时逐位等于原实现。
         """
         P = self._persist_ids()
         touched = self._stp_touched
         if touched:
             for conn in touched:
-                if P and conn.source in P:
+                if P and conn.source in P and conn.target in P:
                     continue          # 豁免：保留 STP 态与 _stp_touched 标记
                 conn.st_dep = 0.0
                 conn.st_fac = 0.0
@@ -2076,10 +2093,10 @@ class SNN:
             # 上次重置后无传播触达 → 状态本就干净，跳过全量扫描
             return
         # 兼容：首次调用 / 外部直接改 conn.st_*（测试/探针）→ 全量清一次
-        for src_neuron in self.out_edges:
-            if P and src_neuron in P:
-                continue
-            for tgt, conn in self.out_edges[src_neuron].items():
+        for src_neuron, tgt_map in self.out_edges.items():
+            for tgt, conn in tgt_map.items():
+                if P and src_neuron in P and tgt in P:
+                    continue
                 conn.st_dep = 0.0
                 conn.st_fac = 0.0
                 conn.st_last_fire = -1
@@ -2172,15 +2189,20 @@ class SNN:
         return out
 
     def set_subnet(self, nids, name: str, rest_mode: Optional[str] = None,
-                   ahp_u: Optional[float] = None) -> dict:
+                   ahp_u: Optional[float] = None,
+                   allow_out_to=None) -> dict:
         """把一组神经元划为一个子网，并可选地指定其静息模式 / 放电适应强度。
 
         - rest_mode: 记入 subnet_rest[name]。目前只有 "persist" 有隔离语义：
           该子网的神经元不被沉降/漏电/quench/兜底强清触碰（可当内部时钟）。
         - ahp_u: 逐个设 neu.ahp_u（记入 subnet_ahp[name]），ahp_tau/ahp_max 不变。
-        - **隔离约束**：persist 子网不得有指向非本子网的出边——否则沉降期它的
-          放电会把在途脉冲灌进主网、污染主网静默判定。检测到即 ValueError，
-          且不改动任何状态（原子）。
+        - allow_out_to: 可迭代的神经元 id 集合（默认 None=空）。列出「专用读出边」
+          的落点：persist 子网允许向这些目标保留出边（记入 subnet_out_allow[name]）。
+          读出边在沉降期（settle_to_rest）被静音——在途事件到达时丢弃，时钟照走
+          但不污染主网静默判定；窗口内（非沉降）照常传递。
+        - **隔离约束**：persist 子网不得有指向「非本子网且不在 allow_out_to」的
+          出边——否则沉降期它的放电会把在途脉冲灌进主网、污染主网静默判定。
+          检测到即 ValueError，且不改动任何状态（原子）。指向子网内部的边永远允许。
         """
         if not name:
             raise ValueError("set_subnet: 子网名不能为空")
@@ -2194,6 +2216,13 @@ class SNN:
             rm = str(rest_mode).strip().lower()
             if rm not in ("reset", "relax", "persist"):
                 raise ValueError("set_subnet: 不支持的 rest_mode: %r" % (rest_mode,))
+        # 专用读出边的允许目标（默认空 = 旧语义：persist 子网不得有任何出边）
+        allow = frozenset()
+        if allow_out_to is not None:
+            try:
+                allow = frozenset(int(x) for x in allow_out_to)
+            except (TypeError, ValueError):
+                raise ValueError("set_subnet: allow_out_to 必须是整数 id 的可迭代集合")
         # 先算「划完之后」的 P 与出边，再落状态（校验失败不留半成品）
         rest_map = dict(getattr(self, "subnet_rest", {}) or {})
         if rm is not None:
@@ -2204,16 +2233,23 @@ class SNN:
             P = frozenset(
                 n.id for n in self.neurons
                 if rest_map.get(name if n.id in idset else n.subnet) == "persist")
+        out_allow_map = dict(getattr(self, "subnet_out_allow", {}) or {})
+        if allow:
+            out_allow_map[name] = allow
+        else:
+            out_allow_map.pop(name, None)
         bad = []
         for nid in sorted(P):
+            _sub = name if nid in idset else self.neurons[nid].subnet
+            _allow = out_allow_map.get(_sub, frozenset())
             for tgt in self.out_edges.get(nid, {}):
-                if tgt not in P:
+                if tgt not in P and tgt not in _allow:
                     bad.append((nid, tgt))
         if bad:
             raise ValueError(
                 "set_subnet: persist 子网有 %d 条指向非本子网的出边（例 %s）；"
-                "请先断开这些边（或在实验副本里裁边）再划子网"
-                % (len(bad), bad[:5]))
+                "请先断开这些边（或把它们的目标列入 allow_out_to 作为专用读出边）"
+                "再划子网" % (len(bad), bad[:5]))
         for nid in ids:
             self.neurons[nid].subnet = name
         if rm is not None:
@@ -2223,10 +2259,12 @@ class SNN:
             self.subnet_ahp[name] = u
             for nid in ids:
                 self.neurons[nid].ahp_u = u
+        self.subnet_out_allow = out_allow_map
         self._persist_ids_cache = None
         return {"name": name, "n": len(ids),
                 "rest_mode": self.subnet_rest.get(name),
                 "ahp_u": self.subnet_ahp.get(name),
+                "allow_out_to": sorted(int(x) for x in self.subnet_out_allow.get(name, ())),
                 "persist_neurons": len(self._persist_ids())}
 
     def _clear_fire_history(self, keep: frozenset = frozenset()) -> None:
@@ -2371,18 +2409,29 @@ class SNN:
 
     def settle_to_rest(self, max_ticks: Optional[int] = None,
                        eps: Optional[float] = None) -> dict:
-        """零输入沉降：一直 step（可叠加静息漏电 rest_leak）到静默或 max_ticks。"""
+        """零输入沉降：一直 step（可叠加静息漏电 rest_leak）到静默或 max_ticks。
+
+        2026-12-31（时钟专用读出边）：沉降期间置 _suppress_clock_out=True ——
+        step() 的到达阶段丢弃「源在 P 且目标不在 P」的在途事件。时钟子网照常
+        放电（persist 豁免漏电/quench），但它的读出边不会把膜电位灌进主网、
+        也不会让主网静默判据永远不成立。finally 复位（异常也不残留标志）。
+        """
         max_ticks = self.max_rest_ticks if max_ticks is None else int(max_ticks)
         eps = self.rest_eps if eps is None else float(eps)
         leak = float(getattr(self, "rest_leak", 1.0) or 1.0)
         ok, info = self.is_quiescent(eps)
         ticks = 0
-        while not ok and ticks < max_ticks:
-            self.step()
-            if leak < 1.0:
-                self._scale_membranes(leak)
-            ticks += 1
-            ok, info = self.is_quiescent(eps)
+        _prev_sup = getattr(self, "_suppress_clock_out", False)
+        self._suppress_clock_out = True
+        try:
+            while not ok and ticks < max_ticks:
+                self.step()
+                if leak < 1.0:
+                    self._scale_membranes(leak)
+                ticks += 1
+                ok, info = self.is_quiescent(eps)
+        finally:
+            self._suppress_clock_out = _prev_sup
         out = dict(info)
         out.update({"ticks": ticks, "quiescent": bool(ok)})
         return out
@@ -3451,6 +3500,11 @@ class SNN:
         _sa = getattr(self, "subnet_ahp", None)
         if _sa:
             d["subnet_ahp"] = {str(k): float(v) for k, v in _sa.items()}
+        # 专用读出边允许目标（时钟读出边，2026-12-31）：仅非空时写。
+        _so = getattr(self, "subnet_out_allow", None)
+        if _so:
+            d["subnet_out_allow"] = {str(k): sorted(int(i) for i in v)
+                                     for k, v in _so.items() if v}
         return d
 
     @classmethod
@@ -3603,6 +3657,20 @@ class SNN:
                 except (TypeError, ValueError):
                     continue
             net.subnet_ahp = _ahp_map
+        # 专用读出边允许目标（时钟读出边，2026-12-31）。向后兼容：旧存档无键 → 空 dict。
+        _so = data.get("subnet_out_allow") or {}
+        if isinstance(_so, dict):
+            _allow_map = {}
+            for k, v in _so.items():
+                if not str(k):
+                    continue
+                try:
+                    _ids = frozenset(int(x) for x in (v or []))
+                except (TypeError, ValueError):
+                    continue
+                if _ids:
+                    _allow_map[str(k)] = _ids
+            net.subnet_out_allow = _allow_map
         net._persist_ids_cache = None
         if net.subnet_ahp:
             # 子网级 AHP 覆写（逐个设 neu.ahp_u）。_apply_ahp 尊重 subnet_ahp，

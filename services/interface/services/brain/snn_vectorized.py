@@ -244,9 +244,10 @@ class SNNVectorized(SNN):
         惰性重置只遍历 _stp_touched（view 常驻时基本为空），开销可忽略。
 
         2026-12-31：persist 子网（P）内部边豁免（与基类一致）：
-        - view：边视图 STP 表里「源在 P」的列不清（值保留），其余 touched
-          列清零；touched 里只留下 P 内边的下标（跨窗保留）。
-        - 对象路径：交给 super().reset_stp()（已按「源是否在 P」豁免）。
+        - view：边视图 STP 表里「源和靶都在 P」的列不清（值保留），其余 touched
+          列清零；touched 里只留下 P 内边的下标（跨窗保留）。P 的专用读出边
+          （靶不在 P）不豁免。
+        - 对象路径：交给 super().reset_stp()（已按「源、靶是否都在 P」豁免）。
         """
         v = self._edge_view
         if v is not None and self._runtime() == "view":
@@ -262,7 +263,9 @@ class SNNVectorized(SNN):
         """边视图 STP 表：清 touched 里的非 P 列，保留源在 P 的列与下标。
 
         EdgeView.reset_stp 是整体清 touched（不支持按边跳过），这里按
-        「源在 P」掩码自行清列；被豁免的下标留在 v.touched 里，下次继续豁免。
+        「源和靶都在 P」掩码自行清列；被豁免的下标留在 v.touched 里，下次继续豁免。
+        2026-12-31：豁免只限 P 内部边——P 的专用读出边（靶在 allow_out_to）
+        按普通边重置（否则 STP 跨窗累积会把读出边压到阈值以下）。
         """
         if not v.touched:
             return
@@ -272,7 +275,8 @@ class SNNVectorized(SNN):
             idx = np.asarray(idx, dtype=np.int64)
             if idx.size == 0:
                 continue
-            exempt = np.isin(v.src_sorted[idx], p_arr)
+            exempt = (np.isin(v.src_sorted[idx], p_arr)
+                      & np.isin(v.tgt[idx], p_arr))
             clr = idx[~exempt]
             if clr.size:
                 v.st_dep[clr] = 0.0
@@ -559,6 +563,21 @@ class SNNVectorized(SNN):
         # 事件数组化：队列是四列 numpy 数组（见 eventqueue.py），
         # pop_due 返回按「堆弹出顺序」排好的 (src, tgt, weight) 列表。
         _asrc, _atgt, _aw = self._pending_events.pop_due(t)
+        # 沉降期静音时钟读出边（2026-12-31）：一次 numpy 掩码丢弃「源在 P 且目标
+        # 不在 P」的到达事件（_suppress_clock_out 仅 settle_to_rest 期间为真，
+        # 其余时刻不进此分支 → 零变化）。时钟照常放电，读出边在沉降期不传递。
+        if getattr(self, "_suppress_clock_out", False) and _asrc:
+            _P_sup = self._persist_ids()
+            if _P_sup:
+                _p_arr = np.fromiter(_P_sup, dtype=np.int64, count=len(_P_sup))
+                _s_arr = np.asarray(_asrc, dtype=np.int64)
+                _t_arr = np.asarray(_atgt, dtype=np.int64)
+                _drop = np.isin(_s_arr, _p_arr) & ~np.isin(_t_arr, _p_arr)
+                if bool(_drop.any()):
+                    _keep = ~_drop
+                    _asrc = _s_arr[_keep].tolist()
+                    _atgt = _t_arr[_keep].tolist()
+                    _aw = np.asarray(_aw, dtype=np.float64)[_keep].tolist()
         self._inhibitory_inputs.clear()
         self._nmda_arrivals.clear()
 
