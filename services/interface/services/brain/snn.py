@@ -101,7 +101,9 @@ class Neuron:
 
     # ── 子网归属（按子网隔离的静息契约，2026-12-31）──
     # 空串 = 主网。子网的静息模式/放电适应记在 SNN.subnet_rest / SNN.subnet_ahp
-    # （按名字索引），神经元只记名字。不落盘（纯内存实验能力）。
+    # （按名字索引），神经元只记名字。
+    # 落盘（2026-12-31）：to_dict 仅对 subnet != "" 的神经元写 "subnet" 键
+    # （不写空串，避免 45k 神经元存档膨胀）；旧存档无此键 → 默认 ""。
     subnet: str = ""
 
     # ── 放电适应（AHP / spike-frequency adaptation，2026-12-31）──
@@ -662,7 +664,18 @@ class SNN:
         }
 
     def get_active_neurons(self) -> list[int]:
-        """获取当前步所有激活的神经元"""
+        """获取当前步所有激活的神经元。
+
+        persist_hidden=1（env BRAIN_SNN_PERSIST_HIDDEN）时排除 persist 子网（P）：
+        P 是常驻内部时钟，其放电不是"本步对外活动"。只影响本方法及其
+        调用方（get_state_dict 的 active 字段）；_fired_this_window /
+        activity_trace / EWC 等其他读出路径不受影响。默认关闭（零行为变化）。
+        """
+        if getattr(self, "persist_hidden", False):
+            P = self._persist_ids()
+            if P:
+                return [n.id for n in self.neurons
+                        if n.is_firing and n.id not in P]
         return [n.id for n in self.neurons if n.is_firing]
 
     def get_state_dict(self) -> dict:
@@ -1918,6 +1931,12 @@ class SNN:
         self.subnet_rest: Dict[str, str] = {}
         self.subnet_ahp: Dict[str, float] = {}
         self._persist_ids_cache: Optional[frozenset] = None
+        # persist_hidden：active 读出（get_active_neurons）是否隐藏 persist 子网。
+        # env BRAIN_SNN_PERSIST_HIDDEN，默认 "0"=关闭（零行为变化）。运行期显示开关，
+        # 不落盘；只影响 get_active_neurons，其他读出路径不动。
+        self.persist_hidden: bool = str(
+            _os.environ.get("BRAIN_SNN_PERSIST_HIDDEN", "0") or "0"
+        ).strip().lower() in ("1", "true", "yes", "on")
 
         # 探索元参数提升为实例属性(原为类属性/硬编码字面量, 写死; 现可自适应+持久化)
         self.exploration_decay: float = float(self.EXPLORATION_DECAY)
@@ -2034,10 +2053,18 @@ class SNN:
         （conn._stp_touched 标记，在传播循环里打标）。原实现每次全量遍历
         12 万条边（实测 6.9ms/推理，占一次推理耗时约 30%）。
         全量扫描仅在首次调用 / 外部直接改过 conn.st_*（测试场景）时执行一次。
+
+        2026-12-31：persist 子网（P）内部边豁免——P 不允许有出边，源在 P 即
+        子网内部边；这些边是常驻振荡器，STP 瞬态跨窗保留（不因每窗重置而
+        被打回"首次放电"）。豁免边的 _stp_touched 保持 True，不再重复入列。
+        P 为空时逐位等于原实现。
         """
+        P = self._persist_ids()
         touched = self._stp_touched
         if touched:
             for conn in touched:
+                if P and conn.source in P:
+                    continue          # 豁免：保留 STP 态与 _stp_touched 标记
                 conn.st_dep = 0.0
                 conn.st_fac = 0.0
                 conn.st_last_fire = -1
@@ -2050,6 +2077,8 @@ class SNN:
             return
         # 兼容：首次调用 / 外部直接改 conn.st_*（测试/探针）→ 全量清一次
         for src_neuron in self.out_edges:
+            if P and src_neuron in P:
+                continue
             for tgt, conn in self.out_edges[src_neuron].items():
                 conn.st_dep = 0.0
                 conn.st_fac = 0.0
@@ -2885,6 +2914,11 @@ class SNN:
                 continue
             self.neurons[nid].membrane += strength
             self.neurons[nid].gain = 1.0
+            # 向量化 + persist 子网：数组是权威态，_sync_all 不从对象读 P →
+            # 注入必须同时进数组（基类无此方法，hasattr 守卫）
+            _push = getattr(self, "_push_persist_inject", None)
+            if _push is not None:
+                _push(nid, strength)
         # 向量化同步：input_neurons 直写对象膜电位，需置脏标记让 step 开头
         # 同步对象→数组（否则 SNNVectorized.step() 读 _mem 数组看不到注入）。
         # 生产 reason() 主要走 weights/sustain/temporal（inject_weighted 已置），
@@ -3258,7 +3292,7 @@ class SNN:
         """序列化为 JSON 可存储字典。"""
         neurons = []
         for n in self.neurons:
-            neurons.append({
+            nd = {
                 "id": n.id,
                 "type": n.neuron_type.value,
                 "threshold": n.threshold,
@@ -3272,7 +3306,11 @@ class SNN:
                 "disclosure_evidence": n.disclosure_evidence,
                 "share_priority": n.share_priority,
                 "inh_subtype": n.inh_subtype,
-            })
+            }
+            # 子网归属：仅非空时写（45k 神经元不给每个都写空串，控存档膨胀）
+            if n.subnet:
+                nd["subnet"] = n.subnet
+            neurons.append(nd)
         edges = []
         for src in self.out_edges:
             for tgt, conn in self.out_edges[src].items():
@@ -3303,7 +3341,7 @@ class SNN:
         必须跟着更新，否则磁盘上的 ewc 永远是旧值。而 to_dict() 里构造
         neurons/edges 两个大列表要 500ms+，增量写只需要 meta（~20ms）。
         """
-        return {
+        d = {
             "topology_version": self.TOPOLOGY_VERSION,
             "num_neurons": self.num_neurons,
             "time": self.time,
@@ -3405,6 +3443,15 @@ class SNN:
             # 向后兼容: 旧存档无此键 → from_dict 用默认空列表。
             "sustained_fire_log": self._sustained_fire_log_to_dict(),
         }
+        # 子网配置（按子网隔离的静息契约，2026-12-31）：仅非空时写。
+        # 向后兼容：旧存档无这些键 → from_dict 默认空 dict（零行为变化）。
+        _sr = getattr(self, "subnet_rest", None)
+        if _sr:
+            d["subnet_rest"] = {str(k): str(v) for k, v in _sr.items()}
+        _sa = getattr(self, "subnet_ahp", None)
+        if _sa:
+            d["subnet_ahp"] = {str(k): float(v) for k, v in _sa.items()}
+        return d
 
     @classmethod
     def from_dict(cls, data: dict) -> "SNN":
@@ -3523,6 +3570,8 @@ class SNN:
                 n.disclosure_evidence = float(nd.get("disclosure_evidence", 0.0))
                 n.share_priority = float(nd.get("share_priority", 0.0))
                 n.inh_subtype = nd.get("inh_subtype", "pv")
+                # 子网归属（向后兼容：旧文件无此键 → 空串=主网）
+                n.subnet = str(nd.get("subnet", "") or "")
             else:
                 n = Neuron(id=nid)
                 n.neuron_type = NeuronType(nd.get("type", "exc"))
@@ -3536,7 +3585,29 @@ class SNN:
                 n.disclosure_label = nd.get("disclosure_label", "")
                 n.disclosure_evidence = float(nd.get("disclosure_evidence", 0.0))
                 n.share_priority = float(nd.get("share_priority", 0.0))
+                n.subnet = str(nd.get("subnet", "") or "")
                 net.neurons.append(n)
+
+        # 子网配置恢复（按子网隔离的静息契约，2026-12-31）。
+        # 向后兼容：旧存档无这些键 → subnet_rest / subnet_ahp 保持空 dict。
+        _sr = data.get("subnet_rest") or {}
+        if isinstance(_sr, dict):
+            net.subnet_rest = {str(k): str(v).strip().lower()
+                               for k, v in _sr.items() if str(k)}
+        _sa = data.get("subnet_ahp") or {}
+        if isinstance(_sa, dict):
+            _ahp_map = {}
+            for k, v in _sa.items():
+                try:
+                    _ahp_map[str(k)] = max(0.0, float(v))
+                except (TypeError, ValueError):
+                    continue
+            net.subnet_ahp = _ahp_map
+        net._persist_ids_cache = None
+        if net.subnet_ahp:
+            # 子网级 AHP 覆写（逐个设 neu.ahp_u）。_apply_ahp 尊重 subnet_ahp，
+            # 故 SNN.load / load_snn 末尾的 set_ahp(全局值) 不会把子网值盖回全局。
+            net._apply_ahp()
 
         for ed in data.get("edges", []):
             # 向后兼容：旧文件用 delay 键，新文件用 step 键
@@ -3815,6 +3886,8 @@ class SNN:
         added = 0
         # 核心区抑制神经元 28-31
         core_inhib = [nid for nid in range(28, 32) if nid < self.num_neurons]
+        # persist 子网（P）不得有指向非本子网的出边（隔离约束）→ 不从 P 接线
+        P = self._persist_ids()
         for inh in core_inhib:
             if self.in_edges.get(inh):
                 continue  # 已有入边，跳过
@@ -3822,6 +3895,8 @@ class SNN:
             for hid in range(16, 28):
                 if hid >= self.num_neurons:
                     break
+                if P and hid in P:
+                    continue  # 隔离约束：不给 P 内神经元加指向主网的出边
                 if self.neurons[hid].neuron_type == NeuronType.EXCITATORY:
                     # 稀疏接线：每 2 个兴奋连 1 个抑制，避免过度抑制
                     if hid % 2 == inh % 2:
