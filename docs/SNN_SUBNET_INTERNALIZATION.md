@@ -769,15 +769,17 @@ def test_persist_out_edge_requires_allow():
 落盘，1 拍寿命）；配置 schema 的 `clear_on` 只在非空时出现在规范化结果里
 （旧配置逐位不变）。
 
-### 8.3 8 神经元最小 latch（2-bit 寄存器）
+### 8.3 8 神经元最小 latch（2-bit 寄存器，**已上线 45270–45275**）
 
 ```
-0,1  时钟环（persist, decay=1.0, 周期 11）      ← 读出沿 + 清零沿
-2,3  保持位 H0,H1（persist, decay=1.0）          ← 子网 latch，clear_on=[0,6]
-4,5  置位 S0→H0 / S1→H1（各 0.6，低于阈值）       ← 只给 0.6，不会立刻放
-6    复位 R（只当清零沿触发者，不连边）
-7    读出 O（H0/H1 → O，各 1.2）
+45210,45211  时钟环（复用 clock 子网，周期 11）        ← 读出沿 + 清零沿
+45270,45271  保持位 H0,H1（persist, decay=1.0）        ← 子网 latch，clear_on=[45210,45274]
+45272,45273  置位 S0→H0 / S1→H1（各 0.6，低于阈值）    ← 只给 0.6，不会立刻放
+45274        复位 R（只当清零沿触发者，不连边）
+45275        读出 O（H0/H1 → O，各 1.2）
 ```
+
+离线版（探针里）是 0–7 连续编号；线上取号见 §8.6 的专属区 `latch.subnet`。
 
 时间线（`python tools/snn_gate_probe.py --latch`）：t=1 种时钟环 → t=3 置位 S0
 → t=4 起 H0 恒 0.6（保持）→ t=12 时钟沿 → t=13 H0 被 0.6+0.6 顶过阈值放电、拍末清零
@@ -785,6 +787,12 @@ def test_persist_out_edge_requires_allow():
 `settle_to_rest` 之后 H0 仍是 0.6（persist 豁免沉降）。
 
 ⇒ 这就是「寄存」的地基：**置位一次 → 跨窗保持 → 时钟沿读出一次 → 自动归零**。
+
+**线上参数与离线探针的唯一差别**：读出沿边 `C0→H0 / C0→H1` 的权重线上用 **0.8**
+（探针/单测用 0.6，STP 关）。原因：线上 STP 是开的（`u_dep=0.02 / u_fac=0.05`，
+`reset_stp` 每窗清），时钟环每周期都会走一次这条边，第 2 个周期 STP 因子约 0.97–0.98
+→ `0.6×0.97 + 0.6 = 1.18 ≥ 1.0` 虽然够，但阈值 1.0 下 0.8 余量更大
+（`0.8×0.97 + 0.6 = 1.376`）；H0 放电后 `membrane` 置 0、`refr=3`，不受影响。
 
 ### 8.4 坑 24：`inject_input` 的同步复活（探针踩到）
 
@@ -797,7 +805,55 @@ def test_persist_out_edge_requires_allow():
 
 ### 8.5 边界
 
-- 只验证了**单门 / 单 latch**，没有接线上（live 配置未声明 `clear_on`，零行为变化）。
+- 线上只接入了 **latch 这一套 8 神经元**（6 个新神经元 45270–45275 + 6 条边 + 子网声明 `latch`），
+  单独的门（A/B→G）没有上线；`clock.allow_out_to` 因此扩成 `[208, 45270, 45271]`。
 - 门神经元「大概率是特定几种」：目前看到的就是 `exc` 阈值门 + `inh` 抑制 + `input`
   种子，参数（权重 0.6 / 阈值 1.0 / decay）比神经元类型更重要。
 - 网络→程序的反向编译（行为等价提取）还没做，见 §8.1 的表就是它的第一步读数。
+
+### 8.6 latch 上线（专属 id 区 + 线上 apply）
+
+**专属区**（`services/brain/id_zones.py`）：
+
+```python
+"latch.subnet": (45270, 45276, "latch 子网：2 位保持 + 2 路置位 + 复位 + 读出（45270-45275）"),
+```
+
+- **只开实际用到的 6 槽**：取号时主网/影子 `num_neurons` 都是 45270（0..45269 无空洞），
+  建出 6 个神经元后抬到 45276，尾部动态分配从 45276 起长——开宽了会把未来动态分配的号圈进专属区。
+- `_ALLOWED_OVERLAP` 增 `(latch.subnet, concept.relay)`、`(latch.subnet, output.region)`：
+  45275（读出）位于 `concept.relay` / `output.region` 区间内，登记为允许重叠。
+- 时钟环（45210/45211）与读出沿源（45210）**复用 clock 专属区**，不另开槽。
+- `test_id_alloc.py` 子进程探针同步：`ZONES:25 → ZONES:26`、新增 `LATCH:(45270, 45276)` 断言。
+
+**线上配置**（`data/snn_subnets.json`，gitignored）：
+
+| 项 | 内容 |
+| --- | --- |
+| 新神经元 | 45270/45271（`exc`, thr 1.0, **decay 1.0**）；45272/45273/45274/45275（`exc`, thr 1.0, 默认 decay） |
+| 新边 | `45272→45270 (0.6,1)`、`45273→45271 (0.6,1)`、`45210→45270 (0.8,1)`、`45210→45271 (0.8,1)`、`45270→45275 (1.2,1)`、`45271→45275 (1.2,1)` |
+| `clock` | `allow_out_to: [208, 45270, 45271]` |
+| `latch` 子网 | `neurons:[45270,45271]`、`rest_mode:"persist"`、`ahp_u:0.0`、`allow_out_to:[45275]`、`clear_on:[45210,45274]`、`stp:"reset"`、`mode:"live"` |
+
+**离线 dry-run**（停容器冻结 `num_neurons=45270` 后在内存副本上 apply）：
+`errors=[]`、`created [45270..45275]`、`num_neurons→45276`、
+`subnet_clear_on={'latch':[45210,45274]}`、`subnet_rest={'clock':'persist','latch':'persist'}`，
+60 拍内 latch 节点无自发放电。行为四场景（离线）：
+
+| 场景 | 结果 |
+| --- | --- |
+| A 只种时钟 | C0 在 t=1/12/23/34 放；H0 恒 0；O 不放 |
+| B 置位 bit0（t=3） | t=4 起 H0=0.6；t=13 H0 放（0.8×0.97+0.6 顶过阈值）；t=14 O 放 |
+| C 置位 + 复位（t=6） | t=7 H0 被清；O 不放 |
+| D 置位 bit1 | 45271 放；O 放 |
+
+**启动后线上实测**：`applied=['clock','readout','latch']`、`errors=[]`、
+`neurons_created=[45270..45275]`、`edges_created` 6 条、`num_neurons` 45270→45412、
+`ring_gap_mode=11`、`gap_mode=33`。影子同样建出 45270–45275（`subnet_rest` 含 `latch`、
+`subnet_clear_on={'latch':[45210,45274]}`），存档里 45270/45271 `decay=1.0`、`subnet='latch'`。
+5 问决策：星 chat 0.85 / 你好 0.8 / 天气 0.8 / 谢谢 0.8 / 报销 need_info 0.6——**与基线一致，零行为变化**
+（latch 无入边驱动，置位/复位源不被任何上游点亮）。
+
+**坑（离线 dry-run 的时间基准）**：`load_snn` 后 `net.time` 已是线上大数（516048），
+而 `last_fire_time` 记的是**绝对 tick**；循环里判断「本拍是否放电」必须用 `t = t0 + i`
+（`t0 = int(net.time)` 在 step 之前取），否则会误判「C0 从没放过」。

@@ -98,6 +98,14 @@ ZONES: Dict[str, Tuple[int, int, str]] = {
     # 运行期新神经元就从 45213 开始长），多开的部分会被动态分配占掉。
     # 读出神经元复用 readout.clock 的 208，不在此区内。
     "clock.subnet":      (45210, 45213, "时钟子网：2 节点 persist 环 + 种子输入（45210-45212）"),
+    # ── latch 子网（2026-12-31，B 方案第二步）──
+    # 8 神经元最小 latch 的 6 个新节点（时钟环复用 clock.subnet 的 45210/45211，
+    # 读出复用 45210 这条沿，不再另开环）：45270 保持位 H0、45271 保持位 H1、
+    # 45272 置位 S0、45273 置位 S1、45274 复位 R、45275 读出 O。
+    # 取号时实测主网与影子网 `num_neurons` 均为 45270（0..45269 无空洞），
+    # 建出这 6 个后 num_neurons 抬到 45276，尾部动态分配从 45276 起长。
+    # **同样只能开 6 个槽**（多开的部分会被运行期动态分配占掉，见上）。
+    "latch.subnet":      (45270, 45276, "latch 子网：2 位保持 + 2 路置位 + 复位 + 读出（45270-45275）"),
 }
 
 # 冲突白名单：某些「重叠」是设计上有意的。键是 frozenset(zone_a, zone_b)。
@@ -113,6 +121,10 @@ _ALLOWED_OVERLAP: frozenset = frozenset({
     # （与上面那条同理）。
     frozenset(("clock.subnet", "concept.relay")),
     frozenset(("clock.subnet", "output.region")),
+    # latch.subnet 同理：尾部固定静态块（45270-45275），建出即把 num_neurons 抬到
+    # 45276，中继/输出槽从 45276 起长，不会再落进这 6 个槽。
+    frozenset(("latch.subnet", "concept.relay")),
+    frozenset(("latch.subnet", "output.region")),
 })
 
 
