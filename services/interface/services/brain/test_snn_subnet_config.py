@@ -22,6 +22,11 @@
  7. 幂等：同一 snn 重复 apply 同一 cfg 结果一致
  8. dump：apply 后导出 → 再 apply 到新网结果一致；save → load 往返一致；
     存档 save → load_snn 后 dump 仍一致；stp="off" 导出为 "off"
+ 9. 可选拓扑声明（neurons / edges）：旧配置（无这两个键）行为逐位不变；
+    ensure 语义从零建「新读出神经元 + 种子边 + 子网」；幂等；原子性（拓扑 /
+    已存在参数 / 越权边任一错误 → 一个神经元一条边一个子网都不创建）；校验
+    把声明拓扑算进虚拟拓扑（persist 读出边不误报 / 白名单外照样报越权）；
+    重复声明去重 / 异参报错；load 规范化（排序 / 缺省）
 
 约定：所有用例显式设 ahp_u / rest_mode / rest_leak / rest_quench /
 max_rest_ticks / STP 参数——不依赖 env 默认值。
@@ -245,7 +250,8 @@ def test_apply_clock_and_shadow(cls, runtime, monkeypatch):
     res = sc.apply_subnet_config(net, _clock_cfg())
     assert res == {"applied": ["clock", "readout"], "errors": [], "skipped": [],
                    "mode": {"clock": "live", "readout": "live"}, "stp_off_edges": 0,
-                   "warnings": []}
+                   "warnings": [], "neurons_created": [], "edges_created": [],
+                   "edges_existing": 0, "firings": []}
     assert net._persist_ids_cache is None            # P 缓存被置空
     assert net.subnet_rest == {"clock": "persist"}
     assert net.subnet_ahp == {"clock": 0.0, "readout": 0.0}
@@ -615,3 +621,343 @@ def test_save_atomic_and_refuses_invalid(tmp_path):
         sc.save_subnet_config(str(p), {"version": 9, "subnets": []})
     assert p.read_text(encoding="utf-8") == before
     assert [f for f in os.listdir(str(tmp_path)) if f.endswith(".tmp")] == []
+
+
+# ── 9. 可选拓扑声明（neurons / edges）─────────────────────────
+
+NEW_N = 30          # 新读出神经元：N_NEURONS=24 之外 → add_neuron 扩展 list
+
+
+def _full(net):
+    """子网状态 + 拓扑规模 / 神经元参数 / 登记表（原子性对比用）。"""
+    return (_state(net), len(net.neurons), int(net.num_neurons),
+            [(n.neuron_type, float(n.threshold), float(n.decay)) for n in net.neurons],
+            dict(net._registered_at))
+
+
+def _topo_cfg(allow=None, edges=None, neurons=None, stp="reset"):
+    """扩展配置：声明新读出神经元 NEW_N + 两条边（0→NEW_N、NEW_N→1）+ 子网。
+
+    clock（persist）的白名单默认含 NEW_N —— 即「persist 子网的读出边正是本
+    次声明的 edge」，用来验证校验先模拟。
+    """
+    if allow is None:
+        allow = [NEW_N, READOUT, PHASE_OUT]
+    if edges is None:
+        edges = [{"src": 0, "tgt": NEW_N, "weight": 1.2, "step": 1},
+                 {"src": NEW_N, "tgt": 1, "weight": 1.2, "step": 1}]
+    if neurons is None:
+        neurons = [{"id": NEW_N, "type": "exc", "threshold": 0.8}]
+    return {"version": 1, "neurons": neurons, "edges": edges, "subnets": [
+        {"name": "clock", "neurons": list(RING), "rest_mode": "persist",
+         "ahp_u": 0.0, "allow_out_to": list(allow), "stp": stp, "mode": "live"},
+        {"name": "readout", "neurons": [NEW_N], "ahp_u": 0.0},
+    ]}
+
+
+def test_load_old_config_has_no_topology_keys(tmp_path):
+    """旧配置（无 neurons / edges）：规范化结果与扩展前逐位一致，不含这两个键。"""
+    p = tmp_path / "old.json"
+    p.write_text(json.dumps({"version": 1, "subnets": [{"name": "a", "neurons": [1]}]}),
+                 encoding="utf-8")
+    cfg = sc.load_subnet_config(str(p))
+    assert cfg == {"version": 1, "subnets": [
+        {"name": "a", "neurons": [1], "rest_mode": None, "ahp_u": None,
+         "allow_out_to": [], "stp": "reset", "mode": "live"}]}
+    assert "neurons" not in cfg and "edges" not in cfg
+
+
+def test_load_normalizes_topology(tmp_path):
+    """neurons 按 id 排序去重（同参）、type 归一为短名；edges 去重 + 排序。"""
+    p = tmp_path / "topo.json"
+    p.write_text(json.dumps({
+        "version": 1,
+        "neurons": [{"id": 30, "type": "EXCITATORY", "threshold": 0.8},
+                    {"id": 7, "type": "inh"},
+                    {"id": 30, "type": "exc", "threshold": 0.8}],
+        "edges": [{"src": 30, "tgt": 1, "weight": 1, "step": 2},
+                  {"src": 0, "tgt": 30, "weight": 1.2, "step": 1},
+                  {"src": 0, "tgt": 30, "weight": 1.2, "step": 1}],
+        "subnets": []}), encoding="utf-8")
+    cfg = sc.load_subnet_config(str(p))
+    assert cfg == {
+        "version": 1,
+        "neurons": [{"id": 7, "type": "inh", "threshold": None, "decay": None},
+                    {"id": 30, "type": "exc", "threshold": 0.8, "decay": None}],
+        "edges": [{"src": 0, "tgt": 30, "weight": 1.2, "step": 1},
+                  {"src": 30, "tgt": 1, "weight": 1.0, "step": 2}],
+        "subnets": []}
+    # save → load 往返一致；config_to_json 也输出拓扑
+    p2 = tmp_path / "roundtrip.json"
+    sc.save_subnet_config(str(p2), cfg)
+    assert sc.load_subnet_config(str(p2)) == cfg
+    assert json.loads(sc.config_to_json(cfg)) == cfg
+
+
+@pytest.mark.parametrize("bad,needle", [
+    ({"version": 1, "neurons": "x", "subnets": []}, "neurons"),
+    ({"version": 1, "neurons": ["x"], "subnets": []}, "对象"),
+    ({"version": 1, "neurons": [{"type": "exc"}], "subnets": []}, "id"),
+    ({"version": 1, "neurons": [{"id": -1, "type": "exc"}], "subnets": []}, "不能为负"),
+    ({"version": 1, "neurons": [{"id": 1, "type": "foo"}], "subnets": []}, "type"),
+    ({"version": 1, "neurons": [{"id": 1}], "subnets": []}, "type"),
+    ({"version": 1, "neurons": [{"id": 1, "type": "exc", "threshold": 0}], "subnets": []},
+     "threshold"),
+    ({"version": 1, "neurons": [{"id": 1, "type": "exc", "threshold": "1"}], "subnets": []},
+     "threshold"),
+    ({"version": 1, "neurons": [{"id": 1, "type": "exc", "decay": 1.5}], "subnets": []},
+     "decay"),
+    ({"version": 1, "neurons": [{"id": 1, "type": "exc", "bias": 1}], "subnets": []},
+     "未知字段"),
+    ({"version": 1, "neurons": [{"id": 1, "type": "exc"}, {"id": 1, "type": "inh"}],
+      "subnets": []}, "重复"),
+    ({"version": 1, "edges": "x", "subnets": []}, "edges"),
+    ({"version": 1, "edges": [{"src": 1, "tgt": 1, "weight": 1.0, "step": 1}],
+      "subnets": []}, "不能相同"),
+    ({"version": 1, "edges": [{"src": 1, "tgt": 2, "weight": 0, "step": 1}],
+      "subnets": []}, "weight"),
+    ({"version": 1, "edges": [{"src": 1, "tgt": 2, "step": 1}], "subnets": []}, "weight"),
+    ({"version": 1, "edges": [{"src": 1, "tgt": 2, "weight": 1.0, "step": 7}],
+      "subnets": []}, "step"),
+    ({"version": 1, "edges": [{"src": 1, "tgt": 2, "weight": 1.0, "step": 0}],
+      "subnets": []}, "step"),
+    ({"version": 1, "edges": [{"src": 1, "tgt": 2, "weight": 1.0}], "subnets": []},
+     "step"),
+    ({"version": 1, "edges": [{"src": 1, "tgt": 2, "weight": 1.0, "step": 1, "x": 1}],
+      "subnets": []}, "未知字段"),
+    ({"version": 1, "edges": [{"src": 1, "tgt": 2, "weight": 1.0, "step": 1},
+                              {"src": 1, "tgt": 2, "weight": 2.0, "step": 1}],
+      "subnets": []}, "重复"),
+    ({"version": 1, "edges": [{"src": 1, "tgt": 2, "weight": 1.0, "step": 1},
+                              {"src": 1, "tgt": 2, "weight": 1.0, "step": 2}],
+      "subnets": []}, "重复"),
+    ({"version": 1, "edge": [], "subnets": []}, "未知顶层字段"),
+])
+def test_load_rejects_invalid_topology(tmp_path, bad, needle):
+    p = tmp_path / "bad_topo.json"
+    p.write_text(json.dumps(bad), encoding="utf-8")
+    with pytest.raises(ValueError) as ei:
+        sc.load_subnet_config(str(p))
+    assert needle in str(ei.value), str(ei.value)
+
+
+@pytest.mark.parametrize("cls,runtime", CASES)
+def test_old_config_without_topology_unchanged(cls, runtime, monkeypatch):
+    """无 neurons / edges 的旧配置：行为与扩展前一致，新键为 0 / 空。"""
+    monkeypatch.setenv("BRAIN_SNN_RUNTIME", runtime)
+    net = _build(cls)
+    res = sc.apply_subnet_config(net, _clock_cfg())
+    assert res["applied"] == ["clock", "readout"]
+    assert res["neurons_created"] == [] and res["edges_created"] == []
+    assert res["edges_existing"] == 0
+    assert len(net.neurons) == N_NEURONS and net.num_neurons == N_NEURONS
+    assert net.subnet_rest == {"clock": "persist"}
+    assert net._persist_ids() == frozenset(RING)
+
+
+@pytest.mark.parametrize("cls,runtime", CASES)
+def test_apply_topology_build_from_scratch(cls, runtime, monkeypatch):
+    """扩展配置从零建：新神经元（id 30 在 N=24 的网里不存在）→ 2 条边 → 子网。"""
+    monkeypatch.setenv("BRAIN_SNN_RUNTIME", runtime)
+    net = _build(cls)
+    assert len(net.neurons) == N_NEURONS
+    cfg = _topo_cfg()
+    assert sc.validate_subnet_config(net, cfg) == []
+    res = sc.apply_subnet_config(net, cfg)
+    assert res["errors"] == [] and res["applied"] == ["clock", "readout"]
+    assert net._persist_ids_cache is None            # P 缓存被置空（先查再读）
+    assert res["neurons_created"] == [NEW_N]
+    assert res["edges_created"] == [[0, NEW_N], [NEW_N, 1]]
+    assert res["edges_existing"] == 0
+    assert res["mode"] == {"clock": "live", "readout": "live"}
+    # 拓扑真的落地了
+    assert len(net.neurons) == NEW_N + 1 and net.num_neurons == NEW_N + 1
+    n30 = net.neurons[NEW_N]
+    assert n30.id == NEW_N and n30.neuron_type == NeuronType.EXCITATORY
+    assert n30.threshold == pytest.approx(0.8) and n30.decay == pytest.approx(0.95)
+    c1 = net.out_edges[0][NEW_N]
+    c2 = net.out_edges[NEW_N][1]
+    assert c1.weight == pytest.approx(1.2) and c1.step == 1
+    assert c2.weight == pytest.approx(1.2) and c2.step == 1
+    assert net.in_edges[NEW_N][0] is c1 and net.in_edges[1][NEW_N] is c2
+    # 子网状态
+    assert net.subnet_rest == {"clock": "persist"}
+    assert net.subnet_ahp == {"clock": 0.0, "readout": 0.0}
+    assert net.subnet_out_allow == {"clock": frozenset({NEW_N, READOUT, PHASE_OUT})}
+    assert net._persist_ids() == frozenset(RING)
+    assert [net.neurons[i].subnet for i in RING] == ["clock"] * 3
+    assert n30.subnet == "readout" and n30.ahp_u == 0.0
+    assert net.neurons[INP].subnet == ""
+    # 新读出真的参与传播：环 0 放电 → NEW_N（阈值 0.8，w=1.2）下一拍放电
+    wins = [_run_window(net, [INP, SEED])] + [_run_window(net, [INP]) for _ in range(2)]
+    r0 = _ticks_of(wins, (0,))
+    ro = _ticks_of(wins, (NEW_N,))
+    assert r0 and ro and all((t - 1) in r0 for t in ro)
+    for w in wins[1:]:
+        assert w["rest"]["fallback_reset"] is False
+        assert w["rest"]["persist_neurons"] == 3
+
+
+@pytest.mark.parametrize("cls,runtime", CASES)
+def test_topology_apply_idempotent(cls, runtime, monkeypatch):
+    monkeypatch.setenv("BRAIN_SNN_RUNTIME", runtime)
+    net = _build(cls)
+    cfg = _topo_cfg()
+    r1 = sc.apply_subnet_config(net, cfg)
+    s1 = _full(net)
+    assert r1["neurons_created"] == [NEW_N] and len(r1["edges_created"]) == 2
+    assert r1["edges_existing"] == 0
+    r2 = sc.apply_subnet_config(net, cfg)
+    assert r2["neurons_created"] == [] and r2["edges_created"] == []
+    assert r2["edges_existing"] == 2
+    assert r2["applied"] == r1["applied"] and r2["errors"] == []
+    assert r2["mode"] == r1["mode"] and r2["stp_off_edges"] == r1["stp_off_edges"]
+    assert _full(net) == s1
+    assert sc.validate_subnet_config(net, cfg) == []      # 校验同样幂等
+
+
+@pytest.mark.parametrize("cls,runtime", CASES)
+def test_topology_errors_are_atomic(cls, runtime, monkeypatch):
+    """拓扑 / 已存在参数 / 越权边任一错误：strict 与 non-strict 都零创建。"""
+    monkeypatch.setenv("BRAIN_SNN_RUNTIME", runtime)
+    net = _build(cls)
+    snap0 = _full(net)
+    cases = [
+        # 端点 999 既不在现有网络里，也没在本次声明的 neurons 里
+        ({"edges": [{"src": 0, "tgt": NEW_N, "weight": 1.2, "step": 1},
+                    {"src": NEW_N, "tgt": 999, "weight": 1.2, "step": 1}]}, "999"),
+        # 已存在神经元类型不一致（0 是 EXC）
+        ({"neurons": [{"id": NEW_N, "type": "exc"}, {"id": 0, "type": "inh"}]},
+         "不一致"),
+        # 已存在神经元阈值不一致（PHASE_OUT = 1.5）
+        ({"neurons": [{"id": NEW_N, "type": "exc"},
+                      {"id": PHASE_OUT, "type": "exc", "threshold": 2.0}]},
+         "threshold"),
+        # 已存在边权重不一致（0→READOUT 是 1.2）
+        ({"edges": [{"src": 0, "tgt": READOUT, "weight": 2.0, "step": 1}]}, "weight"),
+        # 已存在边 step 不一致（0→READOUT step=1）
+        ({"edges": [{"src": 0, "tgt": READOUT, "weight": 1.2, "step": 2}]}, "step"),
+    ]
+    for patch, needle in cases:
+        cfg = _topo_cfg()
+        for key in ("neurons", "edges", "allow"):
+            if key in patch:
+                if key == "allow":
+                    cfg["subnets"][0]["allow_out_to"] = list(patch[key])
+                else:
+                    cfg[key] = patch[key]
+        msgs = sc.validate_subnet_config(net, cfg)
+        assert any(needle in m for m in msgs), (needle, msgs)
+        for strict in (True, False):
+            res = sc.apply_subnet_config(net, cfg, strict=strict)
+            assert res["applied"] == [] and res["mode"] == {}
+            assert res["errors"] and res["skipped"] == ["clock", "readout"]
+            assert res["neurons_created"] == [] and res["edges_created"] == []
+            assert res["edges_existing"] == 0
+            assert _full(net) == snap0, (needle, strict)
+
+    # 声明了 persist 子网白名单之外的出边（子网级错误）：strict 一样零创建；
+    # non-strict 按既有语义跳过 clock、照常应用 readout（拓扑随之落地）
+    bad = _topo_cfg(edges=[{"src": 0, "tgt": NEW_N, "weight": 1.2, "step": 1}],
+                    allow=[READOUT, PHASE_OUT])
+    msgs = sc.validate_subnet_config(net, bad)
+    assert any("越权" in m for m in msgs), msgs
+    res = sc.apply_subnet_config(net, bad, strict=True)
+    assert res["applied"] == [] and res["errors"] and res["skipped"] == ["clock", "readout"]
+    assert res["neurons_created"] == [] and res["edges_created"] == []
+    assert _full(net) == snap0
+    res2 = sc.apply_subnet_config(net, bad, strict=False)
+    assert res2["applied"] == ["readout"] and res2["skipped"] == ["clock"]
+    assert res2["errors"] and res2["neurons_created"] == [NEW_N]
+    assert net.subnet_rest == {} and net.neurons[NEW_N].subnet == "readout"
+
+
+@pytest.mark.parametrize("cls", CLASSES)
+def test_validate_simulates_declared_edges(cls, monkeypatch):
+    """校验把声明拓扑算进虚拟拓扑：persist 读出边不误报，白名单外照样报越权。"""
+    monkeypatch.setenv("BRAIN_SNN_RUNTIME", "objects")
+    net = _build(cls)
+    snap0 = _full(net)
+    # 网上还没有 0→NEW_N 这条边，但本次声明了，且 NEW_N 在 allow_out_to 里 → 合法
+    assert sc.validate_subnet_config(net, _topo_cfg()) == []
+    # allow_out_to 不含 NEW_N → 声明的那条边就是越权出边
+    msgs = sc.validate_subnet_config(net, _topo_cfg(allow=[READOUT, PHASE_OUT]))
+    assert any("越权" in m and "(%d, %d)" % (0, NEW_N) in m for m in msgs), msgs
+    # 只声明边、不声明神经元 NEW_N → 端点不在现有网络 ∪ 声明的 neurons 里
+    msgs2 = sc.validate_subnet_config(net, _topo_cfg(neurons=[]))
+    assert any(str(NEW_N) in m for m in msgs2), msgs2
+    # 非 persist 子网的出边不受白名单约束：readout(30) → 主网(16) 的声明边合法
+    ok2 = _topo_cfg(edges=[{"src": 0, "tgt": NEW_N, "weight": 1.2, "step": 1},
+                           {"src": NEW_N, "tgt": INP, "weight": 1.2, "step": 1}])
+    assert sc.validate_subnet_config(net, ok2) == []
+    assert _full(net) == snap0                      # 校验不改 snn
+
+
+@pytest.mark.parametrize("cls", CLASSES)
+def test_apply_topology_only_no_subnets(cls, monkeypatch):
+    """只声明拓扑、subnets 为空：照样落地（applied=[]），再 apply 幂等。"""
+    monkeypatch.setenv("BRAIN_SNN_RUNTIME", "objects")
+    net = _build(cls)
+    cfg = {"version": 1,
+           "neurons": [{"id": NEW_N, "type": "exc"}],
+           "edges": [{"src": 0, "tgt": NEW_N, "weight": 1.2, "step": 1}],
+           "subnets": []}
+    res = sc.apply_subnet_config(net, cfg)
+    assert res["applied"] == [] and res["errors"] == []
+    assert res["neurons_created"] == [NEW_N]
+    assert res["edges_created"] == [[0, NEW_N]]
+    assert net.neurons[NEW_N].threshold == pytest.approx(1.0)      # 缺省 1.0
+    assert net.neurons[NEW_N].decay == pytest.approx(0.95)         # 缺省 0.95
+    res2 = sc.apply_subnet_config(net, cfg)
+    assert res2["neurons_created"] == [] and res2["edges_created"] == []
+    assert res2["edges_existing"] == 1
+
+
+@pytest.mark.parametrize("cls", CLASSES)
+def test_apply_creates_unused_placeholder_slot(cls, monkeypatch):
+    """id 在 neurons 列表里但从未用过的占位槽：视为不存在 → add_neuron 创建。"""
+    monkeypatch.setenv("BRAIN_SNN_RUNTIME", "objects")
+    net = _build(cls)
+    assert len(net.neurons) == N_NEURONS
+    assert 10 not in net._registered_at
+    assert not (net.out_edges.get(10) or {}) and not (net.in_edges.get(10) or {})
+    cfg = {"version": 1,
+           "neurons": [{"id": 10, "type": "inh"}],
+           "edges": [{"src": 10, "tgt": INP, "weight": 1.0, "step": 1}],
+           "subnets": [{"name": "inh", "neurons": [10], "ahp_u": 0.0}]}
+    assert sc.validate_subnet_config(net, cfg) == []
+    r1 = sc.apply_subnet_config(net, cfg)
+    assert r1["errors"] == [] and r1["applied"] == ["inh"]
+    assert r1["neurons_created"] == [10] and r1["edges_created"] == [[10, INP]]
+    assert net.neurons[10].neuron_type == NeuronType.INHIBITORY
+    assert net.neurons[10].subnet == "inh" and net.neurons[10].ahp_u == 0.0
+    assert 10 in net._registered_at
+    r2 = sc.apply_subnet_config(net, cfg)            # 第二次：占位已被登记 → 幂等
+    assert r2["neurons_created"] == [] and r2["edges_created"] == []
+    assert r2["edges_existing"] == 1
+    # 已登记的非占位神经元不能改类型：把 10 声明成 exc → 报错且不改
+    bad = {"version": 1, "neurons": [{"id": 10, "type": "exc"}], "subnets": []}
+    msgs = sc.validate_subnet_config(net, bad)
+    assert any("不一致" in m for m in msgs), msgs
+    res = sc.apply_subnet_config(net, bad)
+    assert res["errors"] and res["neurons_created"] == []
+    assert net.neurons[10].neuron_type == NeuronType.INHIBITORY
+
+
+@pytest.mark.parametrize("cls", CLASSES)
+def test_topology_rollback_on_unexpected_error(cls, monkeypatch):
+    """应用途中 set_subnet 意外抛错：本次新建的边 / 神经元 / 登记表一并回滚。"""
+    monkeypatch.setenv("BRAIN_SNN_RUNTIME", "objects")
+    net = _build(cls)
+    snap0 = _full(net)
+
+    def _boom(*a, **k):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(cls, "set_subnet", _boom)
+    with pytest.raises(RuntimeError):
+        sc.apply_subnet_config(net, _topo_cfg())
+    monkeypatch.undo()
+    assert _full(net) == snap0
+    assert len(net.neurons) == N_NEURONS and NEW_N not in net.out_edges
+    assert NEW_N not in net._registered_at

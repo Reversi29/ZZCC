@@ -118,6 +118,8 @@ class Neuron:
     # （按名字索引），神经元只记名字。
     # 落盘（2026-12-31）：to_dict 仅对 subnet != "" 的神经元写 "subnet" 键
     # （不写空串，避免 45k 神经元存档膨胀）；旧存档无此键 → 默认 ""。
+    # bin 存档（2026-12-31 补）：定长记录装不下这些字段 → meta 顶层旁表
+    # "neuron_meta"（SNN._neuron_meta_to_dict）带上 subnet/AHP/adapt。
     subnet: str = ""
 
     # ── 放电适应（AHP / spike-frequency adaptation，2026-12-31）──
@@ -1987,6 +1989,9 @@ class SNN:
         self._shadow_stats: Dict[str, dict] = {}        # 子网名 → 累计统计
         self._shadow_window_cur: Optional[dict] = None  # 当前推理窗累加器
         self._shadow_last_fire: Dict[int, int] = {}     # P 神经元 → 最近放电 tick
+        # P 神经元 → 上一窗最后一次放电 tick（跨窗周期样本：窗口短于时钟周期时
+        # 同窗内每个 P 神经元只放一次，窗内样本为空 → 周期算不出来）
+        self._shadow_prev_window_fire: Dict[int, int] = {}
         # persist_hidden：active 读出（get_active_neurons）是否隐藏 persist 子网。
         # env BRAIN_SNN_PERSIST_HIDDEN，默认 "0"=关闭（零行为变化）。运行期显示开关，
         # 不落盘；只影响 get_active_neurons，其他读出路径不动。
@@ -2347,6 +2352,7 @@ class SNN:
                         _need.discard(_nid)
                         if not _need:
                             break
+            self._shadow_prev_window_fire = {}  # 开启瞬间无「上一窗」可参照
             self._shadow_window_cur = None
         elif (not new) and prev:
             self._shadow_roll_window()          # 结算当前窗口（若有）
@@ -2355,6 +2361,7 @@ class SNN:
     def reset_shadow_stats(self) -> None:
         """清空影子统计（不改变 shadow_mode）。"""
         self._shadow_stats = {}
+        self._shadow_prev_window_fire = {}
         self._shadow_window_cur = None
 
     def shadow_stats(self) -> dict:
@@ -2474,9 +2481,16 @@ class SNN:
         p_fired = [nid for nid in fired_this_step if nid in P]
         if not p_fired:
             return
-        for nid in p_fired:
-            _lf[int(nid)] = int(t)
         cur = self._shadow_window_cur
+        prev_w = self._shadow_prev_window_fire
+        for nid in p_fired:
+            _p = prev_w.get(int(nid))
+            if _p is not None and cur is not None and (int(t) - int(_p)) > 0:
+                # 跨窗周期样本（2026-12-31）：窗口短于时钟周期时（真实网 2 节点
+                # 环周期 10、窗长 10），同窗内每个 P 神经元只放一次 → 窗内样本为空，
+                # 周期恒 None。用「该神经元上一窗最后一次放电」补上样本。
+                cur.setdefault("p_gaps", []).append(int(t) - int(_p))
+            _lf[int(nid)] = int(t)
         if cur is not None:
             cur["clock_fires"] = int(cur["clock_fires"]) + len(p_fired)
             cur["p_ticks"].append(int(t))
@@ -2507,10 +2521,15 @@ class SNN:
         try:
             ticks = cur.get("p_ticks") or []
             by_nid = cur.get("p_fires_by_nid") or {}
+            # 下一窗的跨窗周期样本基准：各 P 神经元本窗末次放电 tick
+            # （本窗未放电的神经元不保留，避免下一窗拿陈旧 tick 算出超大间隔）
+            self._shadow_prev_window_fire = {
+                int(k): int(v[-1]) for k, v in by_nid.items() if v}
             diffs = []
             for ts in by_nid.values():
                 for a, b in zip(ts, ts[1:]):
                     diffs.append(int(b) - int(a))
+            diffs.extend(int(g) for g in (cur.get("p_gaps") or []))
             period = _shadow_mode_int(diffs)
             cad = [int(b) - int(a) for a, b in zip(ticks, ticks[1:])]
             cadence = _shadow_mode_int(cad)
@@ -2559,7 +2578,7 @@ class SNN:
                     st.get("readout_events_total", 0)) + int(rec["readout_events"])
                 if rec["fallback_reset"]:
                     st["fallback_windows"] = int(st.get("fallback_windows", 0)) + 1
-                if rec["clock_period"] is not None and rotating:
+                if rec["clock_period"] is not None and (rotating or cadence is not None):
                     st["period_ok_windows"] = int(st.get("period_ok_windows", 0)) + 1
                 st["clock_period"] = period
                 st["clock_cadence"] = cadence
@@ -3214,6 +3233,7 @@ class SNN:
         temporal_weights: Optional[List[Dict[int, float]]] = None,
         deadline_s: Optional[float] = None,
         tick_budget: Optional[int] = None,
+        triggers: Optional[Dict[int, float]] = None,
     ) -> tuple[dict[int, bool], bool, dict[int, int]]:
         """融合推理+微学习的单步计算。
 
@@ -3246,6 +3266,11 @@ class SNN:
                 超时，结果整块被丢，白烧 CPU 还丢回复）。
             tick_budget: tick 硬上限（确定性，可复现；None/0 = 不限）。
                 与 deadline_s 互补：tick 预算保证跨机器一致，墙钟兜底机器负载。
+            triggers: 声明式触发 {neuron_id: 强度}（2026-12-31；region 按子网配置
+                的 ``firings`` 决定）。注入语义与 input_neurons 相同（膜电位
+                += 强度、gain=1.0、向量化同步），但发生在 ``_prepare_rest()``
+                **之后**——若在开窗前注入，relax 沉降会把注入漏电吃掉（种子
+                必须和外部输入一样在静默判定完成后才落地）。None = 零变化。
 
         Returns:
             (outputs, boundary_detected, window_fires)
@@ -3283,6 +3308,27 @@ class SNN:
             self._needs_sync = True
         if weights:
             self.inject_weighted(weights)
+        # 声明式触发（2026-12-31）：在静默沉降之后、主循环之前注入；语义与
+        # input_neurons 完全一致（gain=1.0，不放大该神经元的出边增益）。
+        _applied_triggers: dict[int, float] = {}
+        if triggers:
+            for _nid, _ts in triggers.items():
+                try:
+                    _nid_i = int(_nid)
+                    _ts_f = float(_ts)
+                except (TypeError, ValueError):
+                    continue
+                if _ts_f <= 0.0 or _nid_i < 0 or _nid_i >= self.num_neurons:
+                    continue
+                self.neurons[_nid_i].membrane += _ts_f
+                self.neurons[_nid_i].gain = 1.0
+                _push = getattr(self, "_push_persist_inject", None)
+                if _push is not None:
+                    _push(_nid_i, _ts_f)
+                _applied_triggers[_nid_i] = _ts_f
+            if _applied_triggers and hasattr(self, "_needs_sync"):
+                self._needs_sync = True
+        self._last_triggers = _applied_triggers
 
         # STP 短时程可塑性：每次推理周期从零开始（不跨周期残留）。
         # 生产真实模式 dt=10 + 不应期，单次推理内每神经元至多放电一次，
@@ -3691,6 +3737,53 @@ class SNN:
         d["edges"] = edges
         return d
 
+    def _neuron_meta_to_dict(self) -> dict:
+        """神经元级旁表：定长记录装不下的神经元字段 → {str(nid): {字段: 值}}。
+
+        为什么要旁表（2026-12-31）：bin 的神经元定长记录（72B）只装
+        id/type/threshold/decay/refractory/…，没有 subnet / AHP / adapt；
+        write_bin 把 neurons 列表重编码成定长记录，per-neuron 的 "subnet"
+        键会被直接丢掉（线上实测：clock 子网 2 个神经元读回 subnet 全是 ""）。
+        meta 区天然保存所有顶层键，放这里「整体 write_bin」与「netstore
+        增量 write_meta」两条写路径都自动覆盖，且不用改记录布局 / 版本号。
+
+        只写「偏离派生值」的字段（控体积：45k 神经元默认全网零条目）：
+        - subnet          非空才写（空串 = 主网，不写）；
+        - ahp_u           只在与派生值 subnet_ahp.get(subnet, 全局 ahp_u)
+                          不同时写——子网级 AHP 由 subnet_ahp + _apply_ahp 重建；
+        - ahp_tau/ahp_max 只在与全局值不同时写；
+        - adapt           非 0 才写（放电后阈值上抬的瞬态量）。
+        旧存档无此键 → from_dict 用默认值（等价现状）。
+        """
+        out: dict = {}
+        gu = float(self.ahp_u)
+        gt = int(self.ahp_tau)
+        gm = float(self.ahp_max)
+        sub_ahp = getattr(self, "subnet_ahp", None) or {}
+        for n in self.neurons:
+            e = None
+            if n.subnet:
+                e = {"subnet": n.subnet}
+            if n.ahp_u != (float(sub_ahp.get(n.subnet, gu)) if sub_ahp else gu):
+                if e is None:
+                    e = {}
+                e["ahp_u"] = n.ahp_u
+            if n.ahp_tau != gt:
+                if e is None:
+                    e = {}
+                e["ahp_tau"] = int(n.ahp_tau)
+            if n.ahp_max != gm:
+                if e is None:
+                    e = {}
+                e["ahp_max"] = n.ahp_max
+            if n.adapt:
+                if e is None:
+                    e = {}
+                e["adapt"] = n.adapt
+            if e is not None:
+                out[str(n.id)] = e
+        return out
+
     def _meta_dict(self) -> dict:
         """除 neurons / edges 之外的元数据（二进制存档 meta 区 + JSON 顶层键）。
 
@@ -3814,6 +3907,12 @@ class SNN:
         if _so:
             d["subnet_out_allow"] = {str(k): sorted(int(i) for i in v)
                                      for k, v in _so.items() if v}
+        # 神经元级旁表（subnet / AHP / adapt）：bin 定长记录装不下的字段。
+        # 仅在有非派生值时写（全网默认 → 整键不出现，存档零膨胀）。
+        # 向后兼容：旧存档无此键 → from_dict 用默认值（等价现状）。
+        _nm = self._neuron_meta_to_dict()
+        if _nm:
+            d["neuron_meta"] = _nm
         return d
 
     @classmethod
@@ -3981,10 +4080,60 @@ class SNN:
                     _allow_map[str(k)] = _ids
             net.subnet_out_allow = _allow_map
         net._persist_ids_cache = None
+
+        # 神经元级旁表恢复（subnet / AHP / adapt，2026-12-31）：bin 的定长
+        # 记录装不下这些字段，to_dict 把它们写进 meta 顶层 "neuron_meta"；
+        # JSON 存档同样带此键（per-neuron "subnet" 键仍在，两种都认）。
+        # 分两步（顺序要紧）：先恢复 subnet，再按 subnet_ahp 派生 ahp_u，
+        # 最后才写旁表里的逐神经元显式 ahp_*（显式值优先于派生值）。
+        # 向后兼容：旧存档无此键 → 全默认（等价现状）。
+        _nm = data.get("neuron_meta") or {}
+        _nm_entries = []
+        if isinstance(_nm, dict) and _nm:
+            _sub_changed = False
+            for _k, _mv in _nm.items():
+                try:
+                    _nid = int(_k)
+                except (TypeError, ValueError):
+                    continue
+                if not isinstance(_mv, dict) or _nid < 0 or _nid >= len(net.neurons):
+                    continue
+                _n = net.neurons[_nid]
+                if _n.id != _nid:   # 空洞/错位：宁可跳过也不写错神经元
+                    continue
+                _s = _mv.get("subnet")
+                if _s is not None and str(_s) != _n.subnet:
+                    _n.subnet = str(_s)
+                    _sub_changed = True
+                _nm_entries.append((_n, _mv))
+            if _sub_changed:
+                net._persist_ids_cache = None
         if net.subnet_ahp:
             # 子网级 AHP 覆写（逐个设 neu.ahp_u）。_apply_ahp 尊重 subnet_ahp，
             # 故 SNN.load / load_snn 末尾的 set_ahp(全局值) 不会把子网值盖回全局。
             net._apply_ahp()
+        for _n, _mv in _nm_entries:
+            # 逐字段容错：一个坏字段不拖累同条目的其它字段
+            try:
+                if "ahp_u" in _mv:
+                    _n.ahp_u = max(0.0, float(_mv["ahp_u"]))
+            except (TypeError, ValueError):
+                pass
+            try:
+                if "ahp_tau" in _mv:
+                    _n.ahp_tau = max(1, int(_mv["ahp_tau"]))
+            except (TypeError, ValueError):
+                pass
+            try:
+                if "ahp_max" in _mv:
+                    _n.ahp_max = max(0.0, float(_mv["ahp_max"]))
+            except (TypeError, ValueError):
+                pass
+            try:
+                if "adapt" in _mv:
+                    _n.adapt = float(_mv["adapt"])
+            except (TypeError, ValueError):
+                pass
 
         for ed in data.get("edges", []):
             # 向后兼容：旧文件用 delay 键，新文件用 step 键

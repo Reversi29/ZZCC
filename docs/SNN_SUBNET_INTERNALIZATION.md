@@ -7,7 +7,7 @@
 > 配套工具：`services/interface/tools/snn_subnet_audit.py`（离线审计，只读网络）。
 > 相关机制代码：`services/interface/services/brain/snn.py`（基类）、`snn_vectorized.py`（线上路径）、
 > `snn_region.py`（整合/开关）。
-> 最近更新：2026-12-31（HEAD `6327bde`）。
+> 最近更新：2026-12-31（firings 声明式触发 + 拓扑声明 neurons/edges；HEAD `0896cfc` 之上）。
 
 ---
 
@@ -147,9 +147,13 @@ docker exec nebula-interface sh -c 'cd /app && PYTHONPATH=/app python tools/snn_
      errs = sc.validate_subnet_config(net, cfg)`，返回错误消息列表（`[]` = 可应用），不抛异常、不改 `net`。
      实测审计工具产出的 `suggested_config` 在真实网副本上 `validate_subnet_config` 返回 `[]`。
   4. **应用**：`res = sc.apply_subnet_config(net, cfg, strict=True)`，返回
-     `{applied, errors, skipped, mode, stp_off_edges, warnings}`；`strict=True` 时任一错误**一个子网都不动**
+     `{applied, errors, skipped, mode, stp_off_edges, warnings, neurons_created, edges_created,
+     edges_existing, firings}`；`strict=True` 时任一错误**一个神经元/一条边/一个子网都不动**
      （`snn` 零改动）。落盘/加载：`sc.save_subnet_config(path, cfg)`（原子写）、`sc.load_subnet_config(path)`
-     （不存在 → `None`；非法 → `ValueError`）；从活网导出：`sc.dump_subnet_config(net)`。
+     （不存在 → `None`；非法 → `ValueError`）；从活网导出：`sc.dump_subnet_config(net)`（只导 subnets）。
+     **拓扑声明**（可选顶层 `neurons` / `edges`）：`ensure` 语义（不存在才建；已存在则 type/threshold/
+     decay/weight/step 必须与声明一致，否则报错——不静默改）；**声明式触发**（可选顶层 `firings`）：
+     见 §5.1 的 firings 表。
   5. **原子校验**：用审计工具的结构项 + 一条 `pytest.raises(ValueError)` 断言（§5.3 模板）。
 - **通过标准**：`structure` = PASS（含 `allow_out_to` 清单非空/显式为空）；`set_subnet` 在
   「不带白名单 / 白名单不全 / 白名单含非法 id」三种情况下都 `ValueError` 且状态不变；
@@ -181,6 +185,18 @@ docker exec nebula-interface sh -c 'cd /app && PYTHONPATH=/app python tools/snn_
     读出有残余膜电位（`quench=0.2` 后仍 ≥ 阈值）。
   - 相位不单值 → 读出被多相位触发：`decay≈0.2 / refractory=0` 重调（§4 坑 3）。
   - 决策不一致 → 影子开关没接上（读出边仍在传播），回到"读出边静音"。
+- **实测读数样例（2026-12-31 线上首轮，`clock` 子网 `[22234,22235]` + 种子 `22270` + 读出 `208`）**：
+  - `status()["subnet_config"]`：`applied=["clock","readout"]`、`errors=[]`、`neurons_created=[22270]`、
+    `edges_created=[[22234,208],[22270,22234]]`、`firings=[{neurons:[22270],strength:2.0,if_quiet:true,quiet_ticks:20}]`；
+    `firing_state=[{window:12,fired:1,last_fire_window:1,last_skip:"not_quiet"}]`（首窗踢一次，之后时钟自持）。
+  - `status()["subnet_shadow"]`：`readout_fires=0`（影子静音生效）、`fallback_windows=0`、`phase_hist={"1":N}`
+    单值、`by_target={"208":N}`、`readout_ticks` 间隔 5–6 拍；`period_ok_windows=11/12`。
+  - **注意 `clock_period` 会被「旧实验遗留入边」拉低**：线上 22234 除环边（`→22235 step6` / `←22235 step5`，
+    理论周期 11）外还挂着 `22251/22254/22262` 兴奋、`22250/22252` 抑制（都是之前时钟实验留下的邻居）。
+    主网活跃时这些邻居会额外推 22234 放电 → 观测到的周期众数变成 5–6（`clock_cadence=5`）。这不是子网机制
+    的问题，而是候选区没清干净：内化前应确认候选 SCC 的**入边**也干净（`structure` 审计只看出边）。
+  - 离线副本（主网静默）同一配置 6 窗：`clock_period=10`、`clock_cadence=5`、`rotating=false`、
+    `phase_hist={"1":6}`、`events_dropped=6`、`readout_fires=0`、`period_ok_windows=5/6`。
 
 ### S3 上线（`mode: "live"` + 消费者 + 灰度与回滚）
 
@@ -228,6 +244,7 @@ docker exec nebula-interface sh -c 'cd /app && PYTHONPATH=/app python tools/snn_
 | 8 | □ 回归测试通过 | `pytest -q services/brain/test_snn_*.py` | 全绿 |
 | 9 | □ 线上冒烟通过（一次真实推理后 settle/fallback 正常） | 线上日志/看板 | 正常 |
 | 10 | □ 看板有数（settle_ticks / fallback / 读出事件 / 相位直方图） | 看板 | 有 |
+| 11 | □ 时钟有种子（否则 persist 子网从不动）；种子用 `if_quiet` 只在静默时踢 | `status()["subnet_config"]["firing_state"]` | `fired>0` 且后续 `last_skip="not_quiet"` |
 
 ---
 
@@ -280,12 +297,28 @@ docker exec nebula-interface sh -c 'cd /app && PYTHONPATH=/app python tools/snn_
     要用就得先补一条 P→readout 边（审计 `--synth-readout` 只做试算，不改存档）。
 12. **窗口预算**：每窗 10 tick（`early_stop_stable_n=0`）；`settle_ticks` 也占 tick（`net.time` 会推进）。
     真实网 relax 实测 `settle_ticks=16`（首窗 0，因加载后已静默）。周期 ≫ 窗长时每窗只看到 1–2 拍。
-13. **`mode: "shadow"` 目前仅记录**：`apply_subnet_config` 原样应用，`shadow` 只写进返回值的 `mode` 映射，
-    不做「读出边静音」——影子语义的开关由 `SNNRegion` 整合时接（并行子任务 `shadow-observe`）。
-    配置里写 `shadow` ≠ 读出边不传播；验证影子语义要看 `SNNRegion` 侧的行为 + 逐窗决策比对。
+13. **`mode: "shadow"` 的开关在 region 侧**：`apply_subnet_config` 只把 `mode` 写进返回值；真正
+    「读出边静音」由 `SNNRegion._apply_subnet_config_on_load()` 在检测到任一子网 `mode=="shadow"` 时调
+    `snn.set_shadow_mode(True)`（env `BRAIN_SNN_SUBNET_SHADOW=1` 也可全局开）。**直接调
+    `apply_subnet_config(net, cfg)` 不会开影子**——验证影子语义要经 region 或手动 `set_shadow_mode(True)`。
 14. **同一批里两个 persist 子网互相有边**：`set_subnet` 的越权检查按「调用时刻」的 P 集合算，逐个调用会误报。
     `apply_subnet_config` 已处理（先把指向尚未应用的 persist 子网的落点临时并入白名单，全部应用完再按真实
     白名单重放）；**自己手写 `set_subnet` 循环时**要按同样顺序（先划靶、或先把互相的落点写进白名单）。
+15. **persist 子网不会自己放电（没有种子 = 静默）**：真实网 22234/22235 `fire_count=0`、无入边激励 →
+    影子统计 `subnets` 为空。**种子只能「首窗 / 静默时踢一次」**：clock-seed 实测每窗踢一次会破坏节拍
+    （窗长 26 tick 不是周期 10 的整数倍 → 相位逐窗漂移 6，叠成 gap=1 双放）；首窗踢一次后时钟跨窗自由
+    连续（周期 10、事件间隔 5、读出每窗 1 次、相位恒 1）。→ 配置里用 `firings` 的 `if_quiet: true`
+    （时钟在响就不踢），`max_total` 只是保险丝。
+16. **`firings` 的注入必须在静默沉降之后**：`SNNRegion._collect_firings()` 在 `step_with_learning`
+    之前算好 `{nid: strength}`，由 `step_with_learning(..., triggers=...)` 在 `_prepare_rest()` **之后**
+    注入（与 `input_neurons` 同语义：膜电位 += 强度、gain=1.0、向量化同步）。若自己调 `inject_input`
+    在开窗前注入，relax 沉降会把注入漏电吃掉。`firings` 的计数（`max_total` / `every_n`）是**每进程**
+    内存计数（进程重启 / `reload_subnet_config()` 清零）；`status()["subnet_config"]["firing_state"]`
+    看运行态，`_stats["subnet_trigger"]` 是累计值。
+17. **bin 存档丢神经元级字段**：v1 定长记录（72B）不含 `subnet/ahp_u/ahp_tau/ahp_max/adapt` →
+    `SNN._meta_dict()` 旁表 `neuron_meta` 兜底（只写偏离派生值的条目，45k 神经元默认零条目）；旧存档
+    无此键 → 默认值。`load_snn` / `SNN.load` 末尾的 `set_ahp(全局值)` 会把逐神经元 AHP 覆盖重派生
+    （子网级 `subnet_ahp` 仍被尊重）；线上字段全是派生值，不受影响。
 
 ---
 
@@ -342,14 +375,63 @@ docker exec nebula-interface sh -c 'cd /app && PYTHONPATH=/app python tools/snn_
 
 审计工具会直接打印「建议配置 JSON」（`mode` 起步 `shadow`，`stp` 在全局 STP 开启时建议 `off`）。
 
+**带种子 / 读出的完整样例**（2026-12-31 线上配置，`data/snn_subnets.json`；幂等，重启后由 region 重放）：
+
+```json
+{
+  "version": 1,
+  "neurons": [{"id": 208, "type": "exc", "threshold": 1.0}],
+  "edges": [
+    {"src": 15, "tgt": 22234, "weight": 1.2, "step": 1},
+    {"src": 22234, "tgt": 208, "weight": 1.2, "step": 1}
+  ],
+  "firings": [
+    {"neurons": [15], "strength": 2.0, "if_quiet": true, "quiet_ticks": 20,
+     "max_total": 0, "every_n": 0}
+  ],
+  "subnets": [
+    {"name": "clock", "neurons": [22234, 22235], "rest_mode": "persist", "ahp_u": 0.0,
+     "allow_out_to": [208], "stp": "reset", "mode": "shadow"},
+    {"name": "readout", "neurons": [208], "rest_mode": null, "ahp_u": 0.0,
+     "allow_out_to": [], "stp": "reset", "mode": "shadow"}
+  ]
+}
+```
+
+顶层可选键（都可省；省了规范化结果就不含该键，与扩展前逐位一致）：
+
+| 键 | 语义 |
+| --- | --- |
+| `neurons` | 拓扑声明：`[{id, type, threshold?, decay?}]`；`type` 短名 `exc/inh/input/output/mod`；**ensure**（不存在才 `add_neuron`，已存在须 type/threshold/decay 一致，否则报错） |
+| `edges` | 拓扑声明：`[{src, tgt, weight, step}]`（step 1..6）；**ensure**（不存在才 `connect`，已存在须 weight/step 一致，否则报错）；端点须在「现网 ∪ 声明 neurons」 |
+| `firings` | 声明式触发：`[{neurons, strength?, every_n?, max_total?, if_quiet?, quiet_ticks?}]`（见下表） |
+
+| `firings` 字段 | 默认 | 语义 |
+| --- | --- | --- |
+| `neurons` | 必填 | 非空非负整数列表（须在「现网 ∪ 声明 neurons」）；触发时全部注入 |
+| `strength` | `2.0` | 注入强度（>0）；膜电位 += 强度、gain=1.0（与 `input_neurons` 同语义） |
+| `if_quiet` | `false` | true = 仅当「子网时钟静默」才触发（有 P 时看 P 神经元最近 `quiet_ticks` 拍内有无放电；无 P 时看全网 `is_quiescent()`） |
+| `quiet_ticks` | `20` | 静默判据窗口（拍） |
+| `every_n` | `0` | 节流：距上次触发至少间隔 N 个窗口（0=不限） |
+| `max_total` | `0` | 触发次数上限（**每进程**内存计数，0=不限） |
+
+`firings` 只做校验 + 回传：`SNNRegion._collect_firings()` 在 `reason()` / `snn_iterate()` 开窗前按
+`max_total → every_n → if_quiet` 顺序判定，返回 `{nid: strength}` 交给
+`SNN.step_with_learning(..., triggers=...)`（注入发生在 `_prepare_rest()` 沉降之后）。
+`firings` 有错按拓扑错误处理（strict 下什么都不落地）；`dump_subnet_config` 不导出拓扑与 firings。
+
 **加载/校验/应用**（`services/brain/snn_subnet_config.py`，已定稿）：
 `load_subnet_config(path)`（不存在 → `None`，非法 → `ValueError`）/ `validate_subnet_config(snn, cfg)`
 （返回错误列表，不改网）/ `apply_subnet_config(snn, cfg, strict=True)`（返回
-`{applied, errors, skipped, mode, stp_off_edges, warnings}`）/ `dump_subnet_config(snn)` /
-`save_subnet_config(path, cfg)`（原子写）/ `config_to_json(cfg)`。缺省字段：`rest_mode=null`、
-`ahp_u=null`、`allow_out_to=[]`、`stp="reset"`、`mode="live"`；未知字段算错误。
-**注意 `mode` 目前仅记录、不产生行为**（`shadow` 只写进返回值的 `mode` 映射，「只观测不生效」的开关由
-`SNNRegion` 整合时接）——不要以为写 `mode:"shadow"` 就等于读出边静音。
+`{applied, errors, skipped, mode, stp_off_edges, warnings, neurons_created, edges_created,
+edges_existing, firings}`）/ `dump_subnet_config(snn)` / `save_subnet_config(path, cfg)`（原子写）/
+`config_to_json(cfg)`。缺省字段：`rest_mode=null`、`ahp_u=null`、`allow_out_to=[]`、
+`stp="reset"`、`mode="live"`；未知字段（含顶层未知键）算错误。
+**`SNNRegion` 加载后自动应用**（`__init__` 里 `_apply_subnet_config_on_load()`，路径 env
+`BRAIN_SNN_SUBNET_CONFIG` 或 `<config_dir>/snn_subnets.json`；失败不阻断、errors 进
+`status()["subnet_config"]`）；`mode=="shadow"` 的子网 → 打开 `SNN.shadow_mode`（读出边全程静音只记账）；
+`reload_subnet_config()` 运行期重读；`status()["subnet_config"]` 给出 `applied/mode/errors/firings/
+firing_state/neurons_created/edges_created`。
 
 ### 5.2 审计命令
 
@@ -532,3 +614,6 @@ def test_persist_out_edge_requires_allow():
   读出项需先补边（`--synth-readout` 仅试算）。
 - **不做**：不验证"时钟相位对主网决策的因果效应"（那属于 `snn_clock_phase_experiment.py` 的 Q1/Q2/Q3
   与 `shadow-observe` 的观测）；不改线上服务；不 restart/stop 容器。
+- **`firings` 计数是每进程内存态**：进程重启 / `reload_subnet_config()` 后 `max_total` / `every_n` 从头算
+  （`if_quiet: true` 保证时钟在响时不会重复踢，所以重启安全）；`_stats["subnet_trigger"]` 里的累计数
+  随 `_stats.json` 落盘，仅供观测。

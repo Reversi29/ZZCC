@@ -209,6 +209,9 @@ def test_old_format_without_subnet_keys_loads(cls, tmp_path):
         nd.pop("subnet", None)
     d.pop("subnet_rest", None)
     d.pop("subnet_ahp", None)
+    # 2026-12-31：神经元级旁表（bin 定长记录装不下的字段）也一并去掉，
+    # 才是真正的「旧格式」（无任何子网信息）。
+    d.pop("neuron_meta", None)
 
     # from_dict 直接加载
     net2 = cls.from_dict(d)

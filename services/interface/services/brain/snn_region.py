@@ -853,6 +853,7 @@ class SNNRegion:
         # 加载存档后应用；mode=="shadow" 的子网读出边全程静音只观测。
         # 文件不存在 / 校验失败 → 不阻断启动，结果记入 status()["subnet_config"]。
         self._subnet_config_info: dict = {}
+        self._firings_state: list = []   # firings 运行期计数（每进程一份）
         self._apply_subnet_config_on_load()
         # 2026-12-28（阶段 2）：启动快照——发版/重启前的状态留档，保留最近 3 份
         self.snapshot_bin(tag="start")
@@ -5521,6 +5522,7 @@ class SNNRegion:
                 input_neurons, strength, weights=cont_weights, sustain_weights=sustain_weights or None
                 , temporal_weights=self._merged_temporal(),
                 deadline_s=_deadline_s, tick_budget=_tick_budget,
+                triggers=self._collect_firings(),
             )
             # 静息统计（2026-12-31）：累计本次开窗前的沉降/兜底观测，失败不影响推理
             self._record_rest_stats()
@@ -7531,7 +7533,7 @@ class SNNRegion:
                 strength = 1.5  # 内源弱脉冲
                 rumination = {"replayed": 0, "top_modes": []}
             outputs, boundary_detected, window_fires, activity_trace = snn.step_with_learning(
-                inputs, strength,
+                inputs, strength, triggers=self._collect_firings(),
             )
             # 静息统计（2026-12-31）：内源迭代同样开窗，计入累计沉降/兜底
             self._record_rest_stats()
@@ -8362,7 +8364,9 @@ class SNNRegion:
         - mode=="shadow" 的子网 → 打开 SNN.shadow_mode（读出边全程静音，只观测）。
         """
         info = {"path": "", "found": False, "applied": [], "errors": [],
-                "mode": {}, "warnings": [], "shadow": False}
+                "mode": {}, "warnings": [], "shadow": False,
+                "neurons_created": [], "edges_created": [], "edges_existing": 0,
+                "firings": [], "firing_state": []}
         try:
             path = self._subnet_config_path()
             info["path"] = path
@@ -8376,6 +8380,14 @@ class SNNRegion:
             info["errors"] = list(res.get("errors", []) or [])
             info["mode"] = dict(res.get("mode", {}) or {})
             info["warnings"] = list(res.get("warnings", []) or [])
+            info["neurons_created"] = list(res.get("neurons_created", []) or [])
+            info["edges_created"] = list(res.get("edges_created", []) or [])
+            info["edges_existing"] = int(res.get("edges_existing", 0) or 0)
+            info["firings"] = [dict(f) for f in (res.get("firings", []) or [])]
+            info["firing_state"] = [
+                {"window": 0, "fired": 0, "last_fire_window": None,
+                 "last_fire_snn_time": None, "last_skip": ""}
+                for _ in info["firings"]]
             shadow = any(str(v).strip().lower() == "shadow"
                          for v in info["mode"].values())
             if shadow and hasattr(self.snn, "set_shadow_mode"):
@@ -8385,8 +8397,11 @@ class SNNRegion:
                 logger.warning("snn: subnet config %s NOT applied: %s",
                                path, info["errors"][:3])
             elif info["applied"]:
-                logger.info("snn: subnet config applied=%s mode=%s shadow=%s",
-                            info["applied"], info["mode"], info["shadow"])
+                logger.info("snn: subnet config applied=%s mode=%s shadow=%s "
+                            "neurons_created=%s edges_created=%s firings=%d",
+                            info["applied"], info["mode"], info["shadow"],
+                            info["neurons_created"], info["edges_created"],
+                            len(info["firings"]))
         except Exception as e:  # 配置问题绝不阻断启动
             info["errors"] = [str(e)]
             logger.warning("snn: subnet config load failed: %s", e)
@@ -8395,7 +8410,99 @@ class SNNRegion:
 
     def reload_subnet_config(self) -> dict:
         """运行期重新读取并应用子网配置（运维用；返回 info）。"""
+        self._firings_state = []
         return self._apply_subnet_config_on_load()
+
+    def _firings_quiet(self, quiet_ticks: int) -> bool:
+        """「子网时钟是否静默」（firings.if_quiet 判据，2026-12-31）。
+
+        有 persist 子网（P）：P 内任何神经元最近 ``quiet_ticks`` 拍内放过电
+        → 不静默（时钟在响）。没有 P：退回全网 ``is_quiescent()``。任何异常
+        按「不静默」处理——宁可不踢，也不破坏正在跑的节拍。
+        """
+        try:
+            snn = self.snn
+            t = int(getattr(snn, "time", 0) or 0)
+            P = set(snn._persist_ids() or ())
+            if P:
+                for n in snn.neurons:
+                    if int(n.id) not in P:
+                        continue
+                    lf = int(getattr(n, "last_fire_time", -1) or -1)
+                    if lf >= 0 and (t - lf) <= int(quiet_ticks):
+                        return False
+                return True
+            ok, _info = snn.is_quiescent()
+            return bool(ok)
+        except Exception:
+            return False
+
+    def _collect_firings(self) -> dict:
+        """按 subnet_config.firings 决定本窗的声明式触发（2026-12-31）。
+
+        返回 ``{neuron_id: strength}``（交给 ``step_with_learning(triggers=...)``，
+        在静默沉降之后注入）；无 firings / 条件都不满足 → ``{}``（零行为变化）。
+
+        每条声明的判定顺序（计数器都在内存里：进程重启 / reload 清零）：
+          1) ``max_total``：已触发次数 >= 上限（>0）→ 跳过（skip="max_total"）
+          2) ``every_n``：距上次触发的窗口数 < N（N>0）→ 跳过（skip="every_n"）
+          3) ``if_quiet``：子网时钟最近 quiet_ticks 拍内有放电 → 跳过（"not_quiet"）
+        触发 → 该条 neurons 全部注入（同一神经元被多条命中 → 强度相加）。
+        运行态在 status()["subnet_config"]["firing_state"]，累计计数进
+        ``_stats["subnet_trigger"]``（随 _stats.json 落盘）。异常吞掉、返回 {}。
+        """
+        out: dict = {}
+        try:
+            firings = self._subnet_config_info.get("firings") or []
+            if not firings:
+                return out
+            st = getattr(self, "_firings_state", None)
+            if not isinstance(st, list) or len(st) != len(firings):
+                st = [{"window": 0, "fired": 0, "last_fire_window": None,
+                       "last_fire_snn_time": None, "last_skip": ""}
+                      for _ in firings]
+                self._firings_state = st
+            tr = self._stats.get("subnet_trigger")
+            if not isinstance(tr, dict):
+                tr = {"windows": 0, "triggers": 0, "kicks": 0, "skipped": 0,
+                      "last_kick_snn_time": None, "last_skip": ""}
+                self._stats["subnet_trigger"] = tr
+            tr["windows"] = int(tr.get("windows", 0) or 0) + 1
+            any_kick = False
+            for i, f in enumerate(firings):
+                e = st[i]
+                e["window"] = int(e.get("window", 0) or 0) + 1
+                e["last_skip"] = ""
+                mt = int(f.get("max_total", 0) or 0)
+                if mt > 0 and int(e.get("fired", 0) or 0) >= mt:
+                    e["last_skip"] = "max_total"
+                else:
+                    en = int(f.get("every_n", 0) or 0)
+                    lf = e.get("last_fire_window")
+                    if en > 0 and lf is not None and (e["window"] - int(lf)) < en:
+                        e["last_skip"] = "every_n"
+                    elif bool(f.get("if_quiet", False)) and not self._firings_quiet(
+                            int(f.get("quiet_ticks", 20) or 20)):
+                        e["last_skip"] = "not_quiet"
+                if e["last_skip"]:
+                    tr["skipped"] = int(tr.get("skipped", 0) or 0) + 1
+                    tr["last_skip"] = e["last_skip"]
+                    continue
+                strength = float(f.get("strength", 2.0) or 2.0)
+                for nid in f.get("neurons") or []:
+                    out[int(nid)] = out.get(int(nid), 0.0) + strength
+                e["fired"] = int(e.get("fired", 0) or 0) + 1
+                e["last_fire_window"] = e["window"]
+                e["last_fire_snn_time"] = int(getattr(self.snn, "time", 0) or 0)
+                any_kick = True
+            if any_kick:
+                tr["triggers"] = int(tr.get("triggers", 0) or 0) + 1
+                tr["kicks"] = int(tr.get("kicks", 0) or 0) + len(out)
+                tr["last_kick_snn_time"] = int(getattr(self.snn, "time", 0) or 0)
+            self._subnet_config_info["firing_state"] = [dict(x) for x in st]
+        except Exception:
+            return out
+        return out
 
     def status(self) -> dict:
         """网络状态快照。"""
