@@ -93,8 +93,11 @@ ZONES: Dict[str, Tuple[int, int, str]] = {
     # 放 2 节点 persist 环 + 1 个种子输入神经元（由 data/snn_subnets.json 的
     # 顶层 neurons/edges/firings 声明式创建）。内部 0..45209 无空洞且必须
     # 避开 plan.attractor (22234,22270) 等既有区，所以只能落在网络尾。
+    # **只能开 3 个槽**：`concept.relay`/`output.region` 等尾部动态分配从
+    # `num_neurons` 起顺序取号（实测建出这 3 个后 num_neurons=45213，随后
+    # 运行期新神经元就从 45213 开始长），多开的部分会被动态分配占掉。
     # 读出神经元复用 readout.clock 的 208，不在此区内。
-    "clock.subnet":      (45210, 45230, "时钟子网：2 节点 persist 环 + 种子输入（45210 起）"),
+    "clock.subnet":      (45210, 45213, "时钟子网：2 节点 persist 环 + 种子输入（45210-45212）"),
 }
 
 # 冲突白名单：某些「重叠」是设计上有意的。键是 frozenset(zone_a, zone_b)。
@@ -103,10 +106,11 @@ ZONES: Dict[str, Tuple[int, int, str]] = {
 # 实际 nid 由各自的 registry 映射决定，不会撞车。
 _ALLOWED_OVERLAP: frozenset = frozenset({
     frozenset(("concept.relay", "output.region")),
-    # clock.subnet 是尾部固定静态块（45210-45229）：concept.relay / output.region
+    # clock.subnet 是尾部固定静态块（45210-45212）：concept.relay / output.region
     # 都从 `num_neurons` 起顺序分配（floor = max(num_neurons, ...)），而时钟神经元
-    # 一旦声明创建，num_neurons 就抬到 45230+，中继/输出槽不会再落进这段，
-    # 故与两个尾部动态区的区间重叠是设计上有意的（与上面那条同理）。
+    # 一旦声明创建，num_neurons 就抬到 45213，中继/输出槽从 45213 起长，
+    # 不会再落进这 3 个槽，故与两个尾部动态区的区间重叠是设计上有意的
+    # （与上面那条同理）。
     frozenset(("clock.subnet", "concept.relay")),
     frozenset(("clock.subnet", "output.region")),
 })

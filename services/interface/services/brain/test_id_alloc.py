@@ -71,7 +71,7 @@ def test_loaded_by_path_without_package_import():
     assert "ZONES:25" in proc.stdout
     assert "PLAN:(22234, 22270)" in proc.stdout
     assert "READOUT:(208, 209)" in proc.stdout
-    assert "CLOCK:(45210, 45230)" in proc.stdout
+    assert "CLOCK:(45210, 45213)" in proc.stdout
 
 
 # ── 1. 正常分配 / 连续 / 不重复 ───────────────────────────────

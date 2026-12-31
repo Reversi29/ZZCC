@@ -12,7 +12,7 @@
 > ⚠️ **读前必看**：本文早期以 22234/22235 为「时钟环」的配置与结论**已被推翻**——那是
 > `plan_attractor` 的 slot-0 环（见 §4 坑 22）。时钟子网必须另起专属 id，且内化前先查 `id_zones.py`。
 >
-> **2026-12-31 已按 B 方案落地**：在 `id_zones.py` 新增专属区 `clock.subnet [45210, 45230)`
+> **2026-12-31 已按 B 方案落地**：在 `id_zones.py` 新增专属区 `clock.subnet [45210, 45213)`
 > （网络尾，紧邻 `num_neurons`），环 = `45210↔45211`（step 5/6 → 周期 11），种子输入 = `45212`，
 > 读出 = `208`（`readout.clock` 区）。配置由 `data/snn_subnets.json` 的顶层 `neurons`/`edges`/`firings`
 > 声明式创建，**不再需要 `edges_drop`**。实测：`ring_gap_mode=11` 恒定、`fires` 随窗增长、决策与基线一致。
@@ -411,7 +411,9 @@ docker exec nebula-interface sh -c 'cd /app && PYTHONPATH=/app python tools/snn_
     → 启动；确认影子也建出 `clock.subnet` 的新神经元且 `subnet_rest={'clock':'persist'}`。
     **附带教训**：`clock.subnet` 与 `concept.relay`/`output.region` 的区间重叠已在
     `_ALLOWED_OVERLAP` 里声明（尾部动态区从 `num_neurons` 起分配，建出神经元后 `num_neurons`
-    抬到 45230+，不会再落进这段），`ZONES` 数量断言在 `test_id_alloc.py`（24 → 25）。
+    抬到 45213，动态槽从 45213 起长）；**专属区只能开实际用到的槽数**（3 个）——多开的部分
+    会被运行期的尾部动态分配占掉（实测 1 分钟内 45213+ 长出 57 个新神经元）。
+    `ZONES` 数量断言在 `test_id_alloc.py`（24 → 25）。
 
 ---
 
@@ -496,7 +498,7 @@ docker exec nebula-interface sh -c 'cd /app && PYTHONPATH=/app python tools/snn_
 }
 ```
 
-> 注：`45210/45211`（环）与 `45212`（种子）是 `clock.subnet [45210,45230)` 专属区里的新神经元，
+> 注：`45210/45211`（环）与 `45212`（种子）是 `clock.subnet [45210,45213)` 专属区里的新神经元，
 > 由顶层 `neurons` 声明创建；`208` 是已登记 EXC（直接引用，`readout.clock` 区）。
 > 环边 `step 5 / 6` → 周期 11；**不再需要 `edges_drop`**（专属区没有外来入边）。
 > 切 `mode` 时两个子网一起改：先 `shadow` 验证（`fires` 不增长、`ring_gap_mode==11`），再 `live`。
