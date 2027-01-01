@@ -684,6 +684,21 @@ def _bit_decision_mode() -> str:
     return v if v in _BIT_DECISION_MODES else "off"
 
 
+def _bit_decision_margin() -> float:
+    """win 档读出槽分数抬升系数（默认 1.05）。
+
+    win 档「本窗放电的读出槽（位=1）拥有最高决策权」：其竞争分抬到
+    业务最高分 × margin。默认 1.05 → 只比业务最高分高 5%，仍是「位=1
+    才当选」；设 >1 的任何值都成立，设 1.0 → 打平（同分按 nid 序），
+    设 <1 则不保证当选。非法值回退 1.05。每次重读 env。
+    """
+    try:
+        v = float(os.environ.get("BRAIN_BIT_DECISION_MARGIN", "1.05"))
+    except ValueError:
+        return 1.05
+    return v if v > 0 else 1.05
+
+
 def _is_bit_decision(decision) -> bool:
     """位值决策名：读出槽当选（logic_bit / logic_bit2，win）或位值直写
     （bit:N，write）。表达层（语块/位编码说字）原本无条件把 decision 归一为
@@ -5132,11 +5147,12 @@ class SNNRegion:
         窗口内只放一次电时全部为 1.0（二值语义）。
         """
         if not self._math_perception_enable:
-            return {}
+            # 未启用 = 没参与（不是「SNN 说不是算式」）：返回 None 让上层走规则 solve。
+            return None  # type: ignore[return-value]
         try:
             from services.brain import math_trainer as _mt
         except Exception:
-            return {}
+            return None  # type: ignore[return-value]
         # ── 未训练 = 「不知道」，不是「不是算式」（2026-12-26）──
         # 运算符→概念的选择性权重从 OP_INIT_WEIGHT(0.15) 亚阈值起步，必须
         # 由 math_trainer.train() 学上来。若在未训练的网络上传空 dict，
@@ -5150,6 +5166,14 @@ class SNNRegion:
                        for v in _w.values()):
                 return None  # type: ignore[return-value]
         except Exception:
+            return None  # type: ignore[return-value]
+        # ── 本帧没注入数学感知槽 = 「没参与」，不是「不是算式」（2027-01-01）──
+        # `_encode_signal` 只在 sig_type == "text" 时注入数学槽（24000+）；
+        # /snn/reply 的 chat、/ask 的 user_request 都不注入 → 概念槽永远不会
+        # 放电。此前这里返回 {}，被 chat 的三态门读成「SNN 说这不是算式」→
+        # 跳过算术分支 → 问「3加5等于几」回语块「你好呀」、bits_match=null
+        # （§8.18 实调暴露）。返回 None（未知）让上层走老路径（规则 solve）。
+        if not getattr(self, "_last_math_slots", None):
             return None  # type: ignore[return-value]
         if not active:
             return {}
@@ -5283,6 +5307,33 @@ class SNNRegion:
         if _bit_mode == "win":
             # 放开读出槽当选：不按 _READOUT_ONLY_DECISIONS 过滤，读出槽与业务
             # 输出同台竞争（也计入 total_score / confidence）。
+            #
+            # 量级补齐（§8.19）：读出槽的竞争分只有 2.4（O→槽 1.2 × drive 2.0，
+            # 1 个驱动源），业务输出是几百~上千个源累加（chat 2309~4246），
+            # 同台竞争永远输（§8.18 A/B：win 12/12 不变）。win 档语义因此定为
+            # 「本窗放电的读出槽（位=1）拥有最高决策权」：其分数抬到业务最高分
+            # × margin（_bit_decision_margin，默认 1.05）；未放电（位=0）的读出槽
+            # 保持原分，照常竞争（几乎不可能赢）。抬升前的原分留在账本
+            # bits[i]["slot_score_raw"]，竞争列表显示的是实际用的抬升分。
+            _margin = _bit_decision_margin()
+            _top_biz = max(
+                (sc for nid, sc in sorted_outputs
+                 if self._decision_for_output(nid) not in _READOUT_ONLY_DECISIONS),
+                default=0.0)
+            _bits = (_bit_rd.get("bits") or {}) if isinstance(_bit_rd, dict) else {}
+            for _b in _bits.values():
+                if not (isinstance(_b, dict) and _b.get("slot_fired")):
+                    continue
+                try:
+                    _sn = int(_b["slot_nid"])
+                except Exception:
+                    continue
+                if _sn not in strengths:
+                    continue
+                _raw = float(strengths.get(_sn, 0.0))
+                _b["slot_score_raw"] = round(_raw, 3)
+                strengths[_sn] = max(_raw, _top_biz * _margin)
+            sorted_outputs = sorted(strengths.items(), key=lambda item: item[1], reverse=True)
             _eligible = list(sorted_outputs)
         else:
             _eligible = [(nid, sc) for nid, sc in sorted_outputs

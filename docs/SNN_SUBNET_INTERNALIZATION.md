@@ -1645,3 +1645,110 @@ _snn_bits_match(bits_value, result_text) -> True/False/None
 - 相关回归 **7 文件 143 passed**：`test_decode_sign`(25) + `test_output_slot_fix`(4) +
   `test_snn_clock_consumer`(15) + `test_netbin_subnet`(22) + `test_id_alloc`(36) +
   `test_logic_bit_readout`(30) + `test_chat_snn_bits`(11)。
+
+## §8.19 两个遗留问题：数学概念三态门 + win 档读出槽抬分（2027-01-01）
+
+上一节诚实报告里留了两处未解决项，本节一起收：
+
+1. `/snn/reply` 算术题走错分支（回「你好呀」「抱歉」、`bits_match=null`）；
+2. `BRAIN_BIT_DECISION=win` 读出槽当选不了（12/12 决策不变）。
+
+### 8.19.1 算术题走错分支：`_fired_math_concepts` 三态门
+
+**根因**：`_fired_math_concepts()` 原来把两种「没结果」混成同一个 `{}`：
+
+- `sig_type != "text"`（chat / user_request 帧）时 `_encode_signal` 根本不注入数学感知槽 → 没槽；
+- 注入了数学槽、但概念没放电 → 真「这不是算式」。
+
+`routers/chat.py` 拿 `{}` 当「SNN 说这不是算式」→ 不进 `_arith_reply` →
+`reply_text` 走语块分支（「你好呀」/「抱歉」）→ `bits_match` 只能 null。
+
+**修法**（`snn_region.py::_fired_math_concepts`）：改成三态门，`None` = 「没参与」：
+
+| 情形 | 返回 | 上层行为 |
+| --- | --- | --- |
+| 本帧没注入数学槽（`_last_math_slots` 空 / `sig_type != "text"`） | `None` | 走规则 `solve` |
+| `BRAIN_MATH_PERCEPTION` 未启用 | `None` | 走规则 `solve` |
+| 数学槽未训练 / import 失败 | `None` | 走规则 `solve` |
+| 注入了数学槽、概念没放电 | `{}` | 不进算术分支（SNN 说不是算式） |
+| 注入了数学槽、概念放电 | `{...}` | 进算术分支 |
+
+`_encode_signal` 起始先 `self._last_math_slots = []`，仅 `sig_type == "text"` 且
+`_math_perception_enable` 时填充；`chat` 帧因此恒 `None` → `routers/chat.py` 的
+三态门（`is None` → 老路径正则 `solve`；`{}` → 不进；非空 → solve）落到 `_arith_reply`。
+
+**单测** `test_math_concept_gate.py`（新建，5 条，`SNNRegion.__new__` + 伪网）：
+无槽注入 → `None`；未启用 → `None`；未训练 → `None`；槽注入 + 概念放电 →
+`{"math_add": 1.0}`；槽注入无概念 → `{}`。
+
+### 8.19.2 win 档读出槽抬分：`BRAIN_BIT_DECISION_MARGIN`
+
+**根因**：`win` 只是把读出槽放回竞争列表，分数量级没变——读出槽恒 2.5
+（`0.1 + 2.4`），业务 `chat` 2309–4246，差 3 个数量级。
+
+**修法**（`_decode_output` 的 `win` 分支）：
+
+- 取业务最高分 `_top_biz`（非读出槽的 `sorted_outputs[0].score`）；
+- 只对本窗放电的位（`_bit_rd["bits"][i]["slot_fired"]`）抬分：
+  `strengths[_sn] = max(_raw, _top_biz * _margin)`，原分留 `slot_score_raw`；
+- `_margin = _bit_decision_margin()`：读 `BRAIN_BIT_DECISION_MARGIN`，默认 **1.05**，
+  非法/非正回 1.05；
+- 重排 `sorted_outputs`；`_eligible = list(sorted_outputs)`（不滤读出槽）；
+- 未放电的位不抬分（保持原 2.5，不会误当选）。
+
+抬后分写进 `slot_scores` 与竞争账本，`comp_top` 即读出槽。
+
+### 8.19.3 `/snn/reply` 实调（默认 off，线上，房间「SNN 智能体」）
+
+`POST /api/v1/chat/snn/reply {room_id, question}`（`/tmp/live_snn_reply.py`），
+**会往 `chat_message` 插一条 bot 消息**（三条均已核对入库，`server_msg_id = event_id`）：
+
+| 问句 | decision | conf | snn_bits.value | bits_match | body | event_id |
+| --- | --- | --- | --- | --- | --- | --- |
+| 3加5等于几 | chat | 0.785 | 8 | **true** | 结果是 8 | `$f113df5b-da55-4da3-a3ad-ce336ed0207e` |
+| 3加4等于几 | chat | — | 4 | **true** | 结果是 7 | `$65551735-cf3d-4b48-9f60-3201b04dbe0e` |
+| 你好 | chat | — | 0 | null | 你好 | `$14549aa4-efa1-4d75-89af-6002c0ef3a6d` |
+
+对比 §8.18.3（修前）：3加5 → 「你好呀」/`bits_match=null`；修后回「结果是 8」/
+`bits_match=true`。非算式（你好）仍 `bits_match=null`、语块分支正常。
+`decision` 仍 `chat`（默认 `off`，语义级要 `win`/`write` 才改）。
+
+### 8.19.4 win 档 A/B（抬分后，`/tmp/ab_bit_win2.json`）
+
+12 问 `/api/v1/brain/ask`，与 §8.18.2 同一批：
+
+| 问句 | off（修前） | win（抬分后） | comp_top | conf |
+| --- | --- | --- | --- | --- |
+| 3加5等于几 | chat / 0.8 / 8 | **logic_bit** / 8 | logic_bit 4024.5 | 0.643 |
+| 10减2等于几 | chat / 0.781 / 8 | **logic_bit** / 8 | logic_bit 4181.272 | 0.644 |
+| 2乘4等于几 | chat / 0.776 / 8 | **logic_bit** / 8 | logic_bit 4202.601 | 0.642 |
+| 3加4等于几 | chat / 0.8 / 4 | **logic_bit2** / 4 | logic_bit2 4217.853 | 0.642 |
+| 10减3等于几 | chat / 0.778 / 4 | **logic_bit2** / 4 | logic_bit2 4219.71 | 0.643 |
+| 1加1等于几 | chat / 0.879 / 0 | chat / 0 | chat 4027.11 | 0.8695 |
+| 你好 | chat / 0.8 / 0 | chat / 0 | chat 4076.408 | 0.8 |
+| 报销 | need_info / 0.7 / 0 | need_info / 0 | chat 2792.991 | 0.7 |
+| 帮我请假 | need_info / 0.7 / 0 | need_info / 0 | chat 4218.9 | 0.62 |
+| 今天天气怎么样 | chat / 0.757 / 0 | chat / 0 | chat 4252.024 | 0.8 |
+| 审批通过 | chat / 0.757 / 0 | chat / 0 | chat 4280.336 | 0.8 |
+| 讲个笑话 | chat / 0.837 / 0 | chat / 0 | chat 4275.636 | 0.834 |
+
+**结论（诚实版）**：
+
+1. **5/12 改变**：位值≠0 的 5 道算术题 `decision` 与 `snn_decision` 都从 `chat` →
+   `logic_bit` / `logic_bit2`，`comp_top` 即放电的读出槽（抬后分 ≈ 业务最高 × 1.05）；
+   位值=0 的 7 题不变（未放电的槽不抬分，仍 2.5）。
+2. 这是读出槽**第一次在真实竞争里登顶**，语义级「位读出当选」从机制变成事实。
+   代价：算术题决策不再落到 `chat`（`decision=logic_bit`），下游要按
+   `_is_bit_decision` 识别；默认仍 `off`，A/B 后 `.env` 已还原
+   （与 `.env.bak_bit_decision` diff 为空，`status.bit_decision.mode=off`）。
+3. 抬分只是「给读出槽一个公平量级」，不是「算术题永远赢」：判据仍是 SNN 自己
+   放电（`slot_fired`），`1加1`（位值 0）与 6 道非算术题仍走 `chat`/`need_info`。
+
+### 8.19.5 单测与回归
+
+- `test_logic_bit_readout.py` **33 passed**（新增 3 条）：win 抬分（槽 2.5 → 业务 14.1×1.05、
+  `slot_score_raw` 留档）、未放电不抬分、`BRAIN_BIT_DECISION_MARGIN` 默认/非法回 1.05。
+- `test_math_concept_gate.py` **5 passed**（新建）。
+- 回归 **9 文件 169 passed**：`test_math_logic` + `test_math_concept_gate` +
+  `test_logic_bit_readout` + `test_decode_sign` + `test_output_slot_fix` +
+  `test_snn_clock_consumer` + `test_netbin_subnet` + `test_id_alloc` + `test_chat_snn_bits`。

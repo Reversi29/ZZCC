@@ -565,3 +565,72 @@ def test_is_bit_decision_helper():
     assert not sr._is_bit_decision("need_info")
     assert not sr._is_bit_decision(None) and not sr._is_bit_decision("")
     assert not sr._is_bit_decision("bit") and not sr._is_bit_decision("bitx:8")
+
+
+# ── win 档量级补齐（§8.19）：读出槽本窗放电 → 分数抬到业务最高分×margin ──
+
+def _win_boost_setup(tmp_path, monkeypatch):
+    from services.brain import snn_region as sr
+    r = _fresh_region(tmp_path, monkeypatch)
+    outs = [n.id for n in r.snn.neurons
+            if n.neuron_type == NeuronType.OUTPUT
+            and r._decision_for_output(n.id) is not None]
+    assert len(outs) >= 2
+    slot, real = outs[0], outs[1]
+    orig = r._decision_for_output
+    monkeypatch.setattr(r, "_decision_for_output",
+                        lambda nid: "logic_bit" if nid == slot else orig(nid))
+    monkeypatch.setitem(sr._BIT_READOUTS[3], "slot_out_nid", slot)
+    now = int(r.snn.time)
+    hids = [n.id for n in r.snn.neurons
+            if n.neuron_type == NeuronType.EXCITATORY and 16 <= n.id < 40][:3]
+    assert len(hids) == 3
+    for nid in [slot, real] + hids:
+        r.snn.neurons[nid].last_fire_time = now
+    r.snn.connect(hids[0], slot, weight=1.2, step=1)   # 槽原分 0.1 + 1.2×2.0 = 2.5
+    r.snn.connect(hids[1], real, weight=4.0, step=1)   # 业务 8.0
+    r.snn.connect(hids[2], real, weight=3.0, step=1)   # 业务 6.0 → 14.0
+    return r, slot, real, hids
+
+
+def test_bit_decision_win_boosts_fired_slot_above_business(tmp_path, monkeypatch):
+    """win + 读出槽本窗放电（位=1）：原分 0.1+2.4=2.5 抬到 14.0×1.05=14.7 → 当选 logic_bit。"""
+    r, slot, real, hids = _win_boost_setup(tmp_path, monkeypatch)
+    active = [45275, slot, real] + hids      # 45275=O0 本窗放电 → bit3=1
+    monkeypatch.delenv("BRAIN_BIT_DECISION", raising=False)
+    res_off = r._decode_output({slot: True, real: True}, active=active)
+    assert res_off.decision == r._decision_for_output(real)
+
+    monkeypatch.setenv("BRAIN_BIT_DECISION", "win")
+    res_win = r._decode_output({slot: True, real: True}, active=active)
+    assert res_win.decision == "logic_bit"
+    b3 = res_win.memory_updates["logic_bit_readout"]["bits"]["3"]
+    assert b3["bit"] == 1 and b3["slot_fired"] is True
+    assert abs(b3["slot_score_raw"] - 2.5) < 1e-6
+    assert abs(b3["slot_score"] - 14.1 * 1.05) < 1e-3   # 业务最高 0.1+14.0=14.1
+    comp = res_win.memory_updates["snn_competition"]
+    assert next(c["score"] for c in comp if c["output_neuron"] == slot) > \
+        next(c["score"] for c in comp if c["output_neuron"] == real)
+
+
+def test_bit_decision_win_no_boost_when_slot_not_fired_this_window(tmp_path, monkeypatch):
+    """win 但读出槽本窗没放电（位=0）：不抬分，业务照常赢（不误伤）。"""
+    r, slot, real, hids = _win_boost_setup(tmp_path, monkeypatch)
+    active = [real] + hids                   # 不含 O0 45275、不含读出槽
+    monkeypatch.setenv("BRAIN_BIT_DECISION", "win")
+    res = r._decode_output({slot: True, real: True}, active=active)
+    assert res.decision == r._decision_for_output(real)
+    b3 = res.memory_updates["logic_bit_readout"]["bits"]["3"]
+    assert b3["slot_fired"] is False
+    assert "slot_score_raw" not in b3
+
+
+def test_bit_decision_margin_env(monkeypatch):
+    from services.brain import snn_region as sr
+    monkeypatch.delenv("BRAIN_BIT_DECISION_MARGIN", raising=False)
+    assert sr._bit_decision_margin() == 1.05
+    monkeypatch.setenv("BRAIN_BIT_DECISION_MARGIN", "1.5")
+    assert sr._bit_decision_margin() == 1.5
+    for bad in ("abc", "0", "-1", ""):
+        monkeypatch.setenv("BRAIN_BIT_DECISION_MARGIN", bad)
+        assert sr._bit_decision_margin() == 1.05
