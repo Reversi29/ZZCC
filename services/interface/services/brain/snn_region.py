@@ -662,6 +662,38 @@ _BIT_READOUTS: Dict[int, Dict[str, object]] = {
 _READOUT_ONLY_DECISIONS = frozenset(
     str(_c["concept"]) for _c in _BIT_READOUTS.values())
 
+# ── 位值进决策（语义开关，2027-01-01，默认 off，零回归）──────────────
+# 此前位读出只记账（slot_score 2.4~6.0，业务输出 chat 2162~4×10³），
+# 「位值左右 argmax」是语义变更，分两档灰度：
+#   off   现状：读出槽参与竞争但不当选（_READOUT_ONLY_DECISIONS 过滤），
+#         位值只进 memory_updates["logic_bit_readout"]。
+#   win   放开读出槽当选：_eligible 不再过滤读出槽 → decision 可为
+#         logic_bit / logic_bit2（计入 total_score / confidence）。
+#   write 位值直写决策槽：本窗位读出 value != 0 时不走竞争，
+#         直接把 value 写成决策 decision = "bit:{value}"（bit:4 / bit:8 / bit:12），
+#         原竞争胜者记在 memory_updates["decision_slot"]["overrode"]。
+# 每次重读环境变量（便于测试 monkeypatch / 热切换）；win 与 write 互斥，
+# 取值非法一律按 off。
+_BIT_DECISION_PREFIX = "bit:"
+_BIT_DECISION_MODES = ("off", "win", "write")
+
+
+def _bit_decision_mode() -> str:
+    """位值进决策的语义开关（见上）。"""
+    v = os.environ.get("BRAIN_BIT_DECISION", "off").strip().lower()
+    return v if v in _BIT_DECISION_MODES else "off"
+
+
+def _is_bit_decision(decision) -> bool:
+    """位值决策名：读出槽当选（logic_bit / logic_bit2，win）或位值直写
+    （bit:N，write）。表达层（语块/位编码说字）原本无条件把 decision 归一为
+    "chat"，位值决策生效时不再覆盖——否则写进决策槽的位值到 reason() 出口
+    就被改回 chat，业务侧（coordinator / /ask / /snn/reply）看不到。
+    """
+    if decision in _READOUT_ONLY_DECISIONS:
+        return True
+    return str(decision or "").startswith(_BIT_DECISION_PREFIX)
+
 
 def _pred_min_weight() -> float:
     """P3 预测分布「计权下限」：低于此权重的边不计为预测。
@@ -3398,7 +3430,9 @@ class SNNRegion:
                     pass
             if bit_char:
                 # 位编码字作为表达（SNN 学会的字素），直接创建 chat_reply
-                result.decision = "chat"
+                # （位值决策生效时不归一为 chat，见 _is_bit_decision）
+                if not _is_bit_decision(result.decision):
+                    result.decision = "chat"
                 result.actions = list(result.actions or []) + [Action(
                     type="chat_reply",
                     reason=bit_char,
@@ -3568,7 +3602,8 @@ class SNNRegion:
             # 放电即闲聊回复（无业务审批风险），不应被 escalate 等
             # 隐藏层竞争误标为业务决策。escalate 等是「你好」意外激活
             # 的固定拓扑隐藏层，语块放电才是语义真相。
-            if fired:
+            # （位值决策生效时不归一为 chat，见 _is_bit_decision）
+            if fired and not _is_bit_decision(result.decision):
                 result.decision = "chat"
             gen = self.lexeme.generate(
                 result.decision, lexeme_id,
@@ -3934,6 +3969,13 @@ class SNNRegion:
         映射，避开业务决策冲突。
         """
         try:
+            # 位值决策名（"bit:8"，BRAIN_BIT_DECISION=write）不是动作槽：绝不注册
+            # 成动态输出槽（否则 registry 被 bit:* 永久污染、写盘）。
+            if str(action or "").startswith(_BIT_DECISION_PREFIX):
+                logger.warning(
+                    "snn_region: refuse dynamic output slot for bit decision '%s'",
+                    action)
+                return None
             nid = self.output_registry.get(action)
             if nid is None:
                 # P2（2026-12-26）：告诉 registry 槽耗尽后的新 ID 起点。
@@ -5236,13 +5278,46 @@ class SNNRegion:
         # 但**不当选**、也不计入 total_score —— 位读出是观测信号，不是业务决策；
         # 否则稀疏帧里「只有位槽放电」时 decision 会变成 logic_bit，污染 /ask；
         # 计入 total 也会白白摊薄 confidence。极端（全是读出槽）退化原行为。
-        _eligible = [(nid, sc) for nid, sc in sorted_outputs
-                     if self._decision_for_output(nid) not in _READOUT_ONLY_DECISIONS]
+        # 位值进决策开关（BRAIN_BIT_DECISION，默认 off）：见 _bit_decision_mode。
+        _bit_mode = _bit_decision_mode()
+        if _bit_mode == "win":
+            # 放开读出槽当选：不按 _READOUT_ONLY_DECISIONS 过滤，读出槽与业务
+            # 输出同台竞争（也计入 total_score / confidence）。
+            _eligible = list(sorted_outputs)
+        else:
+            _eligible = [(nid, sc) for nid, sc in sorted_outputs
+                         if self._decision_for_output(nid) not in _READOUT_ONLY_DECISIONS]
         _pick = _eligible or sorted_outputs
         top_nid, top_score = _pick[0]
         decision = self._decision_for_output(top_nid)
         if decision is None:
             return None
+
+        # 位值直写决策槽（write）：本窗位读出 value != 0 → 不走竞争，
+        # decision 直接写成 "bit:{value}"；原竞争胜者留档供审计。
+        _decision_slot = None
+        if _bit_mode == "write" and isinstance(_bit_rd, dict):
+            try:
+                _bit_val = int(_bit_rd.get("value") or 0)
+            except Exception:
+                _bit_val = 0
+            if _bit_val:
+                _decision_slot = {
+                    "mode": "write",
+                    "source": "logic_bit_readout",
+                    "value": _bit_val,
+                    "decision": f"{_BIT_DECISION_PREFIX}{_bit_val}",
+                    "overrode": decision,
+                    "overrode_neuron": top_nid,
+                }
+                decision = _decision_slot["decision"]
+                try:
+                    st = self._stats
+                    st["bit_decision_overrides"] = int(
+                        st.get("bit_decision_overrides", 0) or 0) + 1
+                    st["bit_decision_last"] = _decision_slot
+                except Exception:
+                    pass
 
         total_score = sum(max(0.0, score) for _, score in _pick)
         confidence = 0.35
@@ -5299,6 +5374,9 @@ class SNNRegion:
                 # 逻辑位读出账本（记账型，2027-01-01）：本窗 O 放电 → bit=1。
                 # 只观测；O→37 的驱动走竞争分（_legacy_drive），不在这里加权。
                 "logic_bit_readout": _bit_rd,
+                # 位值写决策槽留档（BRAIN_BIT_DECISION=write 且本窗 value!=0
+                # 时才有值；off/win 恒 None）。
+                "decision_slot": _decision_slot,
             },
         )
 
@@ -7020,7 +7098,7 @@ class SNNRegion:
         else:
             # 错误决策 → 惩罚原始输出,同时轻微加强正确输出
             original_decision = wrong_decision or self._stats.get("last_decision", "")
-            penalty_output = self._decision_to_output_neuron(original_decision)
+            penalty_output = self._penalty_target(original_decision)
             # 有概念向量时:惩罚也概念特异性(只削弱概念槽→原始输出),不碰全局——
             # 概念槽独立学习,全局网络不被污染(否则无概念信号也偏目标决策)。
             # 无概念向量时:传统全局惩罚(纠正全局路径)。
@@ -7274,6 +7352,19 @@ class SNNRegion:
                     conn.weight = min(self.snn.max_weight, conn.weight + _CONCEPT_LEARN_ETA * float(act))
         except Exception:
             pass
+
+    def _penalty_target(self, decision: str) -> Optional[int]:
+        """错误反馈要惩罚的输出神经元。
+
+        读出槽（logic_bit / logic_bit2）是观测通路：BRAIN_BIT_DECISION=win 时
+        它可能成为 snn 决策，被 LLM 教师判错不该反过来惩罚读出链（O→槽）的边；
+        "bit:*"（write 模式）也不对应任何槽 → None（不惩罚）。
+        """
+        if decision in _READOUT_ONLY_DECISIONS:
+            return None
+        if str(decision or "").startswith(_BIT_DECISION_PREFIX):
+            return None
+        return self._decision_to_output_neuron(decision)
 
     def _decision_to_output_neuron(self, decision: str) -> Optional[int]:
         """决策类型 → 输出神经元 ID。支持固定 + 动态注册输出槽。"""
@@ -9166,6 +9257,13 @@ class SNNRegion:
                            (self._stats.get("logic_bit_readout_values") or {}).items()},
                 "last": self._stats.get("logic_bit_readout_last"),
                 "last_nonzero": self._stats.get("logic_bit_readout_last_nonzero"),
+            },
+            # 位值进决策开关状态（BRAIN_BIT_DECISION，2027-01-01）：当前档位 +
+            # 写决策槽次数 / 最近一次留档（write 且 value!=0 才有值）。
+            "bit_decision": {
+                "mode": _bit_decision_mode(),
+                "overrides": int(self._stats.get("bit_decision_overrides", 0) or 0),
+                "last": self._stats.get("bit_decision_last"),
             },
             # 子网声明式配置（2026-12-31）：文件路径 / 是否找到 / 已应用子网 / 错误
             "subnet_config": dict(getattr(self, "_subnet_config_info", {}) or {}),

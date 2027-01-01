@@ -407,3 +407,161 @@ def test_compete_window_flag_filters_historical_sources(tmp_path, monkeypatch):
     assert abs((s_legacy - s_win) - 2.0) < 1e-6, (s_legacy, s_win)
     # 开关不改变 decision（只改分数口径）
     assert res_legacy.decision == res_win.decision
+
+
+# ── 位值进决策（BRAIN_BIT_DECISION，默认 off）────────────────────────
+
+def test_bit_decision_mode_env(monkeypatch):
+    """off（默认）/ win / write；非法值按 off；每次重读 env。"""
+    from services.brain import snn_region as sr
+    monkeypatch.delenv("BRAIN_BIT_DECISION", raising=False)
+    assert sr._bit_decision_mode() == "off"
+    monkeypatch.setenv("BRAIN_BIT_DECISION", "win")
+    assert sr._bit_decision_mode() == "win"
+    monkeypatch.setenv("BRAIN_BIT_DECISION", " WRITE ")
+    assert sr._bit_decision_mode() == "write"
+    monkeypatch.setenv("BRAIN_BIT_DECISION", "bogus")
+    assert sr._bit_decision_mode() == "off"
+
+
+def test_bit_decision_default_off_no_regression(tmp_path, monkeypatch):
+    """默认 off：decision 不变、decision_slot 为 None（零回归）。"""
+    r = _fresh_region(tmp_path, monkeypatch)
+    monkeypatch.delenv("BRAIN_BIT_DECISION", raising=False)
+    out_nid = next(n.id for n in r.snn.neurons
+                   if n.neuron_type == NeuronType.OUTPUT
+                   and r._decision_for_output(n.id) is not None)
+    now = int(r.snn.time)
+    r.snn.neurons[out_nid].last_fire_time = now
+    res = r._decode_output({out_nid: True}, active=[out_nid, 45275],
+                           window_fires={out_nid: 1, 45275: 1})
+    assert res is not None
+    assert res.decision == r._decision_for_output(out_nid)
+    assert res.memory_updates["decision_slot"] is None
+    assert res.memory_updates["logic_bit_readout"]["value"] == 8
+
+
+def test_bit_decision_win_lets_readout_slot_win(tmp_path, monkeypatch):
+    """win：取消读出槽过滤 → 槽分最高时 decision=logic_bit；off 时同帧不当选。"""
+    from services.brain import snn_region as sr
+
+    r = _fresh_region(tmp_path, monkeypatch)
+    outs = [n.id for n in r.snn.neurons
+            if n.neuron_type == NeuronType.OUTPUT
+            and r._decision_for_output(n.id) is not None]
+    assert len(outs) >= 2
+    slot, real = outs[0], outs[1]
+    orig = r._decision_for_output
+    monkeypatch.setattr(r, "_decision_for_output",
+                        lambda nid: "logic_bit" if nid == slot else orig(nid))
+    monkeypatch.setattr(sr, "_LOGIC_BIT_SLOT_OUT_NID", slot)
+    now = int(r.snn.time)
+    for nid in (slot, real):
+        r.snn.neurons[nid].last_fire_time = now
+    hid = next(n.id for n in r.snn.neurons
+               if n.neuron_type == NeuronType.EXCITATORY and 16 <= n.id < 40)
+    r.snn.neurons[hid].last_fire_time = now
+    r.snn.connect(hid, slot, weight=3.0, step=1)   # 槽分 3.0×2.0=6.0 远高于 real
+
+    monkeypatch.delenv("BRAIN_BIT_DECISION", raising=False)
+    res_off = r._decode_output({slot: True, real: True}, active=[slot, real, hid])
+    assert res_off is not None and res_off.decision != "logic_bit"
+
+    monkeypatch.setenv("BRAIN_BIT_DECISION", "win")
+    res_win = r._decode_output({slot: True, real: True}, active=[slot, real, hid])
+    assert res_win is not None and res_win.decision == "logic_bit"
+    assert res_win.actions[0].type == "logic_bit"
+    # win 不动 write 留档
+    assert res_win.memory_updates["decision_slot"] is None
+    # 槽仍在竞争列表里，且分数高于业务输出（证明当选是过滤解除，不是分数变化）
+    comp = res_win.memory_updates["snn_competition"]
+    s_slot = next(c["score"] for c in comp if c["output_neuron"] == slot)
+    s_real = next(c["score"] for c in comp if c["output_neuron"] == real)
+    assert s_slot > s_real
+
+
+def test_bit_decision_write_writes_value_into_decision_slot(tmp_path, monkeypatch):
+    """write：本窗位读出 value=8 → decision 直写为 bit:8，原胜者留档。"""
+    r = _fresh_region(tmp_path, monkeypatch)
+    out_nid = next(n.id for n in r.snn.neurons
+                   if n.neuron_type == NeuronType.OUTPUT
+                   and r._decision_for_output(n.id) is not None)
+    now = int(r.snn.time)
+    r.snn.neurons[out_nid].last_fire_time = now
+    monkeypatch.setenv("BRAIN_BIT_DECISION", "write")
+    res = r._decode_output({out_nid: True}, active=[out_nid, 45275],
+                           window_fires={out_nid: 1, 45275: 1})
+    assert res is not None
+    assert res.decision == "bit:8"
+    assert res.actions[0].type == "bit:8"
+    ds = res.memory_updates["decision_slot"]
+    assert ds["mode"] == "write" and ds["value"] == 8
+    assert ds["decision"] == "bit:8"
+    assert ds["overrode"] == r._decision_for_output(out_nid)
+    assert ds["overrode_neuron"] == out_nid
+    assert r._stats["bit_decision_overrides"] == 1
+    assert r.status()["bit_decision"]["overrides"] == 1
+    assert r.status()["bit_decision"]["last"]["decision"] == "bit:8"
+
+
+def test_bit_decision_write_value_zero_keeps_decision(tmp_path, monkeypatch):
+    """write 但本窗位值=0：不写决策槽（无位可写），decision 照常。"""
+    r = _fresh_region(tmp_path, monkeypatch)
+    out_nid = next(n.id for n in r.snn.neurons
+                   if n.neuron_type == NeuronType.OUTPUT
+                   and r._decision_for_output(n.id) is not None)
+    now = int(r.snn.time)
+    r.snn.neurons[out_nid].last_fire_time = now
+    monkeypatch.setenv("BRAIN_BIT_DECISION", "write")
+    res = r._decode_output({out_nid: True}, active=[out_nid],
+                           window_fires={out_nid: 1})
+    assert res is not None
+    assert res.decision == r._decision_for_output(out_nid)
+    assert res.memory_updates["decision_slot"] is None
+    assert r._stats.get("bit_decision_overrides", 0) == 0
+
+
+def test_bit_decision_write_both_bits_value_12(tmp_path, monkeypatch):
+    """write：bit3+bit2 同窗放电 → value=12 → decision=bit:12。"""
+    r = _fresh_region(tmp_path, monkeypatch)
+    out_nid = next(n.id for n in r.snn.neurons
+                   if n.neuron_type == NeuronType.OUTPUT
+                   and r._decision_for_output(n.id) is not None)
+    now = int(r.snn.time)
+    r.snn.neurons[out_nid].last_fire_time = now
+    monkeypatch.setenv("BRAIN_BIT_DECISION", "write")
+    res = r._decode_output({out_nid: True}, active=[out_nid, 45275, 45809],
+                           window_fires={out_nid: 1, 45275: 1, 45809: 1})
+    assert res is not None and res.decision == "bit:12"
+    assert res.memory_updates["decision_slot"]["value"] == 12
+
+
+def test_bit_decision_names_never_become_dynamic_output_slots(tmp_path, monkeypatch):
+    """"bit:*" 不是动作槽：_ensure_dynamic_output_slot 拒绝注册（不污染 registry）。"""
+    r = _fresh_region(tmp_path, monkeypatch)
+    assert r._ensure_dynamic_output_slot("bit:8") is None
+    actions = r.output_registry.all_actions() or {}
+    assert "bit:8" not in actions
+
+
+def test_penalty_target_skips_readout_and_bit_decisions(tmp_path, monkeypatch):
+    """错误反馈惩罚目标：读出槽/logic_bit* 与 bit:* → None；业务决策照常。"""
+    r = _fresh_region(tmp_path, monkeypatch)
+    assert r._penalty_target("logic_bit") is None
+    assert r._penalty_target("logic_bit2") is None
+    assert r._penalty_target("bit:8") is None
+    assert r._penalty_target("bit:0") is None
+    real = r._decision_to_output_neuron("reject")
+    assert real is not None and r._penalty_target("reject") == real
+
+
+def test_is_bit_decision_helper():
+    """表达层判定：logic_bit/logic_bit2 与 bit:N 是位值决策；其它不是。"""
+    from services.brain import snn_region as sr
+    assert sr._is_bit_decision("logic_bit") and sr._is_bit_decision("logic_bit2")
+    assert sr._is_bit_decision("bit:4") and sr._is_bit_decision("bit:8")
+    assert sr._is_bit_decision("bit:12")
+    assert not sr._is_bit_decision("chat")
+    assert not sr._is_bit_decision("need_info")
+    assert not sr._is_bit_decision(None) and not sr._is_bit_decision("")
+    assert not sr._is_bit_decision("bit") and not sr._is_bit_decision("bitx:8")

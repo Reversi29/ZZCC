@@ -1544,3 +1544,104 @@ _snn_bits_match(bits_value, result_text) -> True/False/None
 缺失、`topology_diff` 不抛（坏 cfg → error）、`dump` 默认无 topology /
 `include_topology=True` 结构、`dump` 拓扑自 diff 为 ok、`region` info 暴露
 `topology_diff`、`_in_subnet_zone` 真值表。子网相关 9 文件 **279 passed / 1 skipped**。
+
+---
+
+## §8.18 位值进决策：语义级两档（`BRAIN_BIT_DECISION`，2027-01-01）
+
+§8.16 的结论是「窗口口径只把 chat 竞争分从 4×10³ 降到 2162，位读出槽 2.5 分
+占 0.12%，到不了影响决策的量级」。本节把当时留下的两条语义级候选落地：
+**放开读出槽当选**（`win`）与**位值直写决策槽**（`write`）。
+
+### 8.18.1 开关与语义（默认 `off`，零回归）
+
+`BRAIN_BIT_DECISION` 三档，互斥，非法值按 `off`；**每次重读 env**
+（同 `_compete_window()` 风格，可测试/热切换）：
+
+| 档位 | 语义 | 结果 |
+| --- | --- | --- |
+| `off`（默认） | 现状：读出槽参与竞争但不当选，位值只进 `logic_bit_readout` | decision 不变、`decision_slot=None` |
+| `win` | 取消 `_READOUT_ONLY_DECISIONS` 过滤（`_eligible = sorted_outputs`），读出槽与业务输出同台竞争，**计入 total_score / confidence** | 槽分最高时 `decision ∈ {logic_bit, logic_bit2}` |
+| `write` | 本窗位读出 `value != 0` 时**不走竞争**，直接把 value 写成 `decision = "bit:{value}"`（`bit:4` / `bit:8` / `bit:12`） | 原竞争胜者留档 `memory_updates["decision_slot"]` |
+
+代码位置（`services/brain/snn_region.py`）：
+
+- 常量区：`_BIT_DECISION_PREFIX="bit:"`、`_BIT_DECISION_MODES`、`_bit_decision_mode()`、
+  `_is_bit_decision()`（`logic_bit*` 或 `bit:*`）。
+- `_decode_output`：`_eligible` 分支（win）；`decision` 求值后 write 覆盖，并写
+  `_stats["bit_decision_overrides"|"bit_decision_last"]` 与 `memory_updates["decision_slot"]`
+  （`{mode, source, value, decision, overrode, overrode_neuron}`）。
+- **表达层守卫**：`reason()` 里两处「无条件归一为 chat」——语块 `fired` 后
+  `result.decision = "chat"`、位编码说字 `bit_char` 后 `result.decision = "chat"`——
+  改为 `if ... and not _is_bit_decision(result.decision)`。
+  **为什么必须**：第一版只改了 `_decode_output`，write 档线上 A/B **12/12 不变**，
+  查因是语块表达层在 `_decode_output` 之后把决策槽盖回 `chat`（`decision_slot`
+  留档里能看到 `overrode:"chat"`，但 coordinator / `/ask` 看不到）。加守卫后才穿透。
+- **下游护栏**：
+  - `_ensure_dynamic_output_slot` 拒绝 `bit:*`（返回 None，不把 `bit:8` 注册成动态
+    输出槽 → `neuro_registry` 不被污染/写盘）；
+  - `_penalty_target()`：`logic_bit` / `logic_bit2` / `bit:*` 的惩罚目标恒 None
+    ——LLM 教师判错时不惩罚读出链（O→槽）的边，也不惩罚不存在的槽。
+- 观测：`/api/v1/brain/snn/status` → `bit_decision = {mode, overrides, last}`。
+
+### 8.18.2 线上 A/B（12 问，`/tmp/ab_bit_decision.py` → `/tmp/ab_bit_{off,win,write}.json`）
+
+每档 `docker compose build` + 改 `.env` 重启后实调 `/brain/ask`，记录
+`decision / confidence / snn_bits`：
+
+| 问句 | off | win | write |
+| --- | --- | --- | --- |
+| 3加5等于几 | chat / 0.8 / 8 | chat / 0.785 / 8 | **bit:8** / 0.8 / 8 |
+| 10减2等于几 | chat / 0.781 / 8 | chat / 0.79 / 8 | **bit:8** / 0.8 / 8 |
+| 2乘4等于几 | chat / 0.776 / 8 | chat / 0.788 / 8 | **bit:8** / 0.8 / 8 |
+| 3加4等于几 | chat / 0.8 / 4 | chat / 0.783 / 4 | **bit:4** / 0.8 / 4 |
+| 1加1等于几 | chat / 0.879 / 0 | chat / 0.8614 / 0 | chat / 0.88 / 0 |
+| 10减3等于几 | chat / 0.778 / 4 | chat / 0.787 / 4 | **bit:4** / 0.8 / 4 |
+| 你好 | chat / 0.8 / 0 | chat / 0.8 / 0 | chat / 0.8 / 0 |
+| 报销 | need_info / 0.7 / 0 | need_info / 0.7 / 0 | need_info / 0.7 / 0 |
+| 帮我请假 | need_info / 0.7 / 0 | need_info / 0.7 / 0 | need_info / 0.7 / 0 |
+| 今天天气怎么样 | chat / 0.757 / 0 | chat / 0.747 / 0 | chat / 0.8 / 0 |
+| 审批通过 | chat / 0.757 / 0 | chat / 0.755 / 0 | chat / 0.797 / 0 |
+| 讲个笑话 | chat / 0.837 / 0 | chat / 0.836 / 0 | chat / 0.834 / 0 |
+
+**结论（诚实版）**：
+
+1. **`win` 12/12 决策不变**：读出槽竞争分恒 2.5（`slot_scores`），业务输出
+   `comp_top=chat` 2309–4246 —— 过滤放开后仍到不了 argmax。**机制已通、量级不够**：
+   单测里槽分 6.0 > 业务 0.1 时能当选（`test_bit_decision_win_lets_readout_slot_win`），
+   线上要它当选得把槽分提 3 个数量级或给读出槽单独的决策权重，属下一层语义。
+   （win 的 A/B 在表达层守卫之前跑的；因槽从未登顶，守卫不会触发，结论不变。）
+2. **`write` 5/12 决策改变**：位值≠0 的 5 道算术题 `decision` 与 snn 区
+   `snn_decision` 都从 `chat` → `bit:8` / `bit:4`；位值=0 的 7 题不变
+   （无位可写）。这是位值第一次**真正改写** `/ask` 的 decision 并穿过 coordinator。
+3. 默认仍 `off`；A/B 后 `.env` 已还原（与备份 `.env.bak_bit_decision` diff 为空），
+   重启后 `status.bit_decision.mode=off`、`/ask` 3加5 → `decision=chat, bits=8`。
+   开启方式：`.env` 加 `BRAIN_BIT_DECISION=write`（或 `win`）后
+   `docker compose up -d nebula-interface`。
+
+### 8.18.3 `/snn/reply` 实调（默认 off，线上，真实房间「SNN 智能体」）
+
+`POST /api/v1/chat/snn/reply {room_id, question}`（`/tmp/live_snn_reply.py`），
+**会往 `chat_message` 插一条 bot 消息**（已核对两行入库，`server_msg_id = event_id`）：
+
+| 问句 | decision | conf | snn_bits.value | bits | bits_match | body | event_id |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 3加5等于几 | chat | 0.758 | 8 | 3:1 / 2:0 | null | 你好呀 | `$a6f0b33f-2938-4ff3-9745-be6502cad414` |
+| 1加1等于几 | chat | 0.752 | 0 | 3:0 / 2:0 | null | 抱歉 | `$d4324f7b-ffde-4165-ba48-d55695c9af4c` |
+
+**诚实说明**：`bits_match` 为 null 不是没算——是 `_arith_reply` 未触发
+（`BRAIN_MATH_PERCEPTION=1` 时 `math_concepts` 实测是 `{}` 假值 → 不进算术分支），
+回复文本走了语块分支（「你好呀」/「抱歉」），与 §8.16.1 记录一致；
+`snn_bits.value` 仍按 SNN 自己的位读出正确给出（8 / 0）。响应字段
+`data.snn_bits` / `data.bits_match` / `data.decision` 均按契约返回。
+
+### 8.18.4 单测与回归
+
+- `test_logic_bit_readout.py` **30 passed**（新增 9 条）：`_bit_decision_mode` 三档 + 非法值、
+  off 零回归（`decision_slot=None`）、win 槽分最高当选 / off 同帧不当选、
+  write 8 → `bit:8` + `decision_slot` 留档 + `status().bit_decision.overrides`、
+  write 位值 0 不写、write 12 → `bit:12`、`bit:*` 不注册动态输出槽、
+  `_penalty_target` 跳过读出槽与 `bit:*`、`_is_bit_decision` 真值表。
+- 相关回归 **7 文件 143 passed**：`test_decode_sign`(25) + `test_output_slot_fix`(4) +
+  `test_snn_clock_consumer`(15) + `test_netbin_subnet`(22) + `test_id_alloc`(36) +
+  `test_logic_bit_readout`(30) + `test_chat_snn_bits`(11)。
