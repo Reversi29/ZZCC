@@ -8647,6 +8647,12 @@ class SNNRegion:
             }
             st["logic_bit_readout_last"] = info
             self._last_logic_bit_readout = info
+            # 最近一次**读到非零位**的窗口（2027-01-01）：一次 /ask 会开两窗
+            # （使能窗 + 收尾窗），收尾窗读到的是 0 → `last` 恒为 0；要问
+            # 「这次问到的那几个位」看 last_nonzero（带 window 号，便于判新旧）。
+            if value:
+                st["logic_bit_readout_last_nonzero"] = info
+                self._last_logic_bit_readout_nonzero = info
             return info
         except Exception:
             return {}
@@ -9100,6 +9106,7 @@ class SNNRegion:
                 "values": {str(_k): int(_v or 0) for _k, _v in
                            (self._stats.get("logic_bit_readout_values") or {}).items()},
                 "last": self._stats.get("logic_bit_readout_last"),
+                "last_nonzero": self._stats.get("logic_bit_readout_last_nonzero"),
             },
             # 子网声明式配置（2026-12-31）：文件路径 / 是否找到 / 已应用子网 / 错误
             "subnet_config": dict(getattr(self, "_subnet_config_info", {}) or {}),

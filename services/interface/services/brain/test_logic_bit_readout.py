@@ -223,6 +223,17 @@ def test_decode_output_per_bit_slot_scores(tmp_path, monkeypatch):
     assert br["bits"]["2"]["slot_score"] > 0
 
 
+def test_last_nonzero_keeps_last_fired_window():
+    """一次 /ask 两窗（使能窗 + 收尾空窗）：last 归 0，last_nonzero 留最近读到位的那窗。"""
+    r = _light()
+    a = r._record_logic_bit_readout(active=[45809], window_fires={45809: 1})
+    b = r._record_logic_bit_readout(active=[16], window_fires={16: 1})
+    assert a["value"] == 4 and b["value"] == 0
+    assert r._stats["logic_bit_readout_last"]["value"] == 0
+    nz = r._stats["logic_bit_readout_last_nonzero"]
+    assert nz["value"] == 4 and nz["window"] == a["window"]
+
+
 def test_status_exposes_logic_bit_readout(tmp_path, monkeypatch):
     """status()["logic_bit_readout"]：窗数 / 各位计数 / 值分布 / 最近一窗。"""
     r = _fresh_region(tmp_path, monkeypatch)
@@ -233,6 +244,7 @@ def test_status_exposes_logic_bit_readout(tmp_path, monkeypatch):
     assert lb["bits"]["2"]["fired_windows"] == 0
     assert lb["values"] == {"8": 1}
     assert lb["last"]["value"] == 8
+    assert lb["last_nonzero"]["value"] == 8
 
 
 def test_live_config_declares_bit2_readout():
