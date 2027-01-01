@@ -362,6 +362,104 @@ def test_latch_truth_table(cls, runtime, s0, s1, monkeypatch):
     assert _mem(net, H1) == pytest.approx(0.0, abs=1e-6)
 
 
+# ── 4c. 每 bit 一条读出（2027-01-01 第七步）───────────────────
+
+O0, O1 = 7, 8
+N_PAIR = 9
+
+
+def _build_latch_pair(cls, runtime="objects", bit_w=0.3):
+    """双读出对：H0 → O0、H1 → O1（每 bit 一条读出，不再共用 OR 读出）。"""
+    net = cls(N_PAIR)
+    _tune(net)
+    net.set_ahp(0.15, 15)
+    net.connect(C0, C1, weight=RING_W, step=RING_S1)
+    net.connect(C1, C0, weight=RING_W, step=RING_S2)
+    for h in (H0, H1):
+        net.neurons[h].decay = 1.0
+    net.connect(S0, H0, weight=bit_w, step=1)
+    net.connect(S1, H1, weight=0.6, step=1)
+    net.connect(RST, H0, weight=0.8, step=1)
+    net.connect(RST, H1, weight=0.8, step=1)
+    net.connect(H0, O0, weight=1.2, step=1)
+    net.connect(H1, O1, weight=1.2, step=1)
+    net.set_subnet([C0, C1], "clock", rest_mode="persist", ahp_u=0.0,
+                   allow_out_to=[C1])
+    net.set_subnet([H0, H1], "latch", rest_mode="persist", ahp_u=0.0,
+                   allow_out_to=[O0, O1], clear_on=[RST])
+    net._sync_stp_params_to_edges()
+    if hasattr(net, "invalidate_cache"):
+        net.invalidate_cache(rebuild=True)
+    net.reset_stp()
+    return net
+
+
+@pytest.mark.parametrize("cls,runtime", CASES)
+@pytest.mark.parametrize("s0,s1", [(0, 0), (1, 0), (0, 1), (1, 1)])
+def test_latch_per_bit_readout(cls, runtime, s0, s1, monkeypatch):
+    """真值表逐位读出：O0 放 iff s0、O1 放 iff s1（不再 OR 成一路）。
+
+    同一套置位/使能权重（S0→H0 0.3、S1→H1 0.6、E→H 0.8、H→O 1.2）。
+    """
+    monkeypatch.setenv("BRAIN_SNN_RUNTIME", runtime)
+    net = _build_latch_pair(cls, runtime)
+    plan = {}
+    sets = []
+    if s0:
+        sets.append((S0, PULSE))
+    if s1:
+        sets.append((S1, PULSE))
+    if sets:
+        plan[1] = sets
+    plan[8] = [(RST, PULSE)]     # 使能：读出
+    plan[20] = [(RST, PULSE)]    # 读后清零：再使能不再读出
+    fires = _run(net, plan, horizon=30)
+    o0 = [t for t, s in fires.items() if O0 in s]
+    o1 = [t for t, s in fires.items() if O1 in s]
+    assert len(o0) == (1 if s0 else 0), "O0 fires=%s" % o0
+    assert len(o1) == (1 if s1 else 0), "O1 fires=%s" % o1
+    if s0:
+        assert o0 == [10], "O0 fires=%s" % o0
+    if s1:
+        assert o1 == [10], "O1 fires=%s" % o1
+    assert _mem(net, H0) == pytest.approx(0.0, abs=1e-6)
+    assert _mem(net, H1) == pytest.approx(0.0, abs=1e-6)
+
+
+def test_apply_updates_persist_whitelist_with_new_readout_edge():
+    """同一份配置给已有 persist 子网新增读出边 + 更新白名单 → 不误报越权。
+
+    回归（2027-01-01）：apply 先应用 clock，此时 latch 的白名单还是**旧**的
+    （不含新落点 6）→ 扫到 latch 神经元 3 的新边 3→6 误报「越权出边」。
+    修：把本批要更新的 persist 白名单先并集进 subnet_out_allow 当校验通行证。
+    """
+    net = SNN(6)
+    _tune(net)
+    net.set_ahp(0.15, 15)
+    net.connect(0, 2, weight=1.2, step=1)
+    net.connect(2, 4, weight=1.2, step=1)
+    net.set_subnet([0, 1], "clock", rest_mode="persist", ahp_u=0.0,
+                   allow_out_to=[2])
+    net.set_subnet([2, 3], "latch", rest_mode="persist", ahp_u=0.0,
+                   allow_out_to=[4])
+    cfg = {
+        "version": 1,
+        "neurons": [{"id": 6, "type": "output", "threshold": 1.0}],
+        "edges": [{"src": 3, "tgt": 6, "weight": 1.2, "step": 1}],
+        "subnets": [
+            {"name": "clock", "neurons": [0, 1], "rest_mode": "persist",
+             "ahp_u": 0.0, "allow_out_to": [2]},
+            {"name": "latch", "neurons": [2, 3], "rest_mode": "persist",
+             "ahp_u": 0.0, "allow_out_to": [4, 6]},
+        ],
+    }
+    res = sc.apply_subnet_config(net, cfg, strict=True)
+    assert res["errors"] == [], res["errors"]
+    assert res["applied"] == ["clock", "latch"]
+    assert net.out_edges[3][6].weight == 1.2
+    assert net.subnet_out_allow["latch"] == frozenset({4, 6})
+
+
 # ── 5. 配置 schema ──────────────────────────────────────────
 
 def test_subnet_config_clear_on_schema_and_apply():

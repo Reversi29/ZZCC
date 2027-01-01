@@ -106,6 +106,11 @@ ZONES: Dict[str, Tuple[int, int, str]] = {
     # 建出这 6 个后 num_neurons 抬到 45276，尾部动态分配从 45276 起长。
     # **同样只能开 6 个槽**（多开的部分会被运行期动态分配占掉，见上）。
     "latch.subnet":      (45270, 45276, "latch 子网：2 位保持 + 2 路置位 + 复位 + 读出（45270-45275）"),
+    # ── 位读出对（2027-01-01 第七步：每 bit 一条读出）──
+    # bit2 那条读出的 4 个节点，取当时主网尾 num_neurons=45809 顺序分配：
+    # 45809 O1（位读出）、45810 logic_bit2 概念槽、45811 logic_bit2 中继、
+    # 45812 logic_bit2 读出槽（output）。声明在 data/snn_subnets.json。
+    "latch.readout":     (45809, 45813, "位读出对：bit2 的 O1/概念槽/中继/读出槽（45809-45812）"),
 }
 
 # 冲突白名单：某些「重叠」是设计上有意的。键是 frozenset(zone_a, zone_b)。
@@ -125,6 +130,10 @@ _ALLOWED_OVERLAP: frozenset = frozenset({
     # 45276，中继/输出槽从 45276 起长，不会再落进这 6 个槽。
     frozenset(("latch.subnet", "concept.relay")),
     frozenset(("latch.subnet", "output.region")),
+    # latch.readout 同理：位读出对 45809-45812 是尾部固定静态块，建出即把
+    # num_neurons 抬到 45813，中继/输出槽从 45813 起长。
+    frozenset(("latch.readout", "concept.relay")),
+    frozenset(("latch.readout", "output.region")),
 })
 
 #: 声明式子网专属区（2027-01-01）。**发育器的随机探索 / 增殖 / 抑制补齐
@@ -132,7 +141,7 @@ _ALLOWED_OVERLAP: frozenset = frozenset({
 #: 被随机边改写会破坏时序（实测：latch 的复位节点 45274 被探索连到 9932；
 #: 时钟环的边被步长演化改过 6→3）。新增声明式子网时要把它的 zone 名
 #: 加进来，否则发育器会把它的节点当普通概念神经元对待。
-SUBNET_ZONES: Tuple[str, ...] = ("clock.subnet", "latch.subnet")
+SUBNET_ZONES: Tuple[str, ...] = ("clock.subnet", "latch.subnet", "latch.readout")
 
 
 def subnet_zone_ids() -> frozenset:

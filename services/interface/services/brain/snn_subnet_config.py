@@ -1179,6 +1179,21 @@ def apply_subnet_config(snn, cfg: dict, strict: bool = True) -> dict:
         # 后」的 P 预演）不受顺序影响。
         non_persist = [s for s in active if s["rest_mode"] != "persist"]
         persist_subs = [s for s in active if s["rest_mode"] == "persist"]
+        # 2027-01-01 修：本次配置要**更新白名单**的 persist 子网，先把新旧白名单
+        # 并集临时写进 snn.subnet_out_allow。否则先应用的 persist 子网（如 clock）
+        # 做越权检查时会按「后应用子网（如 latch）的旧白名单」扫它本次新增的读出
+        # 边 → 误报「persist 子网有越权出边」（实测：latch 新增 45271→45809 并在
+        # 同一份配置里把 45809 加进 allow_out_to，apply 仍报错）。并集只作校验期
+        # 通行证：随后每个 persist 子网都会用本次配置的**精确**白名单重设一遍。
+        for s in persist_subs:
+            try:
+                _old = frozenset(getattr(snn, "subnet_out_allow", {}).get(s["name"]) or ())
+            except Exception:
+                _old = frozenset()
+            try:
+                snn.subnet_out_allow[s["name"]] = _old | frozenset(s["allow_out_to"])
+            except Exception:
+                pass
         # persist：先临时白名单（指向尚未应用的 persist 子网的落点），全部应用后重放
         temp_applied: List[dict] = []
         for i, s in enumerate(persist_subs):

@@ -69,7 +69,7 @@ def test_loaded_by_path_without_package_import():
     assert proc.returncode == 0, proc.stderr[-2000:]
     assert "HEAVY:" in proc.stdout
     assert proc.stdout.strip().splitlines()[0] == "HEAVY:"
-    assert "ZONES:26" in proc.stdout
+    assert "ZONES:27" in proc.stdout
     assert "PLAN:(22234, 22270)" in proc.stdout
     assert "READOUT:(208, 209)" in proc.stdout
     assert "CLOCK:(45210, 45213)" in proc.stdout

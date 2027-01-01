@@ -61,3 +61,38 @@ def test_main_region_not_skipped(tmp_path, monkeypatch):
     assert "skipped" not in info
     assert info["found"] is False
     assert info["errors"] == []
+
+
+# ── 启动期概念补齐不为主网声明式概念扩容（2027-01-01 第七步）──────
+
+class _FakeRegistry:
+    def __init__(self, mapping):
+        self._m = mapping
+
+    def get(self, concept):
+        return self._m.get(concept)
+
+
+def _light(cls, num_neurons, mapping):
+    r = cls.__new__(cls)
+    r.concept_registry = _FakeRegistry(mapping)
+    r.snn = type("S", (), {"num_neurons": num_neurons})()
+    return r
+
+
+def test_bootstrap_no_grow_flag_only_on_shadow():
+    assert ShadowSNNRegion._CONCEPT_BOOTSTRAP_NO_GROW is True
+    assert getattr(SNNRegion, "_CONCEPT_BOOTSTRAP_NO_GROW", False) is False
+
+
+def test_shadow_skips_main_only_concept():
+    """shadow(45570) 遇到注册表里的 logic_bit2(45810) → 跳过（不垫默认神经元）。"""
+    r = _light(ShadowSNNRegion, 45570, {"logic_bit": 45462, "logic_bit2": 45810})
+    assert r._concept_bootstrap_skipped("logic_bit2") is True
+    assert r._concept_bootstrap_skipped("logic_bit") is False
+
+
+def test_main_never_skips_bootstrap():
+    """主网：同一份映射，45810 超出 num_neurons 也照常补齐（不跳过）。"""
+    r = _light(SNNRegion, 45570, {"logic_bit2": 45810})
+    assert r._concept_bootstrap_skipped("logic_bit2") is False

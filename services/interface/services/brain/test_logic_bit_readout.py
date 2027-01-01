@@ -140,7 +140,118 @@ def test_slot_constants():
     """读出槽 id 与「读出槽动作名」集合固定（参与竞争但不当选）。"""
     from services.brain import snn_region as sr
     assert sr._LOGIC_BIT_SLOT_OUT_NID == 45570
-    assert sr._READOUT_ONLY_DECISIONS == frozenset({"logic_bit"})
+    assert sr._READOUT_ONLY_DECISIONS == frozenset({"logic_bit", "logic_bit2"})
+
+
+# ── 每 bit 一条读出（2027-01-01 第七步）────────────────────────────
+
+def test_bit_readouts_table():
+    """位读出表：bit3/bit2 各一条，O_i→槽_i→中继_i 且各有读出槽。"""
+    from services.brain import snn_region as sr
+    assert set(sr._BIT_READOUTS) == {3, 2}
+    b3, b2 = sr._BIT_READOUTS[3], sr._BIT_READOUTS[2]
+    assert (b3["set_nid"], b3["hold_nid"], b3["out_nid"]) == (45272, 45270, 45275)
+    assert (b2["set_nid"], b2["hold_nid"], b2["out_nid"]) == (45273, 45271, 45809)
+    # 两个读出槽互不相同，且动作名都进「只读不当选」集合
+    assert {b3["slot_out_nid"], b2["slot_out_nid"]} == {45570, 45812}
+    assert sr._READOUT_ONLY_DECISIONS == frozenset(
+        str(c["concept"]) for c in sr._BIT_READOUTS.values())
+
+
+def test_per_bit_ledger_reads_value():
+    """按位记账：O0 放电 → value=8；O1 → value=4；两个都放 → 12；都不放 → 0。"""
+    r = _light()
+    a = r._record_logic_bit_readout(active=[45275], window_fires={45275: 1})
+    assert a["value"] == 8
+    assert a["bits"]["3"]["bit"] == 1 and a["bits"]["2"]["bit"] == 0
+    b = r._record_logic_bit_readout(active=[45809], window_fires={45809: 1})
+    assert b["value"] == 4
+    assert b["bits"]["2"]["bit"] == 1 and b["bits"]["3"]["bit"] == 0
+    # 顶层兼容键仍是 bit3
+    assert b["fired"] is False and b["bit"] == 0 and b["nid"] == 45275
+    c = r._record_logic_bit_readout(active=[45275, 45809],
+                                    window_fires={45275: 1, 45809: 1})
+    assert c["value"] == 12
+    d = r._record_logic_bit_readout(active=[16], window_fires={16: 1})
+    assert d["value"] == 0
+    assert r._stats["logic_bit_readout_bits"]["3"]["fired_windows"] == 2
+    assert r._stats["logic_bit_readout_bits"]["2"]["fired_windows"] == 2
+    assert r._stats["logic_bit_readout_values"] == {"8": 1, "4": 1, "12": 1, "0": 1}
+
+
+def test_per_bit_slot_fired_is_independent():
+    """每位的读出槽各记各的：O0 放 + 槽0 放，不代表 bit2 的槽放。"""
+    r = _light()
+    info = r._record_logic_bit_readout(
+        active=[45275, 45570], window_fires={45275: 1, 45570: 1})
+    assert info["bits"]["3"]["slot_fired"] is True
+    assert info["bits"]["2"]["slot_fired"] is False
+    info2 = r._record_logic_bit_readout(
+        active=[45809, 45812], window_fires={45809: 1, 45812: 1})
+    assert info2["bits"]["2"]["slot_fired"] is True
+    assert info2["bits"]["3"]["slot_fired"] is False
+
+
+def test_decode_output_per_bit_slot_scores(tmp_path, monkeypatch):
+    """_decode_output 给每位读出槽各补一个 slot_score（不进 decision）。"""
+    r = _fresh_region(tmp_path, monkeypatch)
+    outs = [n.id for n in r.snn.neurons
+            if n.neuron_type == NeuronType.OUTPUT
+            and r._decision_for_output(n.id) is not None]
+    assert len(outs) >= 3
+    slot0, slot1, real = outs[0], outs[1], outs[2]
+    orig = r._decision_for_output
+    monkeypatch.setattr(r, "_decision_for_output",
+                        lambda nid: ("logic_bit" if nid == slot0 else
+                                     "logic_bit2" if nid == slot1 else orig(nid)))
+    # 把两位读出槽的 id 指到临时网的两个输出神经元上（同 test_readout_only_slot_never_wins）
+    from services.brain import snn_region as sr
+    monkeypatch.setitem(sr._BIT_READOUTS[3], "slot_out_nid", slot0)
+    monkeypatch.setitem(sr._BIT_READOUTS[2], "slot_out_nid", slot1)
+    now = int(r.snn.time)
+    hid = next(n.id for n in r.snn.neurons
+               if n.neuron_type == NeuronType.EXCITATORY and 16 <= n.id < 40)
+    for nid, w in ((slot0, 1.2), (slot1, 2.0), (real, 0.8)):
+        r.snn.neurons[nid].last_fire_time = now
+        r.snn.connect(hid, nid, weight=w, step=1)
+    r.snn.neurons[hid].last_fire_time = now
+    res = r._decode_output({slot0: True, slot1: True, real: True},
+                           active=[slot0, slot1, real, hid])
+    assert res is not None and res.decision not in ("logic_bit", "logic_bit2")
+    br = res.memory_updates["logic_bit_readout"]
+    assert br["bits"]["3"]["slot_score"] > 0
+    assert br["bits"]["2"]["slot_score"] > 0
+
+
+def test_live_config_declares_bit2_readout():
+    """线上配置里 bit2 那条读出的声明一致性（snn_subnets.json + registry）。
+
+    依赖本地 data（gitignored）：不存在则跳过。
+    """
+    import json
+    from services.brain import snn_region as sr
+    root = os.path.join(_HERE, "..", "..", "data")
+    cfg_p = os.path.join(root, "snn_subnets.json")
+    reg_p = os.path.join(root, "neuro_registry.json")
+    if not (os.path.exists(cfg_p) and os.path.exists(reg_p)):
+        pytest.skip("local data/ not present")
+    cfg = json.load(open(cfg_p, encoding="utf-8"))
+    reg = json.load(open(reg_p, encoding="utf-8"))
+    b2 = sr._BIT_READOUTS[2]
+    assert reg["output_actions"].get("logic_bit2") == b2["slot_out_nid"]
+    nids = {n["id"]: n for n in cfg["neurons"]}
+    assert nids[b2["out_nid"]]["type"] == "exc"
+    assert nids[b2["slot_nid"]]["type"] == "input"
+    assert nids[b2["slot_out_nid"]]["type"] == "output"
+    assert nids[b2["slot_out_nid"]]["threshold"] == 1.0
+    edges = {(e["src"], e["tgt"]): e for e in cfg["edges"]}
+    assert edges[(b2["hold_nid"], b2["out_nid"])]["weight"] == 1.2
+    assert edges[(b2["out_nid"], b2["slot_nid"])]["weight"] == 1.2
+    assert edges[(b2["slot_nid"], b2["relay_nid"])]["weight"] == 0.4
+    assert edges[(b2["out_nid"], b2["slot_out_nid"])]["weight"] == 1.2
+    sn = [s for s in cfg["subnets"] if s["name"] == "logic_bit2"]
+    assert sn and sn[0]["neurons"] == [b2["out_nid"], b2["slot_nid"],
+                                       b2["relay_nid"], b2["slot_out_nid"]]
 
 
 def test_config_creates_output_readout_slot():

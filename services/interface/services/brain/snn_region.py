@@ -602,9 +602,32 @@ _LOGIC_BIT_RELAY_NID = 45463  # logic_bit 中继
 # O→槽 1.2；槽有**独立竞争分**（drive = 1.2×2 = 2.4），能进 snn_competition
 # 列表但不当选（见 _READOUT_ONLY_DECISIONS）。id 取当时网络尾（num_neurons）。
 _LOGIC_BIT_SLOT_OUT_NID = 45570
+
+# ── 位读出表（2027-01-01，第七步：每 bit 一条读出）──────────────────
+# 单 O(45275) 同时收 H0/H1 的 1.2，只能给出 OR：「有没有位」读得到，
+# 「是哪一位」读不到（§8.14 真值表 (1,0)/(0,1)/(1,1) 三组 O 都只放一次）。
+# 每 bit 一条读出后，**哪个 O 放电就是哪一位为 1**：
+#
+#   bit3: S0 45272 → H0 45270 → O0 45275 → 槽 45462 → 中继 45463
+#                                      → 读出槽 45570（output 动作 logic_bit）
+#   bit2: S1 45273 → H1 45271 → O1 45809 → 槽 45810 → 中继 45811
+#                                      → 读出槽 45812（output 动作 logic_bit2）
+#
+# bit2 那条的 id 取当时主网尾（num_neurons=45809）顺序分配，声明在
+# data/snn_subnets.json（neurons/edges/subnets），见 id_zones latch.readout。
+_BIT_READOUTS: Dict[int, Dict[str, object]] = {
+    3: {"set_nid": _BIT_SET_NEURON, "hold_nid": 45270,
+        "out_nid": _LOGIC_BIT_OUT_NID, "concept": "logic_bit",
+        "slot_nid": _LOGIC_BIT_SLOT_NID, "relay_nid": _LOGIC_BIT_RELAY_NID,
+        "slot_out_nid": _LOGIC_BIT_SLOT_OUT_NID},
+    2: {"set_nid": 45273, "hold_nid": 45271, "out_nid": 45809,
+        "concept": "logic_bit2", "slot_nid": 45810, "relay_nid": 45811,
+        "slot_out_nid": 45812},
+}
 # 读出槽动作名：参与竞争分、不进 argmax（位读出是观测信号，不是业务决策；
-# 否则稀疏帧里「只有位槽放电」时 decision 会变成 logic_bit，污染 /ask）。
-_READOUT_ONLY_DECISIONS = frozenset({"logic_bit"})
+# 否则稀疏帧里「只有位槽放电」时 decision 会变成 logic_bit/logic_bit2，污染 /ask）。
+_READOUT_ONLY_DECISIONS = frozenset(
+    str(_c["concept"]) for _c in _BIT_READOUTS.values())
 
 
 def _pred_min_weight() -> float:
@@ -1155,6 +1178,13 @@ class SNNRegion:
                     logger.warning("snn_region: baseline concept '%s' failed: %s", _c, _e)
             for _c in list(self.concept_registry.all_concepts().keys()):
                 try:
+                    # 不为主网声明式子网扩容（2027-01-01）：注册表里登记的主网专用
+                    # 概念（如 logic_bit2 的 45810/45811，声明在 snn_subnets.json）
+                    # 在 num_neurons 更小的脑区里会被当成「神经元未建」去补建，
+                    # add_neuron 会把中间一大段默认神经元垫进来。shadow 是异质变体，
+                    # 不继承主网声明式拓扑（同 _SUBNET_CONFIG_DISABLED），跳过。
+                    if self._concept_bootstrap_skipped(_c):
+                        continue
                     self._ensure_concept_channel(_c, ensure_lexeme=False)
                 except Exception as _e:
                     logger.warning("snn_region: relay backfill '%s' failed: %s", _c, _e)
@@ -5170,8 +5200,16 @@ class SNNRegion:
             confidence += 0.1
         confidence = round(min(1.0, max(0.0, confidence)), 3)
         # 位读出账本补上「专属读出槽」的独立竞争分（可观测；不进 decision）
+        # 每 bit 一条读出：每位读出槽各记各的 slot_score（bits[i]["slot_score"]），
+        # 顶层 slot_nid/slot_score 仍是 bit3 的（兼容旧消费者）。
         try:
             if isinstance(_bit_rd, dict) and _bit_rd:
+                for _idx, _b in (_bit_rd.get("bits") or {}).items():
+                    try:
+                        _b["slot_score"] = round(
+                            float(strengths.get(int(_b["slot_nid"]), 0.0)), 3)
+                    except Exception:
+                        continue
                 _bit_rd["slot_nid"] = _LOGIC_BIT_SLOT_OUT_NID
                 _bit_rd["slot_score"] = round(
                     float(strengths.get(_LOGIC_BIT_SLOT_OUT_NID, 0.0)), 3)
@@ -8512,7 +8550,7 @@ class SNNRegion:
             return {}
 
     def _record_logic_bit_readout(self, active, window_fires=None) -> dict:
-        """逻辑位读出账本（记账型，2027-01-01）：O(45275) 本窗放电 → bit=1。
+        """逻辑位读出账本（记账型，2027-01-01）：每个 O_i 本窗放电 → 第 i 位=1。
 
         与 clock_readout 同模式：**只记账、不改 decision / confidence**，
         返回值随 `memory_updates["logic_bit_readout"]` 交给上层。
@@ -8522,53 +8560,90 @@ class SNNRegion:
         读出的位」和「曾经放过电」混为一谈（同 §8.4 坑 24 的对象值滞后）。
         窗口口径：`window_fires[O] >= 1` 或 O 落在 `active`（最近 10 tick 放电集）。
 
-        写 `_stats["logic_bit_readout_windows|fired_windows|last"]`。
+        每 bit 一条读出（2027-01-01 第七步）：按 `_BIT_READOUTS` 逐位记，
+        `bits[str(i)]` 给该位的 nid/fired/bit/fires_in_window/slot_nid/slot_fired；
+        顶层键保留 bit3（`_LOGIC_BIT_OUT_NID`）的旧字段不变，`value` 是把读到的
+        各位拼回整数（bit3 记 8、bit2 记 4）。
+
+        写 `_stats["logic_bit_readout_windows|fired_windows|last|bits|values"]`
+        （`fired_windows` 仍是 bit3 口径，`bits[i]["fired_windows"]` 各记各的）。
         异常吞掉，返回 {}。
         """
         try:
             st = self._stats
             for _k, _d in (("logic_bit_readout_windows", 0),
                            ("logic_bit_readout_fired_windows", 0),
-                           ("logic_bit_readout_last", None)):
+                           ("logic_bit_readout_last", None),
+                           ("logic_bit_readout_bits", {}),
+                           ("logic_bit_readout_values", {})):
                 st.setdefault(_k, _d)
-            nid = _LOGIC_BIT_OUT_NID
-            wf = 0
-            if window_fires:
+
+            def _win_fired(_nid):
+                _wf = 0
+                if window_fires:
+                    try:
+                        _wf = int(window_fires.get(_nid, 0) or 0)
+                    except Exception:
+                        _wf = 0
                 try:
-                    wf = int(window_fires.get(nid, 0) or 0)
+                    _in = _nid in active
                 except Exception:
-                    wf = 0
-            try:
-                in_active = nid in active
-            except Exception:
-                in_active = False
-            fired = bool(wf >= 1 or in_active)
-            # 专属读出槽（45570）本窗是否放电：槽的竞争分 slot_score 是 legacy
-            # 口径（曾放过电的源驱动，常驻 2.5），**不能**用来判位值；
-            # 判位值看 bit（O 本窗放电），看槽看 slot_fired（本窗放电）。
-            slot_wf = 0
-            if window_fires:
-                try:
-                    slot_wf = int(window_fires.get(_LOGIC_BIT_SLOT_OUT_NID, 0) or 0)
-                except Exception:
-                    slot_wf = 0
-            try:
-                slot_in_active = _LOGIC_BIT_SLOT_OUT_NID in active
-            except Exception:
-                slot_in_active = False
+                    _in = False
+                return _wf, bool(_wf >= 1 or _in)
+
+            bits: Dict[str, dict] = {}
+            value = 0
+            for _idx in sorted(_BIT_READOUTS, reverse=True):
+                _c = _BIT_READOUTS[_idx]
+                _nid = int(_c["out_nid"])
+                _slot = int(_c["slot_out_nid"])
+                wf, fired = _win_fired(_nid)
+                # 专属读出槽本窗是否放电：槽的竞争分 slot_score 是 legacy 口径
+                # （曾放过电的源驱动，常驻 2.5），**不能**用来判位值；判位值看
+                # bit（O 本窗放电），看槽看 slot_fired（本窗放电）。
+                _swf, _sfired = _win_fired(_slot)
+                if fired:
+                    value |= (1 << int(_idx))
+                bits[str(_idx)] = {
+                    "nid": _nid,
+                    "fired": fired,
+                    "bit": 1 if fired else 0,
+                    "fires_in_window": wf,
+                    "slot_nid": _slot,
+                    "slot_fired": _sfired,
+                    "slot_fires_in_window": _swf,
+                }
+                _bstat = st["logic_bit_readout_bits"]
+                if not isinstance(_bstat, dict):
+                    _bstat = st["logic_bit_readout_bits"] = {}
+                _bk = str(_idx)
+                _cur = _bstat.get(_bk) or {}
+                if not isinstance(_cur, dict):
+                    _cur = {}
+                _cur["fired_windows"] = int(_cur.get("fired_windows", 0) or 0) + (
+                    1 if fired else 0)
+                _bstat[_bk] = _cur
+
             st["logic_bit_readout_windows"] = int(
                 st.get("logic_bit_readout_windows", 0) or 0) + 1
-            if fired:
+            _b3 = bits.get("3", {})
+            if _b3.get("fired"):
                 st["logic_bit_readout_fired_windows"] = int(
                     st.get("logic_bit_readout_fired_windows", 0) or 0) + 1
+            _vals = st["logic_bit_readout_values"]
+            if not isinstance(_vals, dict):
+                _vals = st["logic_bit_readout_values"] = {}
+            _vals[str(value)] = int(_vals.get(str(value), 0) or 0) + 1
             info = {
-                "nid": nid,
+                "nid": int(_LOGIC_BIT_OUT_NID),
                 "window": int(st["logic_bit_readout_windows"]),
-                "fired": fired,
-                "bit": 1 if fired else 0,
-                "fires_in_window": wf,
-                "slot_nid": _LOGIC_BIT_SLOT_OUT_NID,
-                "slot_fired": bool(slot_wf >= 1 or slot_in_active),
+                "fired": bool(_b3.get("fired")),
+                "bit": 1 if _b3.get("fired") else 0,
+                "fires_in_window": int(_b3.get("fires_in_window", 0) or 0),
+                "slot_nid": int(_LOGIC_BIT_SLOT_OUT_NID),
+                "slot_fired": bool(_b3.get("slot_fired")),
+                "bits": bits,
+                "value": int(value),
             }
             st["logic_bit_readout_last"] = info
             self._last_logic_bit_readout = info
@@ -8646,6 +8721,23 @@ class SNNRegion:
             return {"ok": False, "error": str(e)}
 
     # ── 子网声明式配置（2026-12-31）─────────────────────────────
+    def _concept_bootstrap_skipped(self, concept: str) -> bool:
+        """启动期概念通道补齐是否跳过该概念（2027-01-01）。
+
+        只有 `_CONCEPT_BOOTSTRAP_NO_GROW` 的脑区（shadow）才会跳过，且只跳过
+        「注册表里有映射、但槽 id 超出本网 num_neurons」的概念——那是主网
+        声明式子网专用的节点（如 logic_bit2 的 45810/45811），在 shadow 里
+        补建会让 `add_neuron` 把中间一大段默认神经元垫进来（236 个）。
+        主网（无该标志）恒返回 False，行为不变。
+        """
+        if not getattr(self, "_CONCEPT_BOOTSTRAP_NO_GROW", False):
+            return False
+        try:
+            n = self.concept_registry.get(concept)
+            return n is not None and int(n) >= self.snn.num_neurons
+        except Exception:
+            return False
+
     def _subnet_config_path(self) -> str:
         """子网配置文件路径：env BRAIN_SNN_SUBNET_CONFIG 优先，否则 data/snn_subnets.json。"""
         env = (os.environ.get("BRAIN_SNN_SUBNET_CONFIG", "") or "").strip()
@@ -8752,14 +8844,17 @@ class SNNRegion:
             return False
 
     def _bit_triggers(self, signal) -> dict:
-        """位值编码触发（2027-01-01）：算术求值 → bit3 → 置位 S0。
+        """位值编码触发（2027-01-01）：算术求值 → bit3/bit2 → 置位 S0/S1。
 
         算术题文本 → ``arithmetic.solve`` 精确求值（返回结果字符串）→
-        取第 ``_BIT_INDEX`` 位：为 1 时返回 ``{45272: 10.0}``（交给
-        ``step_with_learning(triggers=...)``，在 ``_prepare_rest`` 之后注入，
+        按 ``_BIT_READOUTS`` 逐位取：第 i 位为 1 → 往该位的置位神经元
+        （bit3→S0 45272、bit2→S1 45273）注入 ``_BIT_SET_STRENGTH``，交给
+        ``step_with_learning(triggers=...)``（在 ``_prepare_rest`` 之后注入，
         避免 relax 沉降把脉冲漏掉）；为 0 / 非算术题 / 结果不可解析 → ``{}``。
-        之后算术帧的使能（45153→45274）会把已存的 0.3 与 0.8 相加顶过阈值，
-        O(45275) 放电 → logic_bit(45462)。异常吞掉，返回 {}。
+        之后算术帧的使能（45153→45274）把已存的位权（bit3: 0.3、bit2: 0.6）
+        与 0.8 相加顶过阈值：bit3 → H0 1.1 → O0 45275；bit2 → H1 1.4 → O1 45809。
+        两位可以同时置位（返回两个键），读出端各记各的位。
+        异常吞掉，返回 {}。
         """
         try:
             p = getattr(signal, "payload", None)
@@ -8776,8 +8871,11 @@ class SNNRegion:
                 return {}
             if val < 0:
                 return {}
-            if (val >> _BIT_INDEX) & 1:
-                return {_BIT_SET_NEURON: _BIT_SET_STRENGTH}
+            out: Dict[int, float] = {}
+            for _idx, _cfg in _BIT_READOUTS.items():
+                if (val >> int(_idx)) & 1:
+                    out[int(_cfg["set_nid"])] = _BIT_SET_STRENGTH
+            return out
         except Exception:
             pass
         return {}
@@ -9427,6 +9525,11 @@ class ShadowSNNRegion(SNNRegion):
     # 不应用声明式子网配置（2027-01-01）：shadow 是权重/结构扰动过的异质变体，
     # 声明式配置钉死精确权重 → 必然校验失败；主网子网配置与 shadow 无关。
     _SUBNET_CONFIG_DISABLED = True
+
+    # 启动期概念通道补齐不为主网声明式概念扩容（2027-01-01）：shadow 的
+    # num_neurons(45570) 比主网(45809+)小，注册表里的 logic_bit2(45810/45811)
+    # 会被当成「神经元未建」补建 → add_neuron 垫进 236 个默认神经元。
+    _CONCEPT_BOOTSTRAP_NO_GROW = True
 
     def __init__(self, save_path: Optional[str] = None):
         config_dir = _default_brain_config_dir()
