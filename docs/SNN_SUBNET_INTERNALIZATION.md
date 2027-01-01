@@ -1752,3 +1752,146 @@ _snn_bits_match(bits_value, result_text) -> True/False/None
 - 回归 **9 文件 169 passed**：`test_math_logic` + `test_math_concept_gate` +
   `test_logic_bit_readout` + `test_decode_sign` + `test_output_slot_fix` +
   `test_snn_clock_consumer` + `test_netbin_subnet` + `test_id_alloc` + `test_chat_snn_bits`。
+
+## §8.20 网内整合结构 Phase 1+2：4 位读出 + 数字字槽 + `bind.result` 真 AND 门（2027-01-01）
+
+**背景**：§8.18/8.19 之后，逻辑脑区（位读出）与语言脑区（语块）在 SNN 里仍是两条
+并行通路——「结果是 8」这句整话是 `routers/chat.py` 外部拼的
+（`f"结果是 {_arith_reply}"` + `bits_match` 交叉校验）。本节把**整合**搬进网内：
+位读出槽 + 数学概念中继 → 绑定门 → 数字字槽 → 结果语块槽，整句由本窗真正放电的
+槽拼出。开关 `BRAIN_BIND_RESULT` 默认 **off**（零回归），灰度验证后再开。
+
+### 8.20.1 节点布局（主网尾 46183 起，31 个静态节点，`id_zones.bind.readout`）
+
+| 区块 | nid | 说明 |
+| --- | --- | --- |
+| bit1 读出链 | 46183 S2 / 46184 H1(decay1) / 46185 O1 / 46186 槽 / 46187 中继 / 46188 读出槽 | 镜像 bit2，动作名 `logic_bit1` |
+| bit0 读出链 | 46189 S3 / 46190 H0(decay1) / 46191 O0 / 46192 槽 / 46193 中继 / 46194 读出槽 | 动作名 `logic_bit0` |
+| 数字字槽 | 46195 零 … 46204 九（output） | 网内译码，不查表 |
+| 0 位抑制 | 46205 inh_0 … 46208 inh_3（type=inh） | 抑制「该位=0」的数字槽 |
+| 整合门 | 46209 bit_valid / 46210 bind_l / 46211 lexeme:结果是(output) / 46212 bind_g / 46213 bind:result(output) | L/R → G 真 AND |
+
+- 读出链边（镜像 bit2）：S→H 0.6/step1、H→O 1.2、O→槽 1.2、槽→中继 0.4、
+  O→读出槽 1.2；使能 45274→H1/H0 0.8/step1。
+- `_BIT_READOUTS` 扩到 `{3, 2, 1, 0}`；`_bit_triggers` 逐位取 `(val>>i)&1`，
+  **0 ≤ val ≤ 15** 时另注入 `bit_valid`（46209）同一强度；>15 / 负数返回 `{}`（4 位读不出）。
+- `_READOUT_ONLY_DECISIONS` 由表派生 → `{logic_bit, logic_bit2, logic_bit1, logic_bit0}`。
+
+### 8.20.2 数字字槽（网内译码）与 0 位抑制
+
+数字字槽 `lexeme:零…九`（46195-46204）的阈值 = `2.5 × (popcount(v) − 0.6)`：
+
+| 值 | popcount | 阈值 | 值 | popcount | 阈值 |
+| --- | --- | --- | --- | --- | --- |
+| 零 | 0 | 0.5（由 bit_valid 1.0/step5 驱动） | 五 | 2 | 3.5 |
+| 一 | 1 | 1.0 | 六 | 2 | 3.5 |
+| 二 | 1 | 1.0 | 七 | 3 | 6.0 |
+| 三 | 2 | 3.5 | 八 | 1 | 1.0 |
+| 四 | 1 | 1.0 | 九 | 2 | 3.5 |
+
+- 该位=1 → HOLD_b → 数字槽 **2.5 / step2**（H0 46190 / H1 46184 / H2 45271 / H3 45270）；
+- 该位=0 → HOLD_b → inh_b（46205-46208，**1.0/step1**，hold 一放 inh 就亮）→ 数字槽
+  **10.0 / step1**，与兴奋同拍到达 → `eff = mem − inh < 0` → 不放电；
+- 数字槽 `decay=0.01`：抑制只在同拍有效，不让膜残留补放（实测 9+6 时曾出现
+  inh 消失后的下一拍全部数字槽全亮 → 改 decay 0.0/0.01 后消失）；
+- 缺任一位不过阈（2 位→5.0 ≥ 3.5；缺一位→2.5 < 3.5；7 三位→7.5 ≥ 6.0，缺一位→5.0 < 6.0）；
+- 零没有「该位=1」的位 → 靠 `bit_valid`（0≤值≤15 才触发）**1.0 / step5** 驱动：
+  与 inh→零 抑制同拍到达，任一位=1 被压灭、全 0 才放电；值 0 时「无位亮」也能说「零」。
+
+### 8.20.3 绑定门 `bind.result`（L ∧ R 真 AND）
+
+| 路 | 节点 | 输入 |
+| --- | --- | --- |
+| L 逻辑侧「有结论」 | 46210 bind_l (thr 1.0) | bit_valid 1.2 ∨ 4 位读出槽 0.5 ∨ 10 数字槽 0.5 ∨ 数学中继 45154/45461/45510 0.5（后者单路亚阈，必须有真读出） |
+| R 语言侧「要说结果」 | 46211 lexeme:结果是 (output) | 算术中继 45153/45154/45461/45510 各 1.2（任一算术帧即亮） |
+| G 真 AND | 46212 bind_g (thr 1.0, **decay 1.0**) | L 0.6 + R 0.6 → 单路 0.6 不过阈，两路同时到 1.2 才放 |
+| 读出槽 | 46213 bind:result (output) | G 1.2/step1 |
+
+### 8.20.4 代码改动
+
+- **账本** `_record_bind_readout(active, window_fires)`（窗口口径，只记账）→
+  `memory_updates["bind_readout"]`：`gate_fired / l_fired / r_fired / valid_fired /
+  digit / digit_nid / digit_value / digits_fired / text`；`_stats["bind_readout_*"]`
+  记窗数 / G 亮窗数 / 数字槽亮窗数 / 各字计数 / 值分布 / last；`status()["bind_readout"]`
+  同源暴露（含 `enabled / replies / overrides / last_override`）。
+- **开关** `_bind_result_enabled()` 读 `BRAIN_BIND_RESULT`（默认 off，每次重读 env）。
+- **`_decode_output`**：on 且 `gate_fired ∧ digit` → `decision = "bind:result"`，
+  `decision_slot = {mode:"bind", source:"bind_readout", digit, digit_value, text,
+  overrode, overrode_neuron}`，`_stats["bind_result_overrides|last"]` 留档；
+  原竞争胜者不动（账本可见）。off 时只记账。
+- **`_attach_bind_reply`**：on 且账本就绪 → 追加 `Action(type="chat_reply",
+  params={reply_text:"结果是 八", bind:True, bind_digit, bind_digit_value, bind_window})`；
+  `_attach_lexeme_reply` 最先尝试它（成功即 return，不进语块竞争）；已有位值决策
+  （`bit:8` / `logic_bit`）不被覆盖成 `bind:result`。
+- **`_is_bit_decision`** 纳入 `bind:result`（表达层不再把决策归一成 `chat`）；
+  **`_penalty_target`** 对 `bind:result` 返回 None（教师判错不惩罚读出链）。
+- **`_STRUCTURAL_DECISIONS`** = 位读出槽 ∪ bind ∪ 内部语块：竞争分里**进列表但不当选**、
+  不计 total_score、不进预测误差/recall。
+- **静态输出槽**：`_STATIC_OUTPUT_SLOTS`（10 数字 + `lexeme:结果是` + `bind:result`）在
+  `SNNRegion.__init__` 里 `_register_static_output_slots()` 登记（仅当 `nid < num_neurons`）；
+  `OutputRegistry.register_with_nid(action, nid)` 幂等、不动 `_next_slot`、冲突抛 ValueError。
+- **内部语块** `LexemeKB.seed_structural_lexemes()`（11 条，`source="structural"`）：
+  只登记文本，**不进 `_intent_lexemes`** → 不会被建成动态槽、不进语块竞争
+  （`_fired_lexeme_scores` 跳过 `_INTERNAL_LEXEMES`）。
+- **发育器守卫**：`_repair_dormant_inhibitory` 跳过 `subnet != ""` 或落在
+  `_declared_subnet_ids()` 的抑制（否则 inh_b 被接无关兴奋 → 0 位抑制误触发把数字槽压灭）。
+- **id 区**：`id_zones.ZONES["bind.readout"]=(46183,46214)`；`SUBNET_ZONES` 加入
+  `bind.readout`；`_ALLOWED_OVERLAP` 加 `(bind.readout, concept.relay)` 与
+  `(bind.readout, output.region)`。
+- **`_encode_signal`**：数学感知槽注入条件 `sig_type == "text"` → `in ("text","chat")`
+  （`/snn/reply` 是 chat 帧，否则 R 路永不亮；非算式文本 encode 为空 → 普通聊天零变化）。
+- **`routers/chat.py`**：`_snn_bit_readout` 兼容 4 位（`value == n & 0b1111`）；
+  `snn_reply` 识别 `params["bind"]` → 直接用网内整句（`bind_digit_value` 与
+  `snn_bits.value` 不一致只告警），否则仍走规则层 `f"结果是 {_arith_reply}"`。
+
+### 8.20.5 线上 data 声明（gitignored，容器挂载）
+
+`data/snn_subnets.json`：+31 neurons / +82 edges（46→103 条）/ +subnet `bind_readout`（29 节点，
+两位 hold 46184/46190 归 latch persist）、latch `allow_out_to` 扩到数字槽与 inh；
+`data/neuro_registry.json`：`output_actions` +14（logic_bit1/0、10 数字字、`lexeme:结果是`、
+`bind:result`），`next_concept_relay` 抬到 46214。备份 `*.bak_bind_20270101_190646`。
+本地直调探针：`subnets applied=[clock, readout, latch, logic_bit, logic_bit2, bind_readout]`、
+`topology_diff.ok=true`、`errors=[]`。
+
+### 8.20.6 本地探针实测（`/tmp/local_bind_probe2.py`，读线上快照，不改线上）
+
+| 问题 | BRAIN_BIND_RESULT=1 decision | bits | G | 数字槽 | 整句 |
+| --- | --- | --- | --- | --- | --- |
+| 3加5等于几 | bind:result | 8 | ✔ | 八 | 结果是 八 |
+| 1加1等于几 | bind:result | 2 | ✔ | 二 | 结果是 二 |
+| 0加0等于几 | bind:result | 0 | ✔ | 零（VALID 驱动） | 结果是 零 |
+| 1加0等于几 | bind:result | 1 | ✔ | 一 | 结果是 一 |
+| 2乘4等于几 | bind:result | 8 | ✔ | 八 | 结果是 八 |
+| 3减1等于几 | bind:result | 2 | ✔ | 二 | 结果是 二 |
+| 9加6等于几 | chat（回落） | 15 | ✔ | 无 | —（>9 无数字槽） |
+| 6加6等于几 | chat（回落） | 12 | ✔ | 无 | —（>9 无数字槽） |
+| 你好 / 报销 | chat / chat | 0 | ✘ | 无 | — |
+
+- 帧序（3+5）：step0 cArith+cAdd+S3+VALID → step1 L → step2 R+EN → step3 G →
+  step4 O3+inh3+BOUT → step5 八 + slot3 + slot_out → step6 relay3。
+- `BRAIN_BIND_RESULT=0`（默认）：3+5 / 0+0 / 你好 的 decision 仍 `chat`、
+  `chat_reply` 仍是语块（「你好」/「你好呀」），账本照记 `gate_fired=True, digit=八` —— 零回归。
+
+### 8.20.7 诚实边界
+
+1. **SNN 仍不算数值**：位值由 `arithmetic.solve`（规则层）求值后注入 S_i + bit_valid；
+   网内做的是「位 → 字 → 整句」的译码与整合。
+2. **数字字槽只覆盖 0-9**：10-15（6+6=12、9+6=15）G 亮但无数字槽 → `digit=None`
+   → decision 保持 `chat` → `snn_reply` 回落规则层 `结果是 {arith}`。要覆盖 10-15
+   需两位数字组合（Phase 3）。
+3. **默认 off**：`BRAIN_BIND_RESULT` 不设 → 决策与回复与 §8.19 完全一致；灰度时再开。
+
+### 8.20.8 单测与回归
+
+- 新建 `test_bind_readout.py` **28 passed**：常量/静态槽表/内部语块、开关 env、
+  账本（gate+digit / digit 无 gate / gate 无 digit / 多数字取 popcount 最大 / 窗口口径 /
+  active-only / 语块前缀 / 不抛异常）、`_decode_output` off 零回归 + on 写 bind:result +
+  on 但缺 G 或缺数字不改、`_attach_bind_reply`（off/on/无数字/位值决策不被覆盖）、
+  `_attach_lexeme_reply` 优先整合、`register_with_nid`、静态槽登记（神经元不存在跳过 /
+  存在 12 条 / 幂等）、`seed_structural_lexemes`、`_is_bit_decision` / `_penalty_target`、
+  id 区、线上 data 声明一致性。
+- `test_development_subnet_guard.py` +2（声明式子网抑制不重连 / 专属区双保险）→ **12 passed**。
+- 回归 **10 文件 291 passed / 1 skipped**：`test_bind_readout` + `test_logic_bit_readout` +
+  `test_bit_triggers` + `test_development_subnet_guard` + `test_snn_latch` +
+  `test_snn_subnet_config` + `test_subnet_topology_diff` + `test_math_concept_gate` +
+  `test_cultivate_chain` + `test_chat_snn_bits`。提交 `e01925c`。
