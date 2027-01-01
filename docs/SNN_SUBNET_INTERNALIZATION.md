@@ -1412,3 +1412,135 @@ W2 复读清零（仅 R/E 使能，不再读出）。启动：`applied=[clock,re
 
 **未做**：位值尚未影响决策（只进账本 / status）；`test_netbin_subnet.py` 14 条 ahp_u
 失败与 `test_id_alloc` 3 条为既有问题，未处理。
+
+---
+
+## §8.16 位值进业务（2027-01-01）
+
+§8.15 之后位值只在账本 / `status()` 里可见，业务侧无人消费。这一步两件事：
+**业务侧读 `logic_bit_readout.value`**（上线）+ **竞争分窗口口径**（开关，默认关）。
+
+### 8.16.1 业务侧消费（`routers/chat.py`，已上线）
+
+新增两个纯函数（可单测）：
+
+```python
+_snn_bit_readout(memory_updates) -> {"value", "bits": {"3":0|1,"2":0|1}, "window"} | None
+    # 兼容 v2 嵌套 memory_updates["snn"]["logic_bit_readout"] 与 v1 扁平
+_snn_bits_match(bits_value, result_text) -> True/False/None
+    # value == int(result) & 0b1100（bit3/bit2）；非整数/负数 → None
+```
+
+消费点（`snn_reply`）：
+
+| 位置 | 内容 |
+| --- | --- |
+| JSON 回复体 `snn_output["snn_bits"]` | `{value, bits, window}` —— **线上实际生效**（见下） |
+| 算术分支 `_arith_reply` | `_snn_bits_match` 交叉校验；不一致只 `_log.warning` 不改回复（规则引擎是确定性权威） |
+| 响应 `data["snn_bits"] / data["bits_match"]` | 供上层/前端观测 |
+
+**线上形态**：`BRAIN_MATH_PERCEPTION=1` 时 `memory_updates["snn"]["math_concepts"]` 实测是
+`{}`（空 dict，既非 None 也非真值）→ chat 的 `_arith_reply` 分支不触发，走 JSON 回复体分支
+→ `snn_bits` 就在 JSON 卡片里。`/brain/ask` 响应里 `memory_updates["snn"]["logic_bit_readout"]`
+同样可读（实测 `3加5等于几 → value=8`）。
+
+**单测** `test_chat_snn_bits.py`（11 条）：v2 嵌套 / v1 扁平 / 缺失或畸形返回 None /
+`bits_match` 8 组表（8→"8" T、4→"7" T、12→"12" T、0→"1" T、8→"12" F、0→"8" F、
+非整数 None、负数 None）。
+
+### 8.16.2 竞争分窗口口径（`BRAIN_COMPETE_WINDOW`，默认关）
+
+原口径：`hidden_source_ids` = 所有 `last_fire_time >= 0` 的非输入/非输出神经元
+（历史累积，跨帧不清）。开关打开后只保留**本窗**（`snn.time - last_fire_time <= 10`，
+与 `active` 同一定义）放过电的源。
+
+**线上 A/B（12 问，`/tmp/ab_compete_window.py`，`/tmp/ab_off.json` vs `/tmp/ab_win.json`）**：
+
+| 问句 | 关 decision / conf | 开 decision / conf | snn_bits |
+| --- | --- | --- | --- |
+| 3加5等于几 | chat / 0.768 | chat / 0.788 | 8 |
+| 10减2等于几 | chat / 0.762 | chat / 0.800 | 8 |
+| 2乘4等于几 | chat / 0.759 | chat / 0.800 | 8 |
+| 3加4等于几 | chat / 0.757 | chat / 0.787 | 4 |
+| 1加1等于几 | chat / 0.833 | chat / 0.866 | 0 |
+| 10减3等于几 | chat / 0.760 | chat / 0.800 | 4 |
+| 你好 | chat / 0.800 | chat / 0.800 | 0 |
+| 报销 | need_info / 0.700 | need_info / 0.620 | 0 |
+| 帮我请假 | need_info / 0.700 | need_info / 0.700 | 0 |
+| 今天天气怎么样 | chat / 0.800 | chat / 0.800 | 0 |
+| 审批通过 | chat / 0.800 | chat / 0.800 | 0 |
+| 讲个笑话 | chat / 0.839 | chat / 0.828 | 0 |
+
+**结论（诚实版）**：
+
+1. 12/12 决策一致，位读出 12/12 正确；置信度有 ±0.08 内漂移。
+2. **量级只降一半**：chat(37) 竞争分 4×10³ → **2162**（窗口里仍有 ~1000 个源在放电，
+   大网每窗本来就几百个神经元放电）→ 位读出槽 2.5 分占比从 0.06% 升到 0.12%，
+   **仍然到不了「影响决策」的量级**。结论：单靠窗口口径不够；要让位值真的左右 argmax，
+   得放开读出槽当选（取消 `_READOUT_ONLY_DECISIONS`）或改「位值直接写决策槽」——
+   那是语义变更，不在本步。
+3. 故 **`.env` 已还原（开关关，`.env.bak_compete_window` 留档）**，代码与单测保留为可选旋钮。
+
+**单测**：`test_logic_bit_readout.py` 新增 `test_compete_window_flag_filters_historical_sources`
+（历史源 1.0×2.0 在开时被剔除、关时保留；开关不改 decision）。合并 6 文件 **103 passed**。
+
+**未做**：读出槽当选 / 位值直接写决策槽；`/snn/reply` 实调验证（会往聊天库插消息，未做，
+单测覆盖到纯函数层）。
+
+---
+
+## §8.17 拓扑 diff 审计：声明 ↔ 活网（2027-01-01）
+
+**动机**：§8.15 的两个线上坑（`45271→45275` 旧边残留、3 条中继边 step 被演化成 5）
+都是「声明配置说一套、活网是另一套」，而当时只能靠手写离线脚本
+（`/tmp/validate_bit2_cfg.py`）去比。这一步把它做成**常驻审计**。
+
+### 8.17.1 `topology_diff(snn, cfg)`（`snn_subnet_config.py`）
+
+只读，不修任何东西；返回：
+
+| 键 | 含义 |
+| --- | --- |
+| `ok` | 五张表全空 → True |
+| `neurons_missing` | 声明的 `neurons` 里、网上不存在的 id |
+| `neuron_mismatch` | `{id, field, declared, live}`（type / threshold / decay） |
+| `edges_missing` | 声明的 `edges` 里、网上不存在的 `[src,tgt]` |
+| `edge_mismatch` | `{src,tgt,field,declared,live}`（weight / step） |
+| `edges_undeclared` | 活网里「声明神经元 ∪ 子网神经元」的出边，既不在 `edges` 也不在 `edges_drop` |
+
+异常不抛：记 `error` 且 `ok=False`。`edges_drop` 里声明过的边不算 undeclared。
+
+**`dump_subnet_config(snn, include_topology=True)`**：额外导出活网拓扑快照
+`neurons`（子网神经元 → `{id,type,threshold,decay}`）与 `edges`（源在子网里的
+全部出边 → `{src,tgt,weight,step}`）。默认 `False` → 返回结构与旧版逐字节一致。
+
+**暴露位置**：启动期应用配置后写 `info["topology_diff"]`，
+`/api/v1/brain/snn/status` → `subnet_config.topology_diff`。
+
+### 8.17.2 上线第一次跑出来的东西（真实发现）
+
+对线上网跑 `topology_diff`：`neurons_missing=0`、`neuron_mismatch=0`、
+`edges_missing=0`、`edge_mismatch=0`，但 **`edges_undeclared=5`**：
+
+```
+[45811→17, 45811→18, 45811→20, 45811→21, 45811→26]   (weight 0.25, step 1, native)
+```
+
+来源：`_ensure_concept_channel` 的「中继 → 既有隐藏层（亚阈值调制 0.25）」——
+`if len(out_edges.get(relay_nid)) == 0: for hid in relay_hidden_targets: connect(...)`。
+`logic_bit2` 的中继 **45811** 刚被配置创建时没有出边 → 被这条通用接线连了 5 条。
+（不是 bug 的 bug：0.25 < 1.0 亚阈值，几乎惰性；但它是**声明子网不该有的未声明边**。）
+
+**修法两件**：
+
+1. 守卫 `_in_subnet_zone(nid)`（`id_zones.subnet_zone_ids()`：clock.subnet /
+   latch.subnet / latch.readout）→ 声明子网区神经元不接通用「中继→隐藏层」调制边；
+2. 配置 `edges_drop` 加这 5 条（备份 `data/snn_subnets.json.bak_drop45811_*`），
+   重启后 `edges_dropped=[[45811,17],[45811,18],[45811,20],[45811,21],[45811,26]]`、
+   `errors=[]`、**`topology_diff.ok=true`**（五张表全空）。
+
+**单测** `test_subnet_topology_diff.py`（11 条）：匹配→ok、step 漂移、weight 漂移、
+缺失边 + 未声明出边、`edges_drop` 声明不算 undeclared、神经元 threshold 不一致 /
+缺失、`topology_diff` 不抛（坏 cfg → error）、`dump` 默认无 topology /
+`include_topology=True` 结构、`dump` 拓扑自 diff 为 ok、`region` info 暴露
+`topology_diff`、`_in_subnet_zone` 真值表。子网相关 9 文件 **279 passed / 1 skipped**。
