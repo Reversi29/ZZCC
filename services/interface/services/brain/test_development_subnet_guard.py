@@ -104,3 +104,40 @@ def test_evolve_steps_freezes_declared_subnet_edges(monkeypatch):
     d2 = DevelopmentDriver(net2)
     assert d2._evolve_steps(0) == 1
     assert net2.out_edges[250][300].step != 1
+
+
+def test_evolve_steps_freezes_declared_config_edges(monkeypatch):
+    """snn_subnets.json `edges` 里声明的边 step 不被步长演化改写（2027-01-01）。
+
+    实测：logic_bit 中继叠加边 45153/45154→45463 声明 step=1（端点在概念区、
+    无放电证据）被按权重分位改到 step 5 → 脉冲永远赶不上同一窗口的使能。
+    """
+    def _net():
+        net = _make_net(400)
+        net.connect(250, 300, weight=0.45, step=1)
+        net._recent_fire = {250: [10, 20, 30], 300: [11, 21, 31]}
+        return net
+
+    net = _net()
+    monkeypatch.setattr(dev_mod, "_declared_subnet_ids", lambda: frozenset())
+    monkeypatch.setattr(dev_mod, "_declared_edge_pairs",
+                        lambda: frozenset({(250, 300)}))
+    d = DevelopmentDriver(net)
+    assert d._evolve_steps(0) == 0
+    assert net.out_edges[250][300].step == 1
+
+    net2 = _net()
+    monkeypatch.setattr(dev_mod, "_declared_edge_pairs", lambda: frozenset())
+    d2 = DevelopmentDriver(net2)
+    assert d2._evolve_steps(0) == 1
+    assert net2.out_edges[250][300].step != 1
+
+
+def test_declared_edge_pairs_reads_config(monkeypatch, tmp_path):
+    """_declared_edge_pairs 从配置 edges 读出 (src, tgt) 集合。"""
+    p = tmp_path / "subnets.json"
+    p.write_text(
+        '{"version":1,"edges":[{"src":250,"tgt":300,"weight":0.45,"step":1}],'
+        '"subnets":[]}', encoding="utf-8")
+    monkeypatch.setenv("BRAIN_SNN_SUBNET_CONFIG", str(p))
+    assert dev_mod._declared_edge_pairs() == frozenset({(250, 300)})

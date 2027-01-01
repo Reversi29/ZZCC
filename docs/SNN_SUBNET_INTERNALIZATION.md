@@ -1034,3 +1034,122 @@ fire_count: 45272 88→89, 45270 70→71, 45275 45→46, 45462 4→5
 **结论 / 下一步**：电路层面「位值 → latch → 使能读出 → 通用逻辑概念」已打通；
 还差的是让 SNN **自己**产生位值（`arithmetic.solve` 结果编码成 bit 注入，或在 SNN 内
 做位值编码），以及 `logic_bit` 中继阈值/权重调优让多概念叠加能驱动中继。
+
+### 8.11 第四步（A/B/C）：SNN 自产位值 → 中继叠加 → 接主网读出（2027-01-01）
+
+三步串起来回答一个问题：**「3+5=8 的第 3 位是 1」这件事，SNN 能不能自己走完整条
+链路，并让主网看见？**
+
+#### A. SNN 自己产生位值（`_bit_triggers`）
+
+`SNNRegion._bit_triggers(signal)`（snn_region.py）：取 `signal.payload["text"]` →
+`arithmetic.solve(text)` 精确求值（脉冲网不做数值运算）→ `int` → 取
+`(val >> _BIT_INDEX) & 1`（`_BIT_INDEX=3`，8 的位）→ 为 1 返回 `{45272: 10.0}`，
+为 0 / 非算术 / 不可解析 / 负数 → `{}`。`reason()` 里与 `_collect_firings()` 合并成
+`triggers` 交给 `step_with_learning(triggers=...)`（在 `_prepare_rest` **之后**注入，
+强度 10.0 才能穿过 relax quench 0.2，见 §8.10）。
+
+线上实测：
+
+```
+3加5等于几 -> chat   step0 S0, step1 arithmetic+math_add, step2 R/E, step4 O, step5 logic_bit 槽
+3加4等于几 -> chat   只有 step1 arithmetic+math_add, step2 R/E（bit3=0 → 不置位 → 不读出）
+报销       -> need_info  step1 报销, step2 S0（45148→S0 1.2，无使能 → O 不放）
+```
+
+单测 `test_bit_triggers.py`（5 条：3+5→`{45272:10.0}`、10+0→同、3+4→`{}`、非算术→`{}`、
+payload 缺失→`{}`）。**5 passed**。
+
+#### B. `logic_bit` 中继叠加驱动（+ 发育器冻结声明边）
+
+`logic_bit` 中继 45463 阈值 0.95，槽 45462→中继只有 0.4（§8.9：单概念不驱动）。
+新增两条叠加边（配置声明，step1）：
+
+| 边 | 权重 | 作用 |
+| --- | --- | --- |
+| `45153 → 45463` | 0.45 | 算术意图（arithmetic）叠加 |
+| `45154 → 45463` | 0.45 | 数学概念（math_add）叠加 |
+| `45462 → 45463` | 0.4 | logic_bit 槽（O 点亮）——补进声明，一起冻结 |
+
+算术帧：0.45+0.45+0.4 = 1.3 > 0.95 → 中继放电；非算术帧无 45153/45154 → 不放电。
+
+**踩到的坑：发育器把声明边的 step 改成 5**。`DevelopmentDriver._evolve_steps`
+（development.py:2070）对「没有放电证据的边」按权重全局分位映射 step，新声明的
+0.45/0.4 边被改成 **step 5** → 中继永远等不到输入（`fire_count` 恒 0）。修复两处：
+1. `development.py` 新增 `_declared_edge_pairs()`：读 `snn_subnets.json` 的 `edges`
+   取 `(src,tgt)` 集合，`_evolve_steps` 里命中即 `continue`（手写时序的边不再被
+   数据驱动改写；此前只冻结了「子网成员」`_Z`，端点不在子网里的声明边漏网）。
+2. 离线把 bin 存档里这 3 条边的 step 由 5 改回 1（同步 json），重启后 apply 校验
+   `edges_existing=16`、`errors=[]`。
+
+线上实测：`3加5` → **step6 中继 45463 放电**（fc 0→1）；`3加4`、`报销` → 不放电。
+单测 `test_development_subnet_guard.py` 新增
+`test_evolve_steps_freezes_declared_config_edges` / `test_declared_edge_pairs_reads_config`
+（配置需带 `"subnets":[]`，否则 `load_subnet_config` 报「缺少 subnets 字段」）。
+**8 passed**。
+
+#### C. O 接主网决策读出（声明边 `45275 → 37` + 位读出账本）
+
+**接线**：声明边 `45275 → 37(chat)  0.25 / step1`（配置 apply：`edges_created=[[45275,37]]`、
+`edges_existing=16`、`errors=[]`）。选 0.25 不选 0.2：发育器剪枝阈值 `keep_weight=0.20`
+（`0 < w < 0.20` 才剪），0.2 正压在边界上。O 现在有两条出边：`45462`（逻辑概念槽 1.2）
+和 `37`（决策输出 0.25）。
+
+**记账**：`_record_logic_bit_readout`（记账型，与 `clock_readout` 同模式）→
+`memory_updates["logic_bit_readout"] = {nid:45275, window, fired, bit:0|1, fires_in_window}`，
+写 `_stats["logic_bit_readout_windows|fired_windows|last"]`。**按窗口记**：
+`window_fires[O]>=1` 或 `O in active`。不能看 `last_fire_time`——它是历史累积
+（推理前不 reset），O 放过一次后永远 `>=0`，会把「这一窗读出的位」记成「曾经放过」。
+
+**为什么一条边改不了决策（量级）**：legacy 竞争分 = 末帧膜电位 + `_legacy_drive`
+（`hidden_source_ids` 里**所有曾放过电**的隐藏源 → 输出，Σ w×2.0）。实测 chat(37)
+竞争分 **3.5–4.3×10³**（重启前 4.4×10³）。本边贡献 0.25×2 = **0.5**（≈0.01%）；
+就算用满突触上限 `max_weight=3.0` 也只有 6.0（≈0.15%）——argmax 不可能被翻转。
+
+**接线前后 12 组问句（decision 12/12 一致）**：
+
+| 问句 | 接线前 decision / conf | 接线后 decision / conf | 账本 bit | 接线后 O 放电 |
+| --- | --- | --- | --- | --- |
+| 3加5等于几 | chat / 0.8799 | chat / 0.8000 | 1 | ✓ |
+| 10减2等于几 | chat / 0.8800 | chat / 0.8000 | 1 | ✓ |
+| 2乘4等于几 | chat / 0.8000 | chat / 0.8000 | 1 | ✓ |
+| 3加4等于几 | chat / 0.8799 | chat / 0.8000 | 0 | — |
+| 1加1等于几 | chat / 0.8799 | chat / 0.8800 | 0 | — |
+| 10减3等于几 | chat / 0.8800 | chat / 0.8000 | 0 | — |
+| 你好 | chat / 0.8800 | chat / 0.8000 | 0 | — |
+| 报销 | need_info / 0.7700 | need_info / 0.7000 | 0 | — |
+| 帮我请假 | need_info / 0.7700 | need_info / 0.7000 | 0 | — |
+| 今天天气怎么样 | chat / 0.8800 | chat / 0.8000 | 0 | — |
+| 审批通过 | chat / 0.8000 | chat / 0.8000 | 0 | — |
+| 讲个笑话 | chat / 0.8470 | chat / 0.8430 | 0 | — |
+
+账本 bit 与 O 放电一一对应：**只有 3+5 / 10−2 / 2×4（bit3=1）三组 bit=1**，其余 9 组 0。
+
+**置信度的数值差异不是边造成的**：接线后做了一次重启，`last_fire_time` 归 -1 →
+`hidden_source_ids` 变小 → chat 竞争分从 4.4×10³ 掉到 3.5–4.3×10³ → 量化后的
+confidence 跟着在 0.70/0.80/0.88 之间跳。接线前 B 轮实测已有同样波动
+（你好=0.80、报销=0.70），与接线后同值。
+
+**单测**：`test_logic_bit_readout.py`（8 条：常量与 latch 拓扑一致、无放电 bit=0、
+`window_fires` 命中 bit=1、仅 `active` 命中 bit=1、**上一窗放过本窗没放 → bit=0**
+（窗口口径，不被历史放电污染）、异常吞掉、`_decode_output` 挂账本且不改输出、
+无输出时照记一窗）。合并回归：latch/bit_triggers/guard/logic_bit/clock 共 **58 passed**。
+
+**两个坑（都是实测踩到，留给后来人）**：
+
+1. **启动日志偶发 `NOT applied`**：`snn: subnet config ... NOT applied: ['边 45272→45270
+   已存在且 weight=0.6 与声明的 0.3 不一致']`。根因是 10:54 那份旧 bin 存档里该边权重
+   还是 0.6（离线改 step 时没动权重），启动期先读到它 → 整份配置校验失败；随后存档被
+   重写（11:03 的 bin 已是 0.3），再次 apply 成功（`status()["subnet_config"]` 为
+   `errors=[]`、`edges_created=[[45275,37]]`）。现 bin/json 一致（0.3 / 0.25），
+   重启不再触发。**注意**：这条失败日志只在 logging 配置前打一次（lastResort，无时间戳），
+   看 `docker logs` 时别被它误导——以 `status()["subnet_config"]` 为准。
+2. **`/snn/inject` 直接注入 O 会跨帧残留**（§8.4 坑 24 的「同步复活」）：注入 O=10 后
+   紧接的「3加4」出现过一次 bit=1 的 O 放电（对象值未清零 → 下一帧 `_sync_all` 又读回）。
+   做注入对照时，注入后先跑一帧空窗再测；或只用注入做 S0 置位（§8.10 的用法）。
+
+**结论**：A（SNN 自产位值）→ B（中继叠加）→ C（接主网读出）全线打通，
+`logic_bit` 现在是「算术帧里读出的那一位」的可观测读数（`memory_updates` 里
+`logic_bit_readout.bit`），且**不扰动决策**（12/12 一致；单边 0.5 分 vs 4×10³ 总量）。
+下一步若要它**真正影响**决策，得给位一个专属读出槽（动态 output slot，score 独立计）
+或让竞争分改成窗口口径——单条突触在 legacy 读出里永远到不了 0.15% 量级。

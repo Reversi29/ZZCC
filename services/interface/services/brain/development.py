@@ -47,6 +47,41 @@ from services.brain.snn import NeuronType
 logger = logging.getLogger("brain.development")
 
 
+def _declared_edge_pairs() -> frozenset:
+    """声明式配置 `snn_subnets.json` 里显式声明的边 (src, tgt)：步长冻结。
+
+    2027-01-01（logic_bit 中继叠加边）：新声明的 45153→45463 / 45154→45463
+    声明 step=1，但端点在概念区、无放电证据 → 被 `_evolve_steps` 按权重分位
+    改到 step 5（脉冲 5 拍后才到，中继永远凑不够阈值）。凡在配置 `edges` 里
+    声明过的边，step 是手写时序的一部分，一律不参与步长演化。
+    读取失败返回空集（宁可不冻结也不让发育崩）。
+    """
+    try:
+        from services.brain.snn_subnet_config import load_subnet_config, DEFAULT_FILENAME
+        env = (os.environ.get("BRAIN_SNN_SUBNET_CONFIG", "") or "").strip()
+        if env:
+            path = env
+        else:
+            d = os.environ.get("BRAIN_CONFIG_DIR", "/app/config_data")
+            if not (os.path.isdir(d) or os.path.abspath(d) == "/app/config_data"):
+                local = os.path.abspath(os.path.join(
+                    os.path.dirname(os.path.dirname(os.path.dirname(
+                        os.path.dirname(__file__)))), "data"))
+                if os.path.isdir(local):
+                    d = local
+            path = os.path.join(d, DEFAULT_FILENAME)
+        cfg = load_subnet_config(path)
+        if not cfg:
+            return frozenset()
+        return frozenset(
+            (int(e["src"]), int(e["tgt"]))
+            for e in (cfg.get("edges") or [])
+            if isinstance(e, dict) and "src" in e and "tgt" in e
+        )
+    except Exception:
+        return frozenset()
+
+
 def _declared_subnet_ids() -> frozenset:
     """声明式子网专属区（id_zones.SUBNET_ZONES）覆盖的 nid：发育器不碰。
 
@@ -2090,6 +2125,10 @@ class DevelopmentDriver:
         # 手写时序的一部分。实测：latch 的置位入边 45148→45272 被改成 step 5，
         # 单拍中继脉冲 5 拍后才到，S0 只累到 0.6 永不放电（latch 静默失效）。
         _Z = _declared_subnet_ids()
+        # 2027-01-01：声明式配置 `edges` 里显式声明过的边（step 是手写时序）同样
+        # 冻结——否则 logic_bit 中继的叠加边（45153/45154→45463）会被按权重分位
+        # 改到 step 5，脉冲永远赶不上同一窗口里的使能。
+        _DE = _declared_edge_pairs()
         # 候选发育边（40-199，冷却期外，且权重≥keep_weight——将被保留的边）
         # 弱边（<keep_weight）会被修剪，演化无意义，不纳入候选。
         candidates = []
@@ -2106,6 +2145,8 @@ class DevelopmentDriver:
                 if src in _P or tgt in _P:          # persist 子网边冻结（2026-12-31）
                     continue
                 if src in _Z or tgt in _Z:          # 声明式子网专属区边冻结（2027-01-01）
+                    continue
+                if (src, tgt) in _DE:               # 声明式配置边步长冻结（2027-01-01）
                     continue
                 if src < _CONCEPT_START and src >= 200 and src < 220:
                     continue

@@ -580,6 +580,24 @@ _CONCEPT_RELAY_THRESHOLD = 0.95   # 概念中继阈值（大强度放电）
 _CONCEPT_RELAY_IN_WEIGHT = 0.4    # 概念 → 中继
 _CONCEPT_RELAY_OUT_WEIGHT = 0.25  # 中继 → 既有隐藏层（亚阈值调制，不触发 AND 门）
 
+# ── 位值编码（2027-01-01，第三步闭环）────────────────────────
+# 算术求值结果 → 第 3 位 → latch 置位 S0（45272）。数值由 arithmetic.solve
+# 精确计算（脉冲网不做数值运算）；置位脉冲走 step_with_learning 的 triggers
+# 通道（在 _prepare_rest 之后注入），否则 relax 沉降会把注入漏掉。
+_BIT_SET_NEURON = 45272      # latch 置位 S0（bit3=1 → 置位 H0）
+_BIT_SET_STRENGTH = 10.0     # 穿过 relax quench 0.2 后 2.0（过 threshold 1.0 + adapt）
+_BIT_INDEX = 3               # 读出第 3 位（8 的位）
+
+# ── 逻辑位读出（2027-01-01，第四步：接主网读出）────────────────
+# O 是「这一位 = 1」的单脉冲读出。它在网络里的消费者：
+#   45275 → 45462（logic_bit 概念槽，1.2）→ 45463（中继，0.4）
+#   中继 → 隐藏层 17/18/20/21/26（0.25，亚阈值调制）
+#   声明边 45275 → 37（chat 输出，0.25）——进决策竞争分，实测不扰动
+# 账本按**窗口**记（不看 last_fire_time，见 _record_logic_bit_readout）。
+_LOGIC_BIT_OUT_NID = 45275    # O：位读出（位=1 时放电）
+_LOGIC_BIT_SLOT_NID = 45462   # logic_bit 概念槽
+_LOGIC_BIT_RELAY_NID = 45463  # logic_bit 中继
+
 
 def _pred_min_weight() -> float:
     """P3 预测分布「计权下限」：低于此权重的边不计为预测。
@@ -5035,6 +5053,9 @@ class SNNRegion:
         # 时钟读出消费者（记账型，2026-12-31）：每次解码记 1 窗 208 的读出账本
         # （不改 decision / confidence；无输出提前返回也照记，见 _record_clock_readout）。
         _clock_rd = self._record_clock_readout(active, window_fires)
+        # 逻辑位读出账本（记账型，2027-01-01）：本窗 O 是否放电 → bit 0/1。
+        # 同样只记账，不改 decision / confidence。
+        _bit_rd = self._record_logic_bit_readout(active, window_fires)
         # 检查输出神经元是否在推理期间放电过(last_fire_time >= 0)
         # 注意:放电后 membrane 会重置为 0,不能用 membrane > 0 判断
         # 同时包含 outputs dict 标记 + 所有 last_fire_time>=0 的输出神经元。
@@ -5158,6 +5179,9 @@ class SNNRegion:
                 # 时钟读出消费者（记账型，2026-12-31）：208 的读出账本。
                 # 只观测，不参与打分/置信度；上层（chat 路由/看板/调试）可读。
                 "clock_readout": _clock_rd,
+                # 逻辑位读出账本（记账型，2027-01-01）：本窗 O 放电 → bit=1。
+                # 只观测；O→37 的驱动走竞争分（_legacy_drive），不在这里加权。
+                "logic_bit_readout": _bit_rd,
             },
         )
 
@@ -5544,11 +5568,19 @@ class SNNRegion:
                 _tick_budget = _tb if _tb > 0 else None
             except Exception:
                 _tick_budget = None
+            # 位值编码（2027-01-01，第三步闭环）：算术求值 → bit3 → 置位 S0。
+            # 与声明式 firings 合并成同一份 triggers（都在 _prepare_rest 之后注入）。
+            _triggers = dict(self._collect_firings() or {})
+            try:
+                for _bn, _bs in (self._bit_triggers(signal) or {}).items():
+                    _triggers[_bn] = float(_triggers.get(_bn, 0.0) or 0.0) + float(_bs)
+            except Exception:
+                pass
             outputs, boundary_detected, window_fires, activity_trace = self.snn.step_with_learning(
                 input_neurons, strength, weights=cont_weights, sustain_weights=sustain_weights or None
                 , temporal_weights=self._merged_temporal(),
                 deadline_s=_deadline_s, tick_budget=_tick_budget,
-                triggers=self._collect_firings(),
+                triggers=_triggers,
             )
             # 静息统计（2026-12-31）：累计本次开窗前的沉降/兜底观测，失败不影响推理
             self._record_rest_stats()
@@ -8452,6 +8484,56 @@ class SNNRegion:
         except Exception:
             return {}
 
+    def _record_logic_bit_readout(self, active, window_fires=None) -> dict:
+        """逻辑位读出账本（记账型，2027-01-01）：O(45275) 本窗放电 → bit=1。
+
+        与 clock_readout 同模式：**只记账、不改 decision / confidence**，
+        返回值随 `memory_updates["logic_bit_readout"]` 交给上层。
+
+        为什么按窗口记而不是看 last_fire_time：`last_fire_time` 是历史累积
+        （推理前不 reset），O 放过一次后永远 >= 0；用它判位值会把「这一窗
+        读出的位」和「曾经放过电」混为一谈（同 §8.4 坑 24 的对象值滞后）。
+        窗口口径：`window_fires[O] >= 1` 或 O 落在 `active`（最近 10 tick 放电集）。
+
+        写 `_stats["logic_bit_readout_windows|fired_windows|last"]`。
+        异常吞掉，返回 {}。
+        """
+        try:
+            st = self._stats
+            for _k, _d in (("logic_bit_readout_windows", 0),
+                           ("logic_bit_readout_fired_windows", 0),
+                           ("logic_bit_readout_last", None)):
+                st.setdefault(_k, _d)
+            nid = _LOGIC_BIT_OUT_NID
+            wf = 0
+            if window_fires:
+                try:
+                    wf = int(window_fires.get(nid, 0) or 0)
+                except Exception:
+                    wf = 0
+            try:
+                in_active = nid in active
+            except Exception:
+                in_active = False
+            fired = bool(wf >= 1 or in_active)
+            st["logic_bit_readout_windows"] = int(
+                st.get("logic_bit_readout_windows", 0) or 0) + 1
+            if fired:
+                st["logic_bit_readout_fired_windows"] = int(
+                    st.get("logic_bit_readout_fired_windows", 0) or 0) + 1
+            info = {
+                "nid": nid,
+                "window": int(st["logic_bit_readout_windows"]),
+                "fired": fired,
+                "bit": 1 if fired else 0,
+                "fires_in_window": wf,
+            }
+            st["logic_bit_readout_last"] = info
+            self._last_logic_bit_readout = info
+            return info
+        except Exception:
+            return {}
+
     def _record_shadow_stats(self, fallback: bool = False) -> None:
         """把 SNN 的影子观测读数增量并入 _stats（2026-12-31）。
 
@@ -8614,6 +8696,37 @@ class SNNRegion:
             return bool(ok)
         except Exception:
             return False
+
+    def _bit_triggers(self, signal) -> dict:
+        """位值编码触发（2027-01-01）：算术求值 → bit3 → 置位 S0。
+
+        算术题文本 → ``arithmetic.solve`` 精确求值（返回结果字符串）→
+        取第 ``_BIT_INDEX`` 位：为 1 时返回 ``{45272: 10.0}``（交给
+        ``step_with_learning(triggers=...)``，在 ``_prepare_rest`` 之后注入，
+        避免 relax 沉降把脉冲漏掉）；为 0 / 非算术题 / 结果不可解析 → ``{}``。
+        之后算术帧的使能（45153→45274）会把已存的 0.3 与 0.8 相加顶过阈值，
+        O(45275) 放电 → logic_bit(45462)。异常吞掉，返回 {}。
+        """
+        try:
+            p = getattr(signal, "payload", None)
+            text = str(p.get("text", "") or "") if isinstance(p, dict) else ""
+            if not text:
+                return {}
+            from services.brain.arithmetic import solve as _arith_solve
+            ok, res = _arith_solve(text)
+            if not ok:
+                return {}
+            try:
+                val = int(str(res).strip())
+            except (TypeError, ValueError):
+                return {}
+            if val < 0:
+                return {}
+            if (val >> _BIT_INDEX) & 1:
+                return {_BIT_SET_NEURON: _BIT_SET_STRENGTH}
+        except Exception:
+            pass
+        return {}
 
     def _collect_firings(self) -> dict:
         """按 subnet_config.firings 决定本窗的声明式触发（2026-12-31）。
