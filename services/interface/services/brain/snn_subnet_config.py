@@ -1263,7 +1263,133 @@ def apply_subnet_config(snn, cfg: dict, strict: bool = True) -> dict:
 
 # ── 导出 ──────────────────────────────────────────────────────
 
-def dump_subnet_config(snn) -> dict:
+def _live_topology(snn, nids) -> Tuple[List[dict], List[dict]]:
+    """活网拓扑快照（dump include_topology 与 topology_diff 共用）。
+
+    neurons：``nids`` 里存在的每个神经元 → ``{id, type, threshold, decay}``
+    edges  ：源在 ``nids`` 里的全部出边 → ``{src, tgt, weight, step}``
+    """
+    real = list(getattr(snn, "neurons", None) or [])
+    n_real = len(real)
+    out_edges = getattr(snn, "out_edges", None) or {}
+    neu: List[dict] = []
+    for nid in sorted(int(x) for x in nids if _is_int(x)):
+        if nid < 0 or nid >= n_real:
+            continue
+        n = real[nid]
+        cur = getattr(n, "neuron_type", None)
+        nm = str(getattr(cur, "name", cur))
+        tp = _ALIAS_OF_NAME.get(nm, nm.lower())
+        neu.append({"id": nid, "type": tp,
+                    "threshold": float(getattr(n, "threshold", 0.0)),
+                    "decay": float(getattr(n, "decay", 0.0))})
+    edg: List[dict] = []
+    for src in sorted(int(x) for x in nids if _is_int(x)):
+        for tgt, c in (out_edges.get(src) or {}).items():
+            edg.append({"src": int(src), "tgt": int(tgt),
+                        "weight": float(getattr(c, "weight", 0.0)),
+                        "step": int(getattr(c, "step", 0))})
+    return neu, edg
+
+
+def topology_diff(snn, cfg: dict) -> dict:
+    """声明式配置 ↔ 活网拓扑差异（只读审计，2027-01-01，§8.17）。
+
+    查三类（只报不修）：
+      1. 声明的 ``neurons``：网中缺失 / type·threshold·decay 不一致
+      2. 声明的 ``edges``  ：网中缺失 / weight·step 不一致
+      3. ``edges_undeclared``：活网里「声明神经元 ∪ 子网神经元」的出边，既不在
+         ``edges`` 也不在 ``edges_drop`` 里 —— 未声明残留/发育新增（2027-01-01
+         的 45271→45275 旧边残留正是这一类）
+
+    返回 ``{"ok": bool, "neurons_missing": [...], "neuron_mismatch": [...],
+    "edges_missing": [...], "edge_mismatch": [...], "edges_undeclared": [...]}``。
+    异常不抛：记 ``error`` 且 ``ok=False``。
+    """
+    res: Dict[str, Any] = {
+        "ok": True, "neurons_missing": [], "neuron_mismatch": [],
+        "edges_missing": [], "edge_mismatch": [], "edges_undeclared": [],
+    }
+    try:
+        real = list(getattr(snn, "neurons", None) or [])
+        n_real = len(real)
+        out_edges = getattr(snn, "out_edges", None) or {}
+        decl_n = {int(d["id"]): d for d in (cfg.get("neurons") or [])
+                  if isinstance(d, dict) and _is_int(d.get("id"))}
+        decl_e = {(int(d["src"]), int(d["tgt"])): d for d in (cfg.get("edges") or [])
+                  if isinstance(d, dict) and _is_int(d.get("src"))
+                  and _is_int(d.get("tgt"))}
+        drop_e = {(int(d["src"]), int(d["tgt"]))
+                  for d in (cfg.get("edges_drop") or [])
+                  if isinstance(d, dict) and _is_int(d.get("src"))
+                  and _is_int(d.get("tgt"))}
+
+        for nid in sorted(decl_n):
+            d = decl_n[nid]
+            if nid < 0 or nid >= n_real:
+                res["neurons_missing"].append(nid)
+                continue
+            n = real[nid]
+            cur = getattr(n, "neuron_type", None)
+            cur_name = str(getattr(cur, "name", cur))
+            want = NEURON_TYPE_ALIASES.get(_canon_type(d.get("type")) or "", "")
+            if want and cur_name != want:
+                res["neuron_mismatch"].append(
+                    {"id": nid, "field": "type", "declared": d.get("type"),
+                     "live": _ALIAS_OF_NAME.get(cur_name, cur_name.lower())})
+            if d.get("threshold") is not None:
+                cur_t = float(getattr(n, "threshold", 0.0))
+                if abs(cur_t - float(d["threshold"])) > _TOL:
+                    res["neuron_mismatch"].append(
+                        {"id": nid, "field": "threshold",
+                         "declared": float(d["threshold"]), "live": cur_t})
+            if d.get("decay") is not None:
+                cur_d = float(getattr(n, "decay", 0.0))
+                if abs(cur_d - float(d["decay"])) > _TOL:
+                    res["neuron_mismatch"].append(
+                        {"id": nid, "field": "decay",
+                         "declared": float(d["decay"]), "live": cur_d})
+
+        for (src, tgt) in sorted(decl_e):
+            d = decl_e[(src, tgt)]
+            c = (out_edges.get(src) or {}).get(tgt)
+            if c is None:
+                res["edges_missing"].append([src, tgt])
+                continue
+            cur_w = float(getattr(c, "weight", 0.0))
+            if abs(cur_w - float(d.get("weight", cur_w))) > _TOL:
+                res["edge_mismatch"].append(
+                    {"src": src, "tgt": tgt, "field": "weight",
+                     "declared": float(d["weight"]), "live": cur_w})
+            if _is_int(d.get("step")):
+                cur_s = int(getattr(c, "step", 0))
+                if cur_s != int(d["step"]):
+                    res["edge_mismatch"].append(
+                        {"src": src, "tgt": tgt, "field": "step",
+                         "declared": int(d["step"]), "live": cur_s})
+
+        scope = set(decl_n)
+        for s in (cfg.get("subnets") or []):
+            for nid in (s.get("neurons") or []):
+                if _is_int(nid):
+                    scope.add(int(nid))
+        for src in sorted(scope):
+            for tgt in (out_edges.get(src) or {}):
+                key = (src, int(tgt))
+                if key in decl_e or key in drop_e:
+                    continue
+                res["edges_undeclared"].append([src, int(tgt)])
+
+        res["ok"] = not any(res[k] for k in (
+            "neurons_missing", "neuron_mismatch", "edges_missing",
+            "edge_mismatch", "edges_undeclared"))
+    except Exception as e:                       # 审计工具绝不抛
+        res["ok"] = False
+        res["error"] = str(e)
+    return res
+
+
+def dump_subnet_config(snn, include_topology: bool = False) -> dict:
     """从活网导出子网声明（``{"version": 1, "subnets": [...]}``）。
 
     按 ``snn.neurons[*].subnet`` 非空分组（子网名升序）。``rest_mode`` 取自
@@ -1276,6 +1402,11 @@ def dump_subnet_config(snn) -> dict:
     所有边参数为 0）时无法区分，按 ``"reset"``（此时 ``off`` 与 ``reset`` 效果
     相同）。子网没有读出边时按 ``"reset"``。
     ``mode`` 固定 ``"live"``（运行期没有 shadow 状态可读）。
+
+    ``include_topology=True``（2027-01-01，§8.17）：额外导出活网拓扑快照
+    ``neurons``（子网神经元 → ``{id,type,threshold,decay}``）与 ``edges``
+    （源在子网里的全部出边 → ``{src,tgt,weight,step}``），供 ``topology_diff``
+    与离线审计用。默认 False → 返回结构与旧版逐字节一致（零回归）。
     """
     groups: Dict[str, List[int]] = {}
     for x in snn.neurons:
@@ -1318,4 +1449,12 @@ def dump_subnet_config(snn) -> dict:
         _cl = sorted(int(v) for v in (clear_map.get(nm) or ()))
         if _cl:
             subs[-1]["clear_on"] = _cl
-    return {"version": SCHEMA_VERSION, "subnets": subs}
+    out: Dict[str, Any] = {"version": SCHEMA_VERSION, "subnets": subs}
+    if include_topology:
+        # 拓扑快照（2027-01-01，§8.17）：子网神经元 + 它们的全部出边。
+        # 用途：与声明配置做 diff（topology_diff）或离线复现 / 审计。
+        _nids = {int(x) for ids in groups.values() for x in ids if _is_int(x)}
+        neu, edg = _live_topology(snn, _nids)
+        out["neurons"] = neu
+        out["edges"] = edg
+    return out

@@ -46,6 +46,7 @@ from services.brain.snn_vectorized import load_snn, create_default_snn
 from services.brain.snn_subnet_config import (
     load_subnet_config as _load_subnet_config,
     apply_subnet_config as _apply_subnet_config,
+    topology_diff as _topology_diff,
     DEFAULT_FILENAME as _SUBNET_CFG_FILENAME,
 )
 from services.brain.neuro_registry import (
@@ -572,6 +573,19 @@ _COMPETE_WINDOW_STEPS = 10   # 与 active 的 10 步窗口同口径
 #   BRAIN_READOUT=f6      可学习线性读出（无权重时自动回退 f1）
 # 注意：这是模块级常量，A/B 对比必须**分进程**（同进程改 os.environ 无效）。
 _READOUT_MODE: str = os.environ.get("BRAIN_READOUT", "legacy").strip().lower()
+
+
+def _in_subnet_zone(nid: int) -> bool:
+    """nid 是否落在声明式子网专属区（id_zones.SUBNET_ZONES：clock/latch/latch.readout）。
+
+    这些神经元的拓扑由 snn_subnets.json 手写，通用接线（中继→隐藏层等）不该碰。
+    导入失败返回 False（宁可不保护也不让主流程崩）。
+    """
+    try:
+        from services.brain.id_zones import subnet_zone_ids
+        return int(nid) in subnet_zone_ids()
+    except Exception:
+        return False
 
 
 def _readout_mode() -> str:
@@ -4397,7 +4411,12 @@ class SNNRegion:
                     _cin.weight = _CONCEPT_RELAY_IN_WEIGHT
                     _dirty = True
                 # 中继 → 既有隐藏层（亚阈值调制，不触发 AND 门）
-                if len(self.snn.out_edges.get(relay_nid, ())) == 0:
+                # 2027-01-01（§8.17）：声明式子网专属区（clock/latch/latch.readout）
+                # 的神经元不接这条通用调制边——拓扑是手写的，不该被通用接线污染。
+                # 实测：logic_bit2 的中继 45811 刚建时没有出边，被这里连了 5 条
+                # →17/18/20/21/26（0.25），topology_diff 报 edges_undeclared。
+                if (len(self.snn.out_edges.get(relay_nid, ())) == 0
+                        and not _in_subnet_zone(relay_nid)):
                     for hid in self.relay_hidden_targets:
                         if hid < self.snn.num_neurons:
                             self.snn.connect(relay_nid, hid, weight=_CONCEPT_RELAY_OUT_WEIGHT, step=1)
@@ -8800,7 +8819,7 @@ class SNNRegion:
                 "mode": {}, "warnings": [], "shadow": False,
                 "neurons_created": [], "edges_created": [], "edges_existing": 0,
                 "edges_dropped": [], "edges_drop_missing": [],
-                "firings": [], "firing_state": []}
+                "firings": [], "firing_state": [], "topology_diff": {}}
         if getattr(self, "_SUBNET_CONFIG_DISABLED", False):
             try:
                 info["path"] = self._subnet_config_path()
@@ -8828,6 +8847,13 @@ class SNNRegion:
             info["edges_dropped"] = [list(x) for x in (res.get("edges_dropped", []) or [])]
             info["edges_drop_missing"] = [list(x) for x in (res.get("edges_drop_missing", []) or [])]
             info["firings"] = [dict(f) for f in (res.get("firings", []) or [])]
+            # 声明 ↔ 活网拓扑 diff（2027-01-01，§8.17）：只读审计，启动后即可
+            # 从 status()["subnet_config"]["topology_diff"] 看漂移（旧边残留 /
+            # step 被演化改掉 / 声明边缺失），不改任何东西。
+            try:
+                info["topology_diff"] = _topology_diff(self.snn, cfg)
+            except Exception as _e_td:
+                info["topology_diff"] = {"ok": False, "error": str(_e_td)}
             info["firing_state"] = [
                 {"window": 0, "fired": 0, "last_fire_window": None,
                  "last_fire_snn_time": None, "last_skip": ""}
