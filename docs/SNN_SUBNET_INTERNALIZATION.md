@@ -1895,3 +1895,57 @@ _snn_bits_match(bits_value, result_text) -> True/False/None
   `test_bit_triggers` + `test_development_subnet_guard` + `test_snn_latch` +
   `test_snn_subnet_config` + `test_subnet_topology_diff` + `test_math_concept_gate` +
   `test_cultivate_chain` + `test_chat_snn_bits`。提交 `e01925c`。
+
+### 8.20.9 上线回归①：chat 帧带 `_concept_vector` 时不注入数学槽（`bfec286`）
+
+- **现象**：§8.20 上线后线上实调 `3加5等于几` → `decision=chat, bits_match=null,
+  body="你好呀"`（修前 §8.19 为 `snn_bits=8 / bits_match=true / 结果是 8`）。
+- **原因**：`_encode_signal` 对 `text/chat` 帧无条件注入数学感知槽（`_last_math_slots`
+  → `CONCEPT_NID` 那批神经元）。v2 coordinator 路径的 chat 帧带 `_concept_vector`，
+  数学概念由向量通道驱动（`cArith233` / `cAdd234`），`_mt.CONCEPT_NID` 不放电 →
+  `_fired_math_concepts` 返回 `{}`（三态门的「SNN 说不是算式」）→ `chat.py` 不走算术分支
+  → 回落语块「你好呀」。
+- **修复**：注入条件加 `not _has_cv`（`_has_cv = bool((signal.payload or {}).get("_concept_vector"))`）
+  —— 有概念向量时保持 `None` → 规则 solve；纯文本 chat 帧仍注入。
+  单测 `test_chat_math_slots_only_without_concept_vector`（`test_bind_readout.py`）。
+- **实调（修后）**：3加5 → `chat / 0.8 / value=8 / bits_match=true / 结果是 8`；
+  2乘4 → 8 ✔；1加0 → 1 ✔；你好 → `chat / value=0 / bits_match=null / 你好`。
+
+### 8.20.10 上线回归②：发育器把声明式子网抑制当「死抑制」重连（`8ee9fe2`）
+
+- **现象**：重启后 `topology_diff.ok=false`，`edges_undeclared` 12 条
+  （`46205/6/7 → 149/705/6792/613/158/6182/6186/45147/253/252`，`46208 → 6482/7173/7175`，
+  权重全是 `-0.3`），且 `edges_missing` 20 条、`neuron_mismatch` 3 条
+  （`46205/6/7 threshold=1.0`，声明 0.5）→ **子网配置校验失败整份不应用**
+  （`applied=[]`，`errors` 3 条：声明式不静默改已存在神经元）。
+- **原因**：`bind_readout` 的 `inh_0..3`（46205-46208）拓扑是手写的，`fire_count==0` 是
+  正常状态。发育器四条路径把它当死抑制处理：
+  1. `_fill_inhibition_gaps` 步骤 1 `_dead_cands`：先 pop 掉全部出边（含声明边）再
+     `_connect_inhibitory_outputs` 随机接活跃兴奋；
+  2. `_dead_inh_pool` / `_next_inh_id`：把它当可复用 ID 交给 `_revive_dead_inh`；
+  3. `_revive_dead_inh`：阈值重置 `1.0` + 清空入出边 + 重连（阈值 1.0 就此落盘）；
+  4. `recycle_zero_neurons` 的 `lowact_inh`：`fire_count<=floor` 的低活性抑制回收。
+- **修复**：新增 `_is_declared_subnet_neuron(x)`（`subnet != ""` 或 `id ∈
+  id_zones.SUBNET_ZONES`，即 46183-46213 整个 bind.readout 区），四处守卫：
+  `_fill_inhibition_gaps._dead_cands`、`_dead_inh_pool`、`recycle_zero_neurons.lowact_inh`、
+  `_revive_dead_inh` 入口兜底（拒绝复活并 warn）；`_repair_dormant_inhibitory` 改用同一助手。
+- **存档离线修复**（`data/` 为运行数据，不入库；备份 `*.bak_inhfix_*`）：
+  - `snn_network.json`：46205-46207 `threshold` 1.0 → 0.5；删掉 12 条越界出边
+    （206980 → 206968 条边）。
+  - **坑：`.bin` 缓存优先**——容器 env `BRAIN_SNN_BIN=write`，`snn_vectorized` 读存档时
+    同目录 `.bin` 存在就优先读 `.bin`（`snn_network.bin`），只改 JSON 会被旧 `.bin`
+    覆盖回来。正确做法：停容器 → 移走 `snn_network.bin`（备份）→ 改 JSON → 启容器
+    （从 JSON 读，重建 `.bin`）。
+  - `snn_subnets.json`：`edges_drop` 补齐两轮观察到的 21 条越界边（12 + 9），
+    加载时删除 + `connect` 拒绝重建 + `topology_diff` 不算 undeclared。
+- **验证（重启后）**：`applied=['clock','readout','latch','logic_bit','logic_bit2',
+  'bind_readout']`、`errors=[]`、`topology_diff.ok=true`（`edges_missing=[] /
+  edges_undeclared=[] / neuron_mismatch=[]`）、`bind_readout.enabled=false`（默认 off）、
+  存档中 46205-46208 阈值 0.5、出边只有数字槽 46195-46204；实调 3加5 / 2乘4 / 1加0 / 你好
+  同 §8.20.9 表。注：启动后第一次实调遇 coordinator `snn timeout (2594ms > 2000ms)`
+  → 降级 `decision=no_action/conf=0/snn_bits=null/body=结果是 8`（冷启动瞬时，非回归），
+  稳定后复调正常。
+- **单测**：`test_development_subnet_guard.py` +4（`_fill_inhibition_gaps` 保留声明边 /
+  `_dead_inh_pool` 排除 / `_revive_dead_inh` 拒绝 / `recycle_zero_neurons` 跳过）→ **16 passed**；
+  `test_bind_readout.py` 29→**30 passed**（+ `test_live_config_drops_spurious_inh_edges`）；
+  回归 12 文件 **314 passed / 1 skipped**。
