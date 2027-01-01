@@ -1209,3 +1209,60 @@ competition: {'output_neuron': 45570, 'decision': 'logic_bit', 'score': 2.5}（�
 **读出槽即使分数更高也不当选**（给槽连 3.0 强边，断言 decision 仍为业务输出且
 槽仍在竞争列表、`slot_score` > 业务输出分）、`slot_fired` 窗口口径、线上配置一致性
 （data 不存在则 skip）。合并回归（latch/bit_triggers/guard/logic_bit/clock）**63 passed**。
+
+---
+
+## §8.13 启动日志 `NOT applied` 的真凶：ShadowSNNRegion（2027-01-01）
+
+第五步上线后，每次重启容器都会在**第一行**打一条：
+
+```
+snn: subnet config /app/config_data/snn_subnets.json NOT applied:
+  ['edges: 边 45272→45270 已存在且 weight=0.6 与声明的 0.3 不一致（声明式：不静默改已存在边）']
+```
+
+排查结论：**这条警告来自 shadow 网络，与主网无关。**
+
+- 存档里（主网 `snn_network.bin` 及全部 `.bak` 快照）该边一直是 `w=0.3 step=1`；
+  把 03:24:17 的 stop 快照拷出来重放 `load_snn` + `apply_subnet_config`，
+  结果 `errors=[]`、`neurons_created=[]`（幂等）。
+- 真凶是 `services/brain/snn_region.py` 末尾的模块级单例顺序：
+  `shadow_snn_region = ShadowSNNRegion(save_path=.../snn_shadow_network.json)`
+  在 `snn_region = SNNRegion()` **之前**构造；`ShadowSNNRegion` 继承
+  `SNNRegion.__init__` → 也会调用 `_apply_subnet_config_on_load()`，
+  用的是**同一份** `snn_subnets.json`。
+- shadow 是「异质变体」（`_derive_from_main_if_missing` 后施加权重扰动 + 结构扰动），
+  该边在 shadow 里就是 `0.6`（= 0.3 × 2 的扰动），且 shadow 里没有
+  `45275→37` / `45275→45570`（神经元数 45570，槽神经元尚不存在）。
+  声明式配置钉死精确权重 → 对 shadow **必然**校验失败 → strict=True → shadow 零改动。
+
+**修复**：`ShadowSNNRegion._SUBNET_CONFIG_DISABLED = True`；
+`_apply_subnet_config_on_load()` 开头判该标志，命中则直接返回
+`info`（`skipped="shadow"`、`errors=[]`、仍记 `path`）。主网 `SNNRegion`
+无此标志，行为逐位不变。影响面：`_apply_subnet_config_on_load` 仅两处调用
+（`__init__` 与 `reload_subnet_config`），改的是纯短路，风险 LOW。
+
+**验证**（重建镜像 + 重启后）：
+
+```
+docker logs nebula-interface | grep "subnet config"     -> 空（警告消失）
+GET /api/v1/brain/snn/status  .subnet_config:
+    applied=[clock,readout,latch,logic_bit] errors=[] neurons_created=[] edges_created=[] edges_existing=18
+GET /api/v1/brain/shadow      .subnet_config:
+    found=false applied=[] errors=[] skipped="shadow"
+```
+
+重启后功能抽查（bit 读出不受影响）：
+
+```
+3加5等于几 -> chat conf=0.771 bit=1 slot_fired=True  slot_score=2.5
+3加4等于几 -> chat conf=0.764 bit=0 slot_fired=False slot_score=2.5
+你好       -> chat conf=0.800 bit=0 slot_fired=False slot_score=2.5
+```
+
+**单测**：新增 `test_shadow_subnet_config_skip.py`（4 条）：标志只在 shadow 类上、
+shadow 的 `_apply_subnet_config_on_load` 返回 `skipped="shadow"` 且 errors 为空、
+`reload_subnet_config` 同样跳过（且清 `_firings_state`）、主网未设标志仍走正常路径。
+合并回归（含 logic_bit 13 条）**17 passed**；子网相关 6 个文件 **197 passed / 1 skipped**。
+（`test_netbin_subnet.py` 有 14 条 ahp_u 0.15 vs 0.0 的失败，改动前 HEAD 上同样失败，
+属既有环境问题，与本改动无关。）

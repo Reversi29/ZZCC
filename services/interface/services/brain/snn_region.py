@@ -8660,12 +8660,24 @@ class SNNRegion:
         - 解析/校验/应用失败 → 不阻断启动；strict=True 时 SNN 零改动，
           errors 记入 status()["subnet_config"]。
         - mode=="shadow" 的子网 → 打开 SNN.shadow_mode（读出边全程静音，只观测）。
+        - ShadowSNNRegion（_SUBNET_CONFIG_DISABLED=True）→ 不应用：shadow 是
+          「异质变体」（权重扰动 + 结构扰动），而声明式配置钉死精确权重，
+          对它必然校验失败（2027-01-01：启动日志里那条 NOT applied 即由
+          shadow 触发，与主网无关）。info["skipped"]="shadow"。
         """
         info = {"path": "", "found": False, "applied": [], "errors": [],
                 "mode": {}, "warnings": [], "shadow": False,
                 "neurons_created": [], "edges_created": [], "edges_existing": 0,
                 "edges_dropped": [], "edges_drop_missing": [],
                 "firings": [], "firing_state": []}
+        if getattr(self, "_SUBNET_CONFIG_DISABLED", False):
+            try:
+                info["path"] = self._subnet_config_path()
+            except Exception:
+                pass
+            info["skipped"] = "shadow"
+            self._subnet_config_info = info
+            return info
         try:
             path = self._subnet_config_path()
             info["path"] = path
@@ -9411,6 +9423,10 @@ class ShadowSNNRegion(SNNRegion):
     - 只观察主 SNN 结果,不参与最终融合
     - 结果写入 context["shadow:snn_aux"] 供后续评估/回放
     """
+
+    # 不应用声明式子网配置（2027-01-01）：shadow 是权重/结构扰动过的异质变体，
+    # 声明式配置钉死精确权重 → 必然校验失败；主网子网配置与 shadow 无关。
+    _SUBNET_CONFIG_DISABLED = True
 
     def __init__(self, save_path: Optional[str] = None):
         config_dir = _default_brain_config_dir()
