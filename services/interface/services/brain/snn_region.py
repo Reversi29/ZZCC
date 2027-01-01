@@ -597,6 +597,14 @@ _BIT_INDEX = 3               # 读出第 3 位（8 的位）
 _LOGIC_BIT_OUT_NID = 45275    # O：位读出（位=1 时放电）
 _LOGIC_BIT_SLOT_NID = 45462   # logic_bit 概念槽
 _LOGIC_BIT_RELAY_NID = 45463  # logic_bit 中继
+# 2027-01-01 追加：位专属「读出槽」（output_registry 动作名 logic_bit）——
+# 声明在 snn_subnets.json 的 neurons（type=output, threshold=1.0）里，
+# O→槽 1.2；槽有**独立竞争分**（drive = 1.2×2 = 2.4），能进 snn_competition
+# 列表但不当选（见 _READOUT_ONLY_DECISIONS）。id 取当时网络尾（num_neurons）。
+_LOGIC_BIT_SLOT_OUT_NID = 45570
+# 读出槽动作名：参与竞争分、不进 argmax（位读出是观测信号，不是业务决策；
+# 否则稀疏帧里「只有位槽放电」时 decision 会变成 logic_bit，污染 /ask）。
+_READOUT_ONLY_DECISIONS = frozenset({"logic_bit"})
 
 
 def _pred_min_weight() -> float:
@@ -4600,6 +4608,10 @@ class SNNRegion:
             outputs_list = list(self._OUTPUT_NEURONS)
             for nid in self.output_registry.all_actions().values():
                 if nid not in outputs_list and nid < self.snn.num_neurons:
+                    # 读出槽（logic_bit）不算「被预测的输出」：它没有中继→槽的
+                    # 预测边（predicted 恒 0），放进来只会摊薄 recall。
+                    if self._decision_for_output(nid) in _READOUT_ONLY_DECISIONS:
+                        continue
                     outputs_list.append(nid)
 
             # 3. 预测强度：概念中继放电经连接权重线性组合
@@ -5138,18 +5150,33 @@ class SNNRegion:
             strengths[out_nid] = score
 
         sorted_outputs = sorted(strengths.items(), key=lambda item: item[1], reverse=True)
-        top_nid, top_score = sorted_outputs[0]
+        # 读出槽（logic_bit，2027-01-01）：参与竞争列表（可观测、独立计分），
+        # 但**不当选**、也不计入 total_score —— 位读出是观测信号，不是业务决策；
+        # 否则稀疏帧里「只有位槽放电」时 decision 会变成 logic_bit，污染 /ask；
+        # 计入 total 也会白白摊薄 confidence。极端（全是读出槽）退化原行为。
+        _eligible = [(nid, sc) for nid, sc in sorted_outputs
+                     if self._decision_for_output(nid) not in _READOUT_ONLY_DECISIONS]
+        _pick = _eligible or sorted_outputs
+        top_nid, top_score = _pick[0]
         decision = self._decision_for_output(top_nid)
         if decision is None:
             return None
 
-        total_score = sum(max(0.0, score) for _, score in sorted_outputs)
+        total_score = sum(max(0.0, score) for _, score in _pick)
         confidence = 0.35
         if total_score > 0:
             confidence += min(0.45, top_score / total_score * 0.65)
-        if len(sorted_outputs) == 1:
+        if len(_pick) == 1:
             confidence += 0.1
         confidence = round(min(1.0, max(0.0, confidence)), 3)
+        # 位读出账本补上「专属读出槽」的独立竞争分（可观测；不进 decision）
+        try:
+            if isinstance(_bit_rd, dict) and _bit_rd:
+                _bit_rd["slot_nid"] = _LOGIC_BIT_SLOT_OUT_NID
+                _bit_rd["slot_score"] = round(
+                    float(strengths.get(_LOGIC_BIT_SLOT_OUT_NID, 0.0)), 3)
+        except Exception:
+            pass
 
         competition = [
             {"output_neuron": nid, "decision": self._decision_for_output(nid), "score": round(score, 3)}
@@ -8516,6 +8543,19 @@ class SNNRegion:
             except Exception:
                 in_active = False
             fired = bool(wf >= 1 or in_active)
+            # 专属读出槽（45570）本窗是否放电：槽的竞争分 slot_score 是 legacy
+            # 口径（曾放过电的源驱动，常驻 2.5），**不能**用来判位值；
+            # 判位值看 bit（O 本窗放电），看槽看 slot_fired（本窗放电）。
+            slot_wf = 0
+            if window_fires:
+                try:
+                    slot_wf = int(window_fires.get(_LOGIC_BIT_SLOT_OUT_NID, 0) or 0)
+                except Exception:
+                    slot_wf = 0
+            try:
+                slot_in_active = _LOGIC_BIT_SLOT_OUT_NID in active
+            except Exception:
+                slot_in_active = False
             st["logic_bit_readout_windows"] = int(
                 st.get("logic_bit_readout_windows", 0) or 0) + 1
             if fired:
@@ -8527,6 +8567,8 @@ class SNNRegion:
                 "fired": fired,
                 "bit": 1 if fired else 0,
                 "fires_in_window": wf,
+                "slot_nid": _LOGIC_BIT_SLOT_OUT_NID,
+                "slot_fired": bool(slot_wf >= 1 or slot_in_active),
             }
             st["logic_bit_readout_last"] = info
             self._last_logic_bit_readout = info

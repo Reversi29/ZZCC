@@ -26,6 +26,7 @@ from services.brain.snn_region import (  # noqa: E402
     _LOGIC_BIT_OUT_NID,
     _LOGIC_BIT_RELAY_NID,
     _LOGIC_BIT_SLOT_NID,
+    _LOGIC_BIT_SLOT_OUT_NID,
 )
 
 
@@ -131,3 +132,106 @@ def test_decode_output_records_window_even_without_output(tmp_path, monkeypatch)
     assert res is None
     assert r._stats["logic_bit_readout_windows"] == 1
     assert r._stats["logic_bit_readout_fired_windows"] == 0
+
+
+# ── 位专属读出槽（output slot，2027-01-01）─────────────────────────
+
+def test_slot_constants():
+    """读出槽 id 与「读出槽动作名」集合固定（参与竞争但不当选）。"""
+    from services.brain import snn_region as sr
+    assert sr._LOGIC_BIT_SLOT_OUT_NID == 45570
+    assert sr._READOUT_ONLY_DECISIONS == frozenset({"logic_bit"})
+
+
+def test_config_creates_output_readout_slot():
+    """配置可声明 type=output 的读出槽神经元 + O→槽 边（1.2/step1）+ 子网归属。"""
+    from services.brain import snn_subnet_config as sc
+    from services.brain.snn import SNN
+
+    net = SNN(8)
+    net.enable_hebbian = False
+    net.enable_istdp = False
+    net.enable_structural_plasticity = False
+    net.enable_homeostatic_ratio = False
+    raw = {
+        "version": 1,
+        "neurons": [{"id": 8, "type": "output", "threshold": 1.0}],
+        "edges": [{"src": 7, "tgt": 8, "weight": 1.2, "step": 1}],
+        "subnets": [{"name": "logic_bit", "neurons": [8], "rest_mode": None,
+                     "ahp_u": 0.0, "allow_out_to": [], "stp": "reset",
+                     "mode": "live"}],
+    }
+    res = sc.apply_subnet_config(net, raw)
+    assert res["errors"] == [], res["errors"]
+    assert net.neurons[8].neuron_type == NeuronType.OUTPUT
+    conn = net.out_edges[7][8]
+    assert conn.weight == 1.2 and conn.step == 1
+    # 子网归属：STDP 冻结（任一端点 subnet != ""）+ 发育器不改 step
+    assert net.neurons[8].subnet == "logic_bit"
+
+
+def test_readout_only_slot_never_wins(tmp_path, monkeypatch):
+    """读出槽即使分数更高也不当选（decision 仍是业务输出），但仍在竞争列表里。"""
+    from services.brain import snn_region as sr
+
+    r = _fresh_region(tmp_path, monkeypatch)
+    outs = [n.id for n in r.snn.neurons
+            if n.neuron_type == NeuronType.OUTPUT
+            and r._decision_for_output(n.id) is not None]
+    assert len(outs) >= 2
+    slot, real = outs[0], outs[1]
+    orig = r._decision_for_output
+    monkeypatch.setattr(r, "_decision_for_output",
+                        lambda nid: "logic_bit" if nid == slot else orig(nid))
+    monkeypatch.setattr(sr, "_LOGIC_BIT_SLOT_OUT_NID", slot)
+    now = int(r.snn.time)
+    r.snn.neurons[slot].last_fire_time = now
+    r.snn.neurons[real].last_fire_time = now
+    hid = next(n.id for n in r.snn.neurons
+               if n.neuron_type == NeuronType.EXCITATORY and 16 <= n.id < 40)
+    r.snn.neurons[hid].last_fire_time = now
+    r.snn.connect(hid, slot, weight=3.0, step=1)
+    res = r._decode_output({slot: True, real: True}, active=[slot, real, hid])
+    assert res is not None and res.decision != "logic_bit"
+    comp = res.memory_updates["snn_competition"]
+    assert any(c["decision"] == "logic_bit" for c in comp)
+    # 槽有独立竞争分（账本里可见），且比业务输出高 → 证明是「不当选」而非「分数低」
+    slot_score = res.memory_updates["logic_bit_readout"]["slot_score"]
+    real_score = next(c["score"] for c in comp if c["output_neuron"] == real)
+    assert slot_score > real_score
+
+
+def test_live_config_declares_logic_bit_slot():
+    """线上 data/snn_subnets.json + neuro_registry.json 的位槽声明一致性。
+
+    依赖本地 data（gitignored）：不存在则跳过。
+    """
+    import json
+    root = os.path.join(_HERE, "..", "..", "data")
+    cfg_p = os.path.join(root, "snn_subnets.json")
+    reg_p = os.path.join(root, "neuro_registry.json")
+    if not (os.path.exists(cfg_p) and os.path.exists(reg_p)):
+        pytest.skip("local data/ not present")
+    cfg = json.load(open(cfg_p, encoding="utf-8"))
+    reg = json.load(open(reg_p, encoding="utf-8"))
+    slot = reg["output_actions"].get("logic_bit")
+    assert slot == _LOGIC_BIT_SLOT_OUT_NID
+    n = [x for x in cfg["neurons"] if x["id"] == slot]
+    assert n and n[0]["type"] == "output" and n[0]["threshold"] == 1.0
+    e = [x for x in cfg["edges"] if x["src"] == _LOGIC_BIT_OUT_NID and x["tgt"] == slot]
+    assert e and e[0]["weight"] == 1.2 and e[0]["step"] == 1
+    sn = [s for s in cfg["subnets"] if s["name"] == "logic_bit"]
+    assert sn and sn[0]["neurons"] == [slot]
+
+
+def test_slot_fired_is_window_scoped():
+    """读出槽本窗放电（slot_fired）与位值（bit）分开记：槽分常驻，不能判位。"""
+    r = _light()
+    info = r._record_logic_bit_readout(active=[45275], window_fires={45275: 1, 45570: 1})
+    assert info["bit"] == 1 and info["slot_fired"] is True
+    assert info["slot_nid"] == _LOGIC_BIT_SLOT_OUT_NID
+    info2 = r._record_logic_bit_readout(active=[16], window_fires={16: 1})
+    assert info2["bit"] == 0 and info2["slot_fired"] is False
+    # 仅 active 命中槽（window_fires 缺）也算槽放电
+    info3 = r._record_logic_bit_readout(active=[45570], window_fires=None)
+    assert info3["slot_fired"] is True and info3["bit"] == 0

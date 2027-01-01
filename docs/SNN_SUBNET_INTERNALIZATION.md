@@ -1153,3 +1153,59 @@ confidence 跟着在 0.70/0.80/0.88 之间跳。接线前 B 轮实测已有同�
 `logic_bit_readout.bit`），且**不扰动决策**（12/12 一致；单边 0.5 分 vs 4×10³ 总量）。
 下一步若要它**真正影响**决策，得给位一个专属读出槽（动态 output slot，score 独立计）
 或让竞争分改成窗口口径——单条突触在 legacy 读出里永远到不了 0.15% 量级。
+
+### 8.12 位专属读出槽 `logic_bit`（output slot 45570，2027-01-01）
+
+§8.11 的结论是「单条突触 0.5 分淹没在 4×10³ 里，位影响不了决策」。这一步给位
+**一个自己的读出槽**（独立竞争分），让「这一位 = 1」在决策读出层可见。
+
+**配置**（`snn_subnets.json` + `neuro_registry.json`，槽 id 取当时网络尾）：
+
+| 项 | 值 | 说明 |
+| --- | --- | --- |
+| 神经元 | `{"id":45570,"type":"output","threshold":1.0}` | 配置 `neurons` 直接声明 OUTPUT |
+| 边 | `45275 → 45570  1.2 / step1` | O 放电 → 槽放电（阈值 1.0） |
+| 子网 | `logic_bit: neurons=[45570], rest_mode=null, mode=live` | 端点 `subnet!=""` → STDP 冻结；发育器 `_evolve_steps`/`_pick_inh_targets` 跳过 |
+| 注册表 | `output_actions["logic_bit"] = 45570` | `_decision_for_output(45570) → "logic_bit"` |
+
+apply 结果：`neurons_created=[45570]`、`edges_created=[[45275,45570]]`、
+`edges_existing=18`、`applied=[clock, readout, latch, logic_bit]`、`errors=[]`。
+
+**读出语义（三条，别混）**：
+
+| 字段（`memory_updates["logic_bit_readout"]`） | 含义 | 口径 |
+| --- | --- | --- |
+| `bit` / `fired` / `fires_in_window` | O(45275) 本窗放电 → 这一位 = 1 | **窗口**（`window_fires[O]>=1` 或 `O in active`） |
+| `slot_fired` | 专属槽(45570) 本窗放电 | 窗口 |
+| `slot_score` | 槽的竞争分（≈2.5 = 0.1 + 1.2×2） | legacy（曾放过电的源驱动），**常驻，不能判位** |
+
+**`_decode_output` 的「读出槽不当选」守卫**：`_READOUT_ONLY_DECISIONS = {"logic_bit"}`。
+
+- 槽进 `snn_competition`（可观测、独立计分），但**不进 argmax**、**不计入
+  `total_score`**（否则白摊薄 confidence）、`len(_pick)==1` 的 +0.1 也按可选项算；
+- 极端情况（整窗只有读出槽放电）退化原行为（返回 `logic_bit`，不返回 None）；
+- `_compute_prediction_error` 跳过读出槽（槽没有中继→槽的预测边，predicted 恒 0，
+  放进去只会摊薄 recall）。
+
+**线上实测（干净重启后）**：
+
+```
+3加5等于几   -> chat       conf=0.782 bit=1 slot_fired=True  slot_score=2.5 dO=1 dSlot=1
+3加4等于几   -> chat       conf=0.778 bit=0 slot_fired=False slot_score=2.5 dO=0 dSlot=0
+你好         -> chat       conf=0.800 bit=0 slot_fired=False slot_score=2.5 dO=0 dSlot=0
+10减2等于几  -> chat       conf=0.800 bit=1 slot_fired=True  slot_score=2.5 dO=1 dSlot=1
+报销         -> need_info  conf=0.700 bit=0 slot_fired=False slot_score=2.5 dO=0 dSlot=0
+competition: {'output_neuron': 45570, 'decision': 'logic_bit', 'score': 2.5}（常驻）
+```
+
+`bit`、`slot_fired`、`dSlot` 三者逐组一致：**只有 bit3=1 的两组槽放电**；decision
+与置信度不受扰动（chat 3984 分 vs 槽 2.5 分 = 0.06%）。
+
+**双保险**：就算将来槽分被学上去（槽边被冻结、理论上不会），`_READOUT_ONLY_DECISIONS`
+也挡在 argmax 之外——位读出是观测信号，不是业务决策。
+
+**单测**（`test_logic_bit_readout.py` 共 **13 条**，新增 5 条）：
+常量（45570 / `{"logic_bit"}`）、配置能创建 `type=output` 槽 + O→槽边 + 子网归属、
+**读出槽即使分数更高也不当选**（给槽连 3.0 强边，断言 decision 仍为业务输出且
+槽仍在竞争列表、`slot_score` > 业务输出分）、`slot_fired` 窗口口径、线上配置一致性
+（data 不存在则 skip）。合并回归（latch/bit_triggers/guard/logic_bit/clock）**63 passed**。
