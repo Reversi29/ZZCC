@@ -236,19 +236,45 @@ def test_allocate_with_owner_records_claims():
         id_alloc.clear_claims()
 
 
-# ── 5. audit：真实冲突 490-501 ───────────────────────────────
-
+# ── 5. audit：490-501 撞车形态（自造注册表，不依赖可变运行数据）─────
+#
+# 注：2026-12-26 实测真实注册表上确有 12 处撞车（concept_slots 的
+# 490-500 spatial_bin_* + 501 motion_low 与 etymology_channel.struct_nid
+# 的 490-501 完全重叠）。2027-01-01 注册表重写后 concept_slots 只剩 220 起
+# 的 24 个槽，真实冲突数归零 —— 断言若继续读 data/ 就会随运行数据漂移。
+# 这里改为复刻当年的键名/取值形态写进 tmp_path，锁住的是「检测逻辑」本身。
 
 REAL_CONFLICT_NIDS = set(range(490, 502))
 
 
-def test_audit_reports_real_490_501_conflicts():
-    """读真实注册表：490-501 共 12 个 nid 被 concept_slots 与 struct_nid 同时认领。"""
-    rep = id_alloc.audit(registry_path=REAL_DATA_DIR, used=set())
+def _write_490_501_registry(tmp_path):
+    """复刻历史真实撞车：concept_slots 490-500 spatial_bin_83..93 + 501 motion_low，
+    与 etymology_channel.struct_nid 490-501（rad:水 … sheng:余）逐位重叠。"""
+    concept = {f"spatial_bin_{83 + i}": 490 + i for i in range(11)}
+    concept["motion_low"] = 501
+    (tmp_path / "neuro_registry.json").write_text(json.dumps({
+        "concept_slots": concept,
+        "next_concept_slot": 502,
+    }, ensure_ascii=False), encoding="utf-8")
+    (tmp_path / "etymology_channel.json").write_text(json.dumps({
+        "struct_nid": {
+            "rad:水": 490, "sheng:工": 491, "sheng:可": 492, "sheng:胡": 493,
+            "sheng:每": 494, "rad:女": 495, "rad:子": 496, "sheng:亦": 497,
+            "rad:是": 498, "rad:了": 499, "rad:𨸏": 500, "sheng:余": 501,
+        },
+        "next_dynamic": 502,
+    }, ensure_ascii=False), encoding="utf-8")
+    return tmp_path
+
+
+def test_audit_reports_490_501_conflict_shape(tmp_path):
+    """490-501 共 12 个 nid 被 concept_slots 与 struct_nid 同时认领（形态锁定）。"""
+    rep = id_alloc.audit(registry_path=str(_write_490_501_registry(tmp_path)),
+                         used=set())
     conflicts = rep["conflicts"]
     nids = {c["nid"] for c in conflicts}
     assert REAL_CONFLICT_NIDS <= nids
-    assert len(conflicts) >= 12
+    assert len(conflicts) == 12
 
     hit = {c["nid"]: c["claims"] for c in conflicts if c["nid"] in REAL_CONFLICT_NIDS}
     for nid in REAL_CONFLICT_NIDS:
@@ -256,11 +282,21 @@ def test_audit_reports_real_490_501_conflicts():
         assert any("concept_slots" in k for k in claims)
         assert any("etymology_channel" in k and "struct_nid" in k for k in claims)
 
-    # 450 附近的具体对应关系抽查
+    # 具体对应关系抽查
     assert any("spatial_bin_83" in k for k in hit[490])
     assert any("rad:水" in k for k in hit[490])
     assert any("motion_low" in k for k in hit[501])
     assert any("sheng:余" in k for k in hit[501])
+
+
+def test_audit_real_registry_shape_is_well_formed():
+    """真实注册表只查结构不查数值：冲突列表里每条都必须是 ≥2 个来源。"""
+    rep = id_alloc.audit(registry_path=REAL_DATA_DIR, used=set())
+    assert rep["sources"]["registry_ids"] > 0
+    assert isinstance(rep["conflicts"], list)
+    for c in rep["conflicts"]:
+        assert len(c["claims"]) > 1
+        assert all(isinstance(k, str) and k for k in c["claims"])
 
 
 def test_audit_reports_declared_conflicts_and_usage_shape():
@@ -324,20 +360,41 @@ def test_audit_reports_math_perception_drift_via_claim(tmp_path):
 
 
 def test_zone_overflow_unclaimed_only(tmp_path):
-    """越界 = 占用落在任何声明区之外；被邻区/兜底大区覆盖的不算漂移。"""
-    # 1100-1109 在 ZONES 里没有任何区认领 → 归到上界最贴近的 phoneme.pause
+    """越界 = 占用落在任何声明区之外；被邻区/兜底大区覆盖的不算漂移。
+
+    注：旧版用 1100-1109 当「无人认领空档」（当时 phoneme.pause 上界 1100），
+    但 `concept.relay` 声明 [540, 1000000) 之后该段已被兜底覆盖 → 不再漂移。
+    现改选真正未被任何区覆盖的空档 200-207 / 209-219。
+    """
+    # 200-207：core.decision [0,200) 之后、readout.clock [208,209) 之前的空档
+    # → 归到上界最贴近的 core.decision
     rep = id_alloc.audit(registry_path=str(tmp_path),
-                         used=set(range(1100, 1110)))
+                         used=set(range(200, 208)))
     ov = rep["zone_overflow"]
     assert len(ov) == 1
-    assert ov[0]["zone"] == "phoneme.pause"
-    assert ov[0]["min_beyond"] == 1100 and ov[0]["max_beyond"] == 1109
-    assert ov[0]["used_beyond"] == 10
+    assert ov[0]["zone"] == "core.decision"
+    assert ov[0]["min_beyond"] == 200 and ov[0]["max_beyond"] == 207
+    assert ov[0]["used_beyond"] == 8
+
+    # 209-219 同时落在 core.decision(hi=200) 与 readout.clock(hi=209) 的漂移
+    # 窗口里 → 去重后只报一次，归属上界更贴近的 readout.clock
+    rep1 = id_alloc.audit(registry_path=str(tmp_path),
+                          used=set(range(209, 220)))
+    ov1 = rep1["zone_overflow"]
+    assert len(ov1) == 1
+    assert ov1[0]["zone"] == "readout.clock"
+    assert ov1[0]["min_beyond"] == 209 and ov1[0]["max_beyond"] == 219
+    assert ov1[0]["used_beyond"] == 11
+
+    # 1100-1109 落在 concept.relay 声明 [540,1000000) 内 → 被兜底覆盖不算漂移
+    rep2 = id_alloc.audit(registry_path=str(tmp_path),
+                          used=set(range(1100, 1110)))
+    assert rep2["zone_overflow"] == []
 
     # 7000-7099 属于 output.region 的声明范围，不算任何区的漂移
-    rep2 = id_alloc.audit(registry_path=str(tmp_path),
+    rep3 = id_alloc.audit(registry_path=str(tmp_path),
                           used=set(range(7000, 7100)))
-    assert rep2["zone_overflow"] == []
+    assert rep3["zone_overflow"] == []
 
 
 def test_audit_exhausted_zones(tmp_path):
@@ -509,8 +566,9 @@ def test_zone_usage_matches_audit():
     assert u == {"declared": 36, "used": 3, "free": 33, "pct": 8.33}
 
 
-def test_format_report_contains_key_sections():
-    rep = id_alloc.audit(registry_path=REAL_DATA_DIR, used=set())
+def test_format_report_contains_key_sections(tmp_path):
+    rep = id_alloc.audit(registry_path=str(_write_490_501_registry(tmp_path)),
+                         used=set())
     text = id_alloc.format_report(rep, top=5)
     assert "id_alloc audit" in text
     assert "registry conflicts: 12" in text

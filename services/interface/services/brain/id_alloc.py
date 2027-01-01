@@ -279,8 +279,10 @@ def claims_by_nid(registry_path: Optional[str] = None) -> Dict[int, List[str]]:
 def find_conflicts(registry_path: Optional[str] = None) -> List[Dict[str, object]]:
     """注册表层真实撞车：同一 nid 被多个注册表/表同时认领。
 
-    返回 `[{nid, claims}]`，按 nid 升序。实测真实注册表上有 12 处
-    （concept_slots 的 490-501 与 etymology_channel.struct_nid 重叠）。
+    返回 `[{nid, claims}]`，按 nid 升序。2026-12-26 实测真实注册表上有
+    12 处（concept_slots 的 490-501 与 etymology_channel.struct_nid 重叠）；
+    2027-01-01 注册表重写后 concept_slots 收敛到 220 起 24 个槽，真实冲突
+    归零 —— 检测逻辑本身由 test_id_alloc 的 490-501 形态用例锁定。
     """
     out: List[Dict[str, object]] = []
     for nid, keys in sorted(claims_by_nid(registry_path).items()):
@@ -703,9 +705,11 @@ def _zone_overflow(used: Set[int], window: int = _DRIFT_WINDOW
                    ) -> List[Dict[str, object]]:
     """真实占用落在「任何声明区之外」、但紧邻某个领地之后的 id（漂移检测）。
 
-    实测价值：`phoneme_channel.json` 里有 1100-1109 这 10 个 nid，而 ZONES
-    里 phoneme.* 的声明最远只到 1100（`phoneme.pause`），1100-1109 **没有
-    任何区认领** —— 别的模块来分配时会把它们当空闲，直接撞进音素槽。
+    实测价值：当年 `phoneme_channel.json` 里有 1100-1109 这 10 个 nid，而
+    phoneme.* 的声明最远只到 1100（`phoneme.pause`），这段**没有任何区认领**
+    —— 别的模块来分配时会把它们当空闲，直接撞进音素槽。后来 `concept.relay`
+    声明 [540, 1000000) 把这段兜住了（不再是漂移）；目前全 ZONES 未被覆盖的
+    空档只剩 200-207、209-219（core.decision 与 readout.clock 之间的缝）。
 
     判定规则：
       * `hi <= nid < hi + window`；

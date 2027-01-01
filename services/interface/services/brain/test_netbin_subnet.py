@@ -38,6 +38,19 @@ from services.brain import netbin, netstore  # noqa: E402
 
 CLASSES = [SNN, SNNVectorized]
 
+
+@pytest.fixture(autouse=True)
+def _ahp_env(monkeypatch):
+    """全局 AHP 是 env 驱动的（不落盘）：往返测试必须把 env 也固定住。
+
+    2027-01-01：此前 14 条往返断言依赖「跑测试的 shell 里恰好有
+    BRAIN_SNN_AHP_U=0.15」（与线上 .env 同值）——本机 env 未设时 from_dict
+    重建的网络全局 ahp=0，全部神经元 ahp_u 从 0.15 掉到 0.0，断言成对失败。
+    """
+    monkeypatch.setenv("BRAIN_SNN_AHP_U", "0.15")
+    monkeypatch.setenv("BRAIN_SNN_AHP_TAU", "15")
+    monkeypatch.setenv("BRAIN_SNN_AHP_MAX", "0.9")
+
 RING = (0, 1, 2)          # 时钟环 0→1→2→0（persist 子网）
 SEED = 3                  # INPUT → 0
 READOUT = 4               # EXC：0 → readout
