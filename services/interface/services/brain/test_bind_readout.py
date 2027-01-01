@@ -486,11 +486,15 @@ def test_live_config_declares_bind_readout():
 
 
 def test_live_config_drops_spurious_inh_edges():
-    """§8.20 上线事故回归：inh_0..3 被发育器重连出的 12 条越界边已声明删除。
+    """§8.20 上线事故回归：inh_0..3 被发育器重连出的越界边已声明删除。
 
     现场：4 个 0 位抑制神经元 fire_count==0 → 被当死抑制重连，pop 掉声明边后
-    随机接到活跃兴奋（weight=-0.3）。修复后配置 `edges_drop` 显式声明这 12 条
-    边（加载时删除 + connect 拒绝重建），并且 inh 的声明出边只允许连数字槽。
+    随机接到活跃兴奋（weight=-0.3）。共观察到两轮（旧代码每次重连目标随机）：
+      第 1 轮（20:26 存档）：46205/6/7/8 → 149/705/6792/613/158/7175/7173/6482
+      第 2 轮（20:36 存档）：46205/6/7 → 6182/6186/45147/253/252
+    修复：代码守卫（发育器不碰声明式子网）+ 存档离线清洗（阈值回 0.5、删 12 条边）
+    + 配置 `edges_drop` 声明全部 21 条边（加载时删除 + connect 拒绝重建）。
+    并且 inh 的声明出边只允许连数字槽 46195-46204。
     """
     import json
     cfg_p = os.path.join(_HERE, "..", "..", "data", "snn_subnets.json")
@@ -499,10 +503,15 @@ def test_live_config_drops_spurious_inh_edges():
     cfg = json.load(open(cfg_p, encoding="utf-8"))
     drop = {(int(e["src"]), int(e["tgt"])) for e in cfg.get("edges_drop", [])}
     spurious = {
+        # 第 1 轮
         (46205, 149), (46205, 6792), (46205, 705),
         (46206, 6792), (46206, 705), (46206, 613),
         (46207, 705), (46207, 613), (46207, 158),
         (46208, 7175), (46208, 7173), (46208, 6482),
+        # 第 2 轮
+        (46205, 6182), (46205, 6186), (46205, 45147),
+        (46206, 253), (46206, 6182), (46206, 45147),
+        (46207, 252), (46207, 253), (46207, 45147),
     }
     assert spurious <= drop, spurious - drop
     edges = {(int(e["src"]), int(e["tgt"])) for e in cfg["edges"]}
@@ -511,7 +520,7 @@ def test_live_config_drops_spurious_inh_edges():
         tgts = {t for (s, t) in edges if s == nid}
         assert tgts, "inh_%d 没有声明出边" % b
         assert tgts <= digit_slots, (b, tgts - digit_slots)
-    # 声明删除的越界边恰好就是这 12 条（没有误删别的）
+    # 声明删除的越界边恰好就是这两轮观察到的 21 条（没有误删别的）
     assert {p for p in drop if p[0] in sr._BIND_INH_NIDS.values()} == spurious
 
 
