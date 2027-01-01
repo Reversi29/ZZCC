@@ -328,6 +328,40 @@ def test_latch_enable_bit3_margin(cls, runtime, monkeypatch):
     assert _mem(net, H0) == pytest.approx(0.0, abs=1e-6)
 
 
+@pytest.mark.parametrize("cls,runtime", CASES)
+@pytest.mark.parametrize("s0,s1", [(0, 0), (1, 0), (0, 1), (1, 1)])
+def test_latch_truth_table(cls, runtime, s0, s1, monkeypatch):
+    """真值表全枚举（线上权重 0.3 / 0.6 / 0.8 / 1.2）：O = H0 ∨ H1，读后清零。
+
+    (S0,S1) ∈ {0,1}²：t=1 置位（可选）→ t=8 使能 → t=20 再使能（应无读出）。
+    线上实测 4/4 与这里一致（docs §8.14）。
+    """
+    monkeypatch.setenv("BRAIN_SNN_RUNTIME", runtime)
+    net = _build_latch_enable(cls, runtime, bit_w=0.3)
+    plan = {}
+    sets = []
+    if s0:
+        sets.append((S0, PULSE))
+    if s1:
+        sets.append((S1, PULSE))
+    if sets:
+        plan[1] = sets
+    plan[8] = [(RST, PULSE)]     # 使能：有位 → 读出；无位 → 只到 0.8 不放
+    plan[20] = [(RST, PULSE)]    # 读后清零：再使能不应再读出
+    fires = _run(net, plan, horizon=30)
+    h0 = [t for t, s in fires.items() if H0 in s]
+    h1 = [t for t, s in fires.items() if H1 in s]
+    out = [t for t, s in fires.items() if OUT in s]
+    assert len(h0) == (1 if s0 else 0), "H0 fires=%s" % h0
+    assert len(h1) == (1 if s1 else 0), "H1 fires=%s" % h1
+    assert len(out) == (1 if (s0 or s1) else 0), "OUT fires=%s" % out
+    if s0 or s1:
+        # 使能 t=8 → H 在 t=9 放 → O 在 t=10 放；t=20 那次使能不读出
+        assert out == [10], "OUT fires=%s" % out
+    assert _mem(net, H0) == pytest.approx(0.0, abs=1e-6)
+    assert _mem(net, H1) == pytest.approx(0.0, abs=1e-6)
+
+
 # ── 5. 配置 schema ──────────────────────────────────────────
 
 def test_subnet_config_clear_on_schema_and_apply():
