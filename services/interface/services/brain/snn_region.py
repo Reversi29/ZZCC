@@ -9089,6 +9089,18 @@ class SNNRegion:
                 "ring_gap_mode": int(self._stats.get("clock_readout_ring_gap_mode", 0) or 0),
                 "last": self._stats.get("clock_readout_last"),
             },
+            # 位读出消费者（记账型，2027-01-01；第七步每 bit 一条读出）：
+            # 每位 O_i 的窗口账本 + 读到的位拼回的值（value = bit3*8 + bit2*4）。
+            # 与 memory_updates["logic_bit_readout"] 同一份数据（last 是最近一窗）。
+            "logic_bit_readout": {
+                "windows": int(self._stats.get("logic_bit_readout_windows", 0) or 0),
+                "fired_windows": int(self._stats.get("logic_bit_readout_fired_windows", 0) or 0),
+                "bits": {str(_k): dict(_v or {}) for _k, _v in
+                         (self._stats.get("logic_bit_readout_bits") or {}).items()},
+                "values": {str(_k): int(_v or 0) for _k, _v in
+                           (self._stats.get("logic_bit_readout_values") or {}).items()},
+                "last": self._stats.get("logic_bit_readout_last"),
+            },
             # 子网声明式配置（2026-12-31）：文件路径 / 是否找到 / 已应用子网 / 错误
             "subnet_config": dict(getattr(self, "_subnet_config_info", {}) or {}),
             "health": self.health(),

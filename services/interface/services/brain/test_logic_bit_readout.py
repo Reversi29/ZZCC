@@ -223,6 +223,18 @@ def test_decode_output_per_bit_slot_scores(tmp_path, monkeypatch):
     assert br["bits"]["2"]["slot_score"] > 0
 
 
+def test_status_exposes_logic_bit_readout(tmp_path, monkeypatch):
+    """status()["logic_bit_readout"]：窗数 / 各位计数 / 值分布 / 最近一窗。"""
+    r = _fresh_region(tmp_path, monkeypatch)
+    r._record_logic_bit_readout(active=[45275], window_fires={45275: 1})
+    lb = r.status()["logic_bit_readout"]
+    assert lb["windows"] == 1
+    assert lb["bits"]["3"]["fired_windows"] == 1
+    assert lb["bits"]["2"]["fired_windows"] == 0
+    assert lb["values"] == {"8": 1}
+    assert lb["last"]["value"] == 8
+
+
 def test_live_config_declares_bit2_readout():
     """线上配置里 bit2 那条读出的声明一致性（snn_subnets.json + registry）。
 
