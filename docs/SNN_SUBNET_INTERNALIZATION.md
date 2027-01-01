@@ -938,3 +938,45 @@ O 一次都不放，**位不丢**。
 **线上 apply 结果**：`edges_created=[[45153,45274],[45274,45270],[45274,45271]]`、
 `edges_dropped=[[45210,45270],[45210,45271],[45270,44129]]`、`edges_existing=9`、`errors=[]`。
 **本次只加边/删边、未改任何已有边的权重**，所以不需要停容器改存档（`edges_drop` 幂等）。
+
+### 8.9 第二步：O 接通用逻辑读出（`logic_bit` 概念，2027-01-01）
+
+**目标**：O 是「一位真值」，不该只悬空——接一个通用逻辑概念，让「这一位是 1」
+能被系统消费（而不是只能被 activity_stream 观测到）。
+
+**踩到的坑：概念槽 240 不是空的**。`neuro_registry.json` 的 `next_concept_slot=240`
+看似空闲，但 `math_trainer.CONCEPT_NID` 硬编码占着 **239–243**（`math_add/math_mul/
+math_sqrt/math_div/math_sub`），244–249 也被其它概念槽占用。第一次把 `logic_bit`
+挂到 240，等于抢了 `math_mul` 的槽并多连了一条 `240→45444` 边——**已回退**
+（删边 + 删注册项 + 恢复 `next_concept_slot/next_concept_relay`）。
+
+**绕法：概念槽走网络尾**。`_ensure_concept_channel` 只要求 `nid < num_neurons`，
+所以手动把 `logic_bit` 的槽指到尾部空闲 id：
+
+| 项 | 值 | 说明 |
+| --- | --- | --- |
+| `concept_slots["logic_bit"]` | **45462** | 尾部空闲（`num_neurons` 当时 = 45462） |
+| 概念输入神经元 | 45462 (`input`, thr 0.5) | 启动期 `_ensure_concept_channel` 自动建 |
+| 概念中继 | 45463 (`exc`, thr 0.95) | `_alloc_concept_relay` 分配（floor=max(num_neurons,…)） |
+| `45462→45463` | 0.4 / step1 | `_CONCEPT_RELAY_IN_WEIGHT` |
+| `45463→17/18/20/21/26` | 0.25 / step1 | 中继→隐藏层（亚阈值调制） |
+| **`45275→45462`** | **1.2 / step1** | **O → 逻辑读出概念槽**（配置声明新增） |
+
+**为什么中继没放电是正常的**：`45462→45463` 只有 0.4，而中继阈值 0.95
+（`_CONCEPT_RELAY_THRESHOLD`）→ 单个概念不驱动中继，需多个概念叠加（亚阈值调制设计）。
+所以 `logic_bit` 单独激活**不影响决策**。
+
+**线上验证（3加5）**：
+
+```
+step1 arithmetic(45153)+math_add(45154)
+step2 R/E(45274)
+step4 O(45275)
+step5 logic_bit 槽(45462)      ← O 放电点亮了逻辑读出概念
+```
+
+「报销」一问仍只有 `45148 → S0`，O 不放、`logic_bit` 不亮 ✓（使能门控生效）。
+
+**配置 apply**：`edges_created=[[45275,45462]]`、`edges_existing=12`、`errors=[]`。
+**下一步（第三步）**：把 3+5 的结果编码成位值（`arithmetic` 求值 8 → bit3=1）→
+置位 H0 → 使能读出 O，验证「3+5=8 的第 3 位是 1」。
