@@ -261,6 +261,52 @@ def test_latch_reset_clears_stored_bit(cls, runtime, monkeypatch):
     assert 14 in f2 and OUT in f2[14]
 
 
+# ── 4b. latch：使能 E 门控读出 ───────────────────────────────
+
+def _build_latch_enable(cls, runtime="objects"):
+    """使能门版 latch：时钟只做节拍，读出必须由 RST（使能）沿驱动。"""
+    net = cls(N_LATCH)
+    _tune(net)
+    net.set_ahp(0.15, 15)
+    net.connect(C0, C1, weight=RING_W, step=RING_S1)
+    net.connect(C1, C0, weight=RING_W, step=RING_S2)
+    for h in (H0, H1):
+        net.neurons[h].decay = 1.0
+    net.connect(S0, H0, weight=0.6, step=1)
+    net.connect(S1, H1, weight=0.6, step=1)
+    # 使能沿：RST → 保持位（读出）；时钟不再直连保持位
+    net.connect(RST, H0, weight=0.8, step=1)
+    net.connect(RST, H1, weight=0.8, step=1)
+    net.connect(H0, OUT, weight=1.2, step=1)
+    net.connect(H1, OUT, weight=1.2, step=1)
+    net.set_subnet([C0, C1], "clock", rest_mode="persist", ahp_u=0.0,
+                   allow_out_to=[C1])
+    net.set_subnet([H0, H1], "latch", rest_mode="persist", ahp_u=0.0,
+                   allow_out_to=[OUT], clear_on=[RST])
+    net._sync_stp_params_to_edges()
+    if hasattr(net, "invalidate_cache"):
+        net.invalidate_cache(rebuild=True)
+    net.reset_stp()
+    return net
+
+
+@pytest.mark.parametrize("cls,runtime", CASES)
+def test_latch_enable_gates_readout(cls, runtime, monkeypatch):
+    """使能 E：无使能时保持位不放（O 不放、位不丢）；使能帧才读出一次。"""
+    monkeypatch.setenv("BRAIN_SNN_RUNTIME", runtime)
+    net = _build_latch_enable(cls, runtime)
+    # 置位（t=1）后一直不给使能：O 一次都不放，H0 仍保持 0.6
+    fires = _run(net, {1: [(S0, PULSE)]}, horizon=8)
+    assert all(OUT not in s for s in fires.values())
+    assert _mem(net, H0) == pytest.approx(0.6, rel=1e-4)
+    # 给使能（t=9 放）→ t=10 H0 被 0.6+0.8 顶过阈值 → t=11 O 放一次
+    _inject(net, RST, PULSE)
+    fires2 = _run(net, {}, horizon=12)
+    assert 11 in fires2 and OUT in fires2[11]
+    assert sum(1 for t, s in fires2.items() if OUT in s) == 1
+    assert _mem(net, H0) == pytest.approx(0.0, abs=1e-6)
+
+
 # ── 5. 配置 schema ──────────────────────────────────────────
 
 def test_subnet_config_clear_on_schema_and_apply():

@@ -1894,12 +1894,15 @@ class DevelopmentDriver:
         """种子：有信号来源的神经元（推理真放电过的优先，其次有放电有出边）。"""
         snn = self.snn
         used = self._chain_nodes()
+        _sub_ids = _declared_subnet_ids()   # 2027-01-01：声明式子网专属区不当种子
         cands: List[int] = []
         for nid in getattr(snn, "_actual_firing_exc", None) or ():
             if nid in used or nid >= snn.num_neurons or _is_expression_mode_zone(nid):
                 continue
             if nid < _CONCEPT_START and not (16 <= nid <= 27):
                 continue  # 核心区/发育区不当种子（核心冻结）
+            if nid in _sub_ids:
+                continue
             cands.append(nid)
         if not cands:
             reg = getattr(snn, "_registered_at", {}) or {}
@@ -1908,6 +1911,8 @@ class DevelopmentDriver:
                 if nid < _CONCEPT_START or nid in used or nid not in reg:
                     continue
                 if _is_expression_mode_zone(nid):
+                    continue
+                if nid in _sub_ids:
                     continue
                 if n.fire_count > 0 and snn.out_edges.get(nid):
                     cands.append(nid)
@@ -1949,6 +1954,9 @@ class DevelopmentDriver:
         """长一节：从空闲中继池取 1 个节点接在 head 后面（每轮 ≤1 节）。"""
         from services.brain.orphan_pool import activate_relay
         ch = self._chains[cid]
+        if ch["head"] in _declared_subnet_ids():
+            self._release_chain(cid, "head in declared subnet")
+            return 0
         k = len(ch["nodes"]) - 1
         if k >= ch["need_hops"]:
             self._finish_chain(cid)
