@@ -1312,3 +1312,103 @@ shadow 的 `_apply_subnet_config_on_load` 返回 `skipped="shadow"` 且 errors �
 
 **单测**：`test_snn_latch.py` 新增 `test_latch_truth_table`（`CASES` 3 路径 × 4 组 = 12 条），
 离线复现线上权重 0.3/0.6/0.8/1.2 的真值表与读后清零；全套 **34 passed**。
+
+---
+
+## §8.15 每 bit 一条读出（bit3 / bit2 各一条，2027-01-01）
+
+**动机**：§8.14 的结论 2 —— 单个 O 把两位压成 OR，只能回答「有没有位」，读不出
+「第 k 位是 0 还是 1」。算术路径 `3+5=8` 与 `3+4=7` 都只放一次 O，业务侧无法区分。
+本步把读出**按位拆开**：每位一个 `H_k → O_k → 概念槽 → 中继 → 专属读出槽`。
+
+### 8.15.1 位读出表 `_BIT_READOUTS`
+
+`services/brain/snn_region.py` 常量块新增（`_READOUT_ONLY_DECISIONS` 由表派生）：
+
+```python
+_BIT_READOUTS = {
+  3: {"set_nid": 45272, "hold_nid": 45270, "out_nid": 45275, "concept": "logic_bit",
+      "slot_nid": 45462, "relay_nid": 45463, "slot_out_nid": 45570},   # 既有
+  2: {"set_nid": 45273, "hold_nid": 45271, "out_nid": 45809, "concept": "logic_bit2",
+      "slot_nid": 45810, "relay_nid": 45811, "slot_out_nid": 45812},   # 新增
+}
+```
+
+| 位 | S（置位） | H（保持） | O（读出） | 概念槽 | 中继 | 专属读出槽（output） |
+| --- | --- | --- | --- | --- | --- | --- |
+| bit3 | 45272 | 45270 | 45275 | 45462 | 45463 | 45570 `logic_bit` |
+| bit2 | 45273 | 45271 | **45809** | **45810** | **45811** | **45812** `logic_bit2` |
+
+边权（与 bit3 同构）：S→H 0.3/0.6、R/E→H 0.8、H→O 1.2、O→概念槽 1.2、
+槽→中继 0.4、O→读出槽 1.2。使能帧无位时 H 只到 0.8 < 1.0，不过阈。
+
+**id 分配**：新 4 个节点取主网尾 `num_neurons=45809` 顺序分配（原计划的 45805–45808
+已被运行期动态增长占用，停服后确认尾部才改）。`id_zones` 新增 `latch.readout (45809,45813)`，
+加进 `_ALLOWED_OVERLAP` 与 `SUBNET_ZONES`（发育器排除）。
+
+### 8.15.2 逐位置位与按位账本
+
+- `_bit_triggers(signal)` 改为逐位：对 `_BIT_READOUTS` 每一项，`(val >> idx) & 1` 为 1
+  就注入 `set_nid` 强度 10.0；两位可同帧注入（`6+6` → 两位都置）。
+- `_record_logic_bit_readout(active, window_fires)` 按位记录：
+  `bits[str(i)] = {nid, fired, bit, fires_in_window, slot_nid, slot_fired, slot_fires_in_window}`，
+  `value |= (1 << i)`；顶层保留 bit3 旧字段（nid/fired/bit/fires_in_window/slot_nid/slot_fired）
+  以兼容既有消费方，新增 `bits`、`value`。
+- `_stats` 新增 `logic_bit_readout_bits`（各位 fired_windows）与
+  `logic_bit_readout_values`（值分布 `{"8": n, "4": m, ...}`）。
+- `status().logic_bit_readout` 暴露：`windows / fired_windows / bits / values / last / last_nonzero`。
+- `_decode_output` 给每位读出槽各补 `slot_score`（此前只有 bit3 一个）。
+
+### 8.15.3 三个线上坑（都已修，均有回归）
+
+1. **旧边 `45271→45275`（H1→O0）残留**：新增 O1 时 H1 仍直连 O0，导致 `S0=0,S1=1`
+   时 O0 也被驱动，读出值错。配置 `edges_drop` 加 `{src:45271,tgt:45275}` 并落地
+   （`edges_dropped: [[45271,45275]]`）。
+2. **一次 `/ask` 开两窗**：使能窗 + 收尾空窗 → `last` 恒落在空窗上（value=0）。
+   新增 `logic_bit_readout_last_nonzero`（带 window 号判新旧），探针据此判读。
+3. **配置 schema 错误 → 步长冻结失效**：`_declared_edge_pairs()` 原先走
+   `load_subnet_config` 做完整校验；同一条边同时出现在 `edges` 与 `edges_drop` 时
+   它抛 ValueError → 冻结集变空集 → 发育器把 3 条中继边（45153/45154/45462→45463）
+   从 step 1 改回 5 → 下次 apply 校验报「已存在且 step=5 与声明的 1 不一致」，
+   `applied=[]` 整批不落地。修法：`_declared_edge_pairs()` 改为**直接读原始 JSON**
+   （不做 schema 校验），配置非法只影响「应用」不影响「冻结」；并把线上 3 条边
+   离线改回 step 1（备份 `snn_network.json.bak_stepfix_*`，bin 用
+   `netbin convert` 重建）。
+
+另有两处配套修复：
+
+- **`apply_subnet_config` 越权检查误报**：同一份配置给已有 persist 子网（latch）
+  新增读出边 + 同时更新白名单时，先应用的 clock 按 latch **旧**白名单扫到 latch
+  新边 → 误报「persist 子网有越权出边」。修法：把本批要更新的 persist 白名单
+  先并集进 `snn.subnet_out_allow` 当校验通行证。
+- **shadow 不扩容**：shadow `num_neurons=45570`，若启动期概念补齐按注册表去建
+  `logic_bit2`(45810/45811) 会把中间 200+ 个默认神经元垫进来。新增
+  `_CONCEPT_BOOTSTRAP_NO_GROW`（只挂 `ShadowSNNRegion`）+ `_concept_bootstrap_skipped()`。
+
+### 8.15.4 线上验证（`/tmp/probe_bitpair.py`）
+
+真值表（注入 S0/S1 后问「3加4等于几」使能读出）：
+
+| S0 | S1 | 期望 value | 实读 value | fired | H 复位 |
+| --- | --- | --- | --- | --- | --- |
+| 0 | 0 | 0 | **0** | 仅 R/E | [0,0] |
+| 1 | 0 | 8 | **8** | H0 S0 O0 slot0 out0 | [0,0] |
+| 0 | 1 | 4 | **4** | H1 S1 O1 slot1 out1 | [0,0] |
+| 1 | 1 | 12 | **12** | H0 H1 S0 S1 O0 O1 slot0 slot1 out0 out1 | [0,0] |
+
+算术端到端：`3+5→8` ✓、`3+4→4` ✓、`6+6→12` ✓、`1+0→0` ✓（`bits` 各自独立、`slot_fired` 按位）。
+W2 复读清零（仅 R/E 使能，不再读出）。启动：`applied=[clock,readout,latch,logic_bit,logic_bit2]`、
+`errors=[]`、`edges_dropped=[[45271,45275]]`、`neurons_created=[]`。
+
+**单测**（合并 5 文件 **91 passed**）：
+- `test_logic_bit_readout.py`（20）：表结构、逐位账本读值（8/4/12/0 与 values 分布）、
+  按位 slot 独立、`_decode_output` 每位 slot_score、`status()` 暴露、`last_nonzero`、
+  线上配置声明 bit2 读出。
+- `test_bit_triggers.py`（7）：3+5→S0、10+0→S0、3+4→S1、6+6→两位、1+0/非算术→空。
+- `test_snn_latch.py`（39）：新增 `test_latch_per_bit_readout`（3 路径 × 4 组）与
+  `test_apply_updates_persist_whitelist_with_new_readout_edge`。
+- `test_shadow_subnet_config_skip.py`（7）：新增 shadow 跳过主网专属概念 3 条。
+- `test_development_subnet_guard.py`（10）：新增「配置 schema 错误仍冻结声明边」「坏 JSON 返回空集」。
+
+**未做**：位值尚未影响决策（只进账本 / status）；`test_netbin_subnet.py` 14 条 ahp_u
+失败与 `test_id_alloc` 3 条为既有问题，未处理。
