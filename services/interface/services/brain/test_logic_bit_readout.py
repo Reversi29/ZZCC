@@ -370,3 +370,40 @@ def test_slot_fired_is_window_scoped():
     # 仅 active 命中槽（window_fires 缺）也算槽放电
     info3 = r._record_logic_bit_readout(active=[45570], window_fires=None)
     assert info3["slot_fired"] is True and info3["bit"] == 0
+
+
+# ── 竞争分窗口口径开关（BRAIN_COMPETE_WINDOW，默认关）────────────────
+
+def test_compete_window_flag_filters_historical_sources(tmp_path, monkeypatch):
+    """BRAIN_COMPETE_WINDOW=1：历史放电源不计竞争分；默认关保持原口径（零回归）。"""
+    r = _fresh_region(tmp_path, monkeypatch)
+    out_nid = next(n.id for n in r.snn.neurons
+                   if n.neuron_type == NeuronType.OUTPUT
+                   and r._decision_for_output(n.id) is not None)
+    r.snn.time = 100          # 让「历史」= 0（>=0 但远在 10 步窗外）
+    now = int(r.snn.time)
+    hids = [n.id for n in r.snn.neurons
+            if n.neuron_type == NeuronType.EXCITATORY and 16 <= n.id < 40][:2]
+    old_src, new_src = hids[0], hids[1]
+    r.snn.connect(old_src, out_nid, weight=1.0, step=1)
+    r.snn.connect(new_src, out_nid, weight=1.0, step=1)
+    r.snn.neurons[old_src].last_fire_time = now - 50    # 历史（窗外）
+    r.snn.neurons[new_src].last_fire_time = now         # 本窗
+    r.snn.neurons[out_nid].last_fire_time = now
+
+    monkeypatch.delenv("BRAIN_COMPETE_WINDOW", raising=False)
+    res_legacy = r._decode_output({out_nid: True}, active=[out_nid, new_src],
+                                  window_fires={new_src: 1, out_nid: 1})
+    monkeypatch.setenv("BRAIN_COMPETE_WINDOW", "1")
+    res_win = r._decode_output({out_nid: True}, active=[out_nid, new_src],
+                               window_fires={new_src: 1, out_nid: 1})
+
+    def _score(res):
+        return next(c["score"] for c in res.memory_updates["snn_competition"]
+                    if c["output_neuron"] == out_nid)
+
+    s_legacy, s_win = _score(res_legacy), _score(res_win)
+    # old_src 的 1.0×2.0=2.0 在窗口口径下被剔除
+    assert abs((s_legacy - s_win) - 2.0) < 1e-6, (s_legacy, s_win)
+    # 开关不改变 decision（只改分数口径）
+    assert res_legacy.decision == res_win.decision

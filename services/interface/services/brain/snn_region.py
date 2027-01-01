@@ -543,6 +543,25 @@ _DECODE_INH_SIGN: bool = os.environ.get("BRAIN_DECODE_INH_SIGN", "0") == "1"
 _DECODE_INH_SIGN_MODE: str = os.environ.get(
     "BRAIN_DECODE_INH_SIGN_MODE", "neg").strip().lower()
 
+
+def _compete_window() -> bool:
+    """竞争分口径开关（2027-01-01，默认关）：只算**本窗**驱动源。
+
+    原口径（legacy）：`hidden_source_ids` = 所有 `last_fire_time >= 0` 的
+    非输入/非输出神经元——即「曾经放过电的都算」，跨帧历史累积不清。
+    生产实测 chat 竞争分 4×10³ 量级（几百个历史源 × w×2.0），位读出槽
+    2.5 分占 0.06%，「这一位=1」在竞争分里没有量级（§8.11 结论）。
+    窗口口径：只保留**本窗**（`snn.time - last_fire_time <= 10`，与
+    `active` 同一定义）放过电的源，分数量级掉到「几十」，位读出槽的
+    2.5 才可能与业务输出同台比较。
+
+    每次重读环境变量（便于测试 monkeypatch / 热切换）。
+    """
+    return os.environ.get("BRAIN_COMPETE_WINDOW", "0").strip() == "1"
+
+
+_COMPETE_WINDOW_STEPS = 10   # 与 active 的 10 步窗口同口径
+
 # ── 读出模式（F1/F6）：把六槽 10 步的膜电位轨迹读成决策分 ──────────
 # 生产原读出用 `membrane[-1]`（末帧）+ argmax。输出层放电后膜电位清零，
 # 末帧读到的恰是「刚放电完的 0」——决策最确定的时刻信号被抹掉。
@@ -5126,6 +5145,20 @@ class SNNRegion:
             if n.last_fire_time >= 0
             and n.neuron_type not in (NeuronType.INPUT, NeuronType.OUTPUT)
         )
+        # 窗口口径开关（BRAIN_COMPETE_WINDOW=1，默认关，零回归）：
+        # 只保留本窗（≤10 步）放过电的驱动源——历史累积源不再给竞争分加分，
+        # 位读出槽（2.5 分）才有量级与业务输出同台（§8.11 / §8.15）。
+        if _compete_window():
+            try:
+                _now = int(getattr(self.snn, "time", 0) or 0)
+                hidden_source_ids = {
+                    nid for nid in hidden_source_ids
+                    if nid < len(self.snn.neurons)
+                    and 0 <= (_now - self.snn.neurons[nid].last_fire_time)
+                    <= _COMPETE_WINDOW_STEPS
+                }
+            except Exception:
+                pass
         # 概念中继驱动加成：概念是语义记忆的直接激活（类似前额叶语义控制），
         # 应比感觉通路（档位槽隐藏层）更有决策话语权。
         # 若概念中继（`_concept_relay_ids` 集合成员）明确驱动某输出，不应被

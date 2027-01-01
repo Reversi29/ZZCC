@@ -1096,6 +1096,45 @@ async def _llm_teacher_task(signal, memory_context, snn_dec, llm_dec=None):
         _log.warning("chat llm_teach failed: %s", _exc)
 
 
+def _snn_bit_readout(memory_updates) -> Optional[dict]:
+    """从 memory_updates 取 SNN 位读出账本（2027-01-01，§8.15）。
+
+    两种形态兼容（与 math_concepts 同一读法）：
+      v2 正常路径 → memory_updates["snn"]["logic_bit_readout"]
+      v1 回退路径 → memory_updates["logic_bit_readout"]（扁平）
+    返回 {"value": int, "bits": {"3": 0|1, "2": 0|1}, "window": n}；取不到 → None。
+    """
+    try:
+        mu = memory_updates or {}
+        _snn = mu.get("snn")
+        rd = (_snn.get("logic_bit_readout") if isinstance(_snn, dict) else None) \
+            or mu.get("logic_bit_readout")
+        if not isinstance(rd, dict):
+            return None
+        val = int(rd.get("value") or 0)
+        bits = {str(k): int((v or {}).get("bit") or 0)
+                for k, v in (rd.get("bits") or {}).items() if isinstance(v, dict)}
+        return {"value": val, "bits": bits,
+                "window": rd.get("window")}
+    except Exception:
+        return None
+
+
+def _snn_bits_match(bits_value, result_text) -> Optional[bool]:
+    """SNN 位读出（bit3/bit2）与规则层算术结果的一致性。
+
+    两位读出 value = (n >> 3 & 1)*8 + (n >> 2 & 1)*4 = n & 0b1100。
+    结果非整数 / 负数 → None（不比较）。
+    """
+    try:
+        n = int(str(result_text).strip())
+    except Exception:
+        return None
+    if n < 0:
+        return None
+    return int(bits_value) == (n & 0b1100)
+
+
 @router.post("/snn/reply", response_model=SnnReplyResponse)
 async def snn_reply(
     req: SnnReplyRequest,
@@ -1209,9 +1248,16 @@ async def snn_reply(
     # 用户 2026-12-01: "不要回这些格式化字符，要 snn 真实输出内容编码后的东西"。
     # 把 SNN 认知的真实数据(主导概念/概念向量/感受/模态/决策)编码为 JSON，
     # 前端识别 JSON 渲染为结构化卡片。不做 [SNN 认知] 前缀的人读包装。
+    # SNN 位读出（2027-01-01，§8.15）：SNN 自己算出的位值（bit3*8 + bit2*4）。
+    # 业务侧首次消费：① 算术分支做交叉校验；② 回复体 / 响应里带上位值。
+    _bit_rd = None
+    _bit_val = None
+    _bit_match = None
     if cognition is not None:
         decision = cognition.decision
         conf = cognition.confidence
+        _bit_rd = _snn_bit_readout(getattr(cognition, "memory_updates", None))
+        _bit_val = _bit_rd["value"] if _bit_rd is not None else None
         # 用户 2026-12-01：SNN 学会「意图→语块→字符」，回复要是正常交流文本。
         # 优先从 cognition.actions 取 chat_reply 的 reason（语块真实文本），
         # 这是 SNN 自己学会的回复，不再用 JSON 结构化字符。
@@ -1262,6 +1308,16 @@ async def snn_reply(
             _arith_reply = None
         if _arith_reply is not None:
             reply_text = f"结果是 {_arith_reply}"
+            # SNN 位读出交叉校验：规则层结果低两位（bit3/bit2）应与 SNN 读出 value 一致。
+            # 不一致只告警不改回复（规则引擎是确定性权威，SNN 是脉冲网近似）；
+            # 一致性结果进响应体，供上层/前端观测「SNN 自己算的位」。
+            _bit_match = (_snn_bits_match(_bit_val, _arith_reply)
+                          if _bit_val is not None else None)
+            if _bit_match is False:
+                _log.warning(
+                    "chat arithmetic: snn_bits=%s 与结果 %s 不一致（低两位 %s）",
+                    _bit_val, _arith_reply, int(_arith_reply) & 0b1100
+                    if str(_arith_reply).strip().lstrip("-").isdigit() else "?")
         # 优先从 cognition.actions 取 chat_reply 的 reason（语块真实文本），
         # 这是 SNN 自己学会的回复，不再用 JSON 结构化字符。
         elif lexeme_text:
@@ -1318,6 +1374,8 @@ async def snn_reply(
                 "decision": decision or "chat",
                 "confidence": round(conf, 3),
                 "signal_id": cognition.signal_id,
+                # SNN 位读出（2027-01-01，§8.15）：SNN 自己算出的位值
+                "snn_bits": _bit_rd,
             }
             # 算术结果：SNN 识别到算术意图且计算成功，用计算结果作回复
             if _math_solved is not None and any(
@@ -1382,5 +1440,8 @@ async def snn_reply(
         "decision": decision,
         "confidence": conf,
         "signal_id": cognition.signal_id if cognition else None,
+        # SNN 位读出（§8.15）：value/bits 进响应体；bits_match 仅算术题有值
+        "snn_bits": _bit_rd,
+        "bits_match": _bit_match,
         "timestamp": int(time.time() * 1000),
     }}
