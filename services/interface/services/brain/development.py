@@ -624,6 +624,13 @@ class DevelopmentDriver:
                 continue
             if x.id < 40:
                 continue  # 核心区抑制已由 _ensure_inhibitory_connected 处理
+            # 2027-01-01（§8.20 整合结构）：声明式子网的抑制神经元拓扑是手写的
+            # （bind_readout 的 inh_0..3 只接收对应 HOLD 位 + 抑制数字槽），
+            # 发育器不得把它当「休眠抑制」自动接入/接出——混入无关兴奋输入会
+            # 让 0 位抑制误触发、把数字槽压灭。与 _pick_inh_targets 的
+            # 「声明式子网专属区不当靶点」同一原则：声明式结构发育器不碰。
+            if getattr(x, "subnet", "") or x.id in _declared_subnet_ids():
+                continue
             # 方案 A：零放电死抑制（fire_count==0）即使有入边也重连
             is_dead = getattr(x, "fire_count", 0) == 0
             if self.snn.in_edges.get(x.id) and not is_dead:

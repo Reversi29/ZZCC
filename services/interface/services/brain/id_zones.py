@@ -111,6 +111,16 @@ ZONES: Dict[str, Tuple[int, int, str]] = {
     # 45809 O1（位读出）、45810 logic_bit2 概念槽、45811 logic_bit2 中继、
     # 45812 logic_bit2 读出槽（output）。声明在 data/snn_subnets.json。
     "latch.readout":     (45809, 45813, "位读出对：bit2 的 O1/概念槽/中继/读出槽（45809-45812）"),
+    # ── 整合结构（2027-01-01 Phase 1+2：bind.result 真 AND 门 + 数字字槽）──
+    # 取当时主网尾 num_neurons=46183 顺序分配 31 个节点（声明在
+    # data/snn_subnets.json）：
+    #   bit1 读出链 46183-46188（S/H/O/槽/中继/读出槽）
+    #   bit0 读出链 46189-46194
+    #   数字字槽 lexeme:零…九 46195-46204（output）
+    #   0 位抑制神经元 inh_0..3 46205-46208（type=inh）
+    #   bit_valid 46209 / bind_l 46210 / lexeme:结果是 46211 /
+    #   bind_g 46212 / bind:result 46213
+    "bind.readout":      (46183, 46214, "整合结构：bit1/bit0 读出 + 数字字槽 + 抑制 + 绑定门（46183-46213）"),
 }
 
 # 冲突白名单：某些「重叠」是设计上有意的。键是 frozenset(zone_a, zone_b)。
@@ -134,6 +144,10 @@ _ALLOWED_OVERLAP: frozenset = frozenset({
     # num_neurons 抬到 45813，中继/输出槽从 45813 起长。
     frozenset(("latch.readout", "concept.relay")),
     frozenset(("latch.readout", "output.region")),
+    # bind.readout 同理：整合结构 46183-46213 是尾部固定静态块，建出即把
+    # num_neurons 抬到 46214，中继/输出槽从 46214 起长。
+    frozenset(("bind.readout", "concept.relay")),
+    frozenset(("bind.readout", "output.region")),
 })
 
 #: 声明式子网专属区（2027-01-01）。**发育器的随机探索 / 增殖 / 抑制补齐
@@ -141,7 +155,8 @@ _ALLOWED_OVERLAP: frozenset = frozenset({
 #: 被随机边改写会破坏时序（实测：latch 的复位节点 45274 被探索连到 9932；
 #: 时钟环的边被步长演化改过 6→3）。新增声明式子网时要把它的 zone 名
 #: 加进来，否则发育器会把它的节点当普通概念神经元对待。
-SUBNET_ZONES: Tuple[str, ...] = ("clock.subnet", "latch.subnet", "latch.readout")
+SUBNET_ZONES: Tuple[str, ...] = (
+    "clock.subnet", "latch.subnet", "latch.readout", "bind.readout")
 
 
 def subnet_zone_ids() -> frozenset:

@@ -166,3 +166,32 @@ def test_declared_edge_pairs_bad_json_returns_empty(monkeypatch, tmp_path):
     assert dev_mod._declared_edge_pairs() == frozenset()
     monkeypatch.setenv("BRAIN_SNN_SUBNET_CONFIG", str(tmp_path / "nope.json"))
     assert dev_mod._declared_edge_pairs() == frozenset()
+
+
+def test_repair_dormant_inhibitory_skips_declared_subnet_inh(monkeypatch):
+    """声明式子网的抑制神经元（bind_readout 的 inh_0..3）不被当休眠抑制重连（2027-01-01 §8.20）。
+
+    整合结构的 inh_b 只接收「该位=1 的 HOLD」+ 抑制数字槽（手写拓扑）；发育器
+    若把它当休眠抑制自动接入无关兴奋输入，会让 0 位抑制误触发把数字槽压灭。
+    """
+    net = _make_net(400)
+    net.neurons[300] = Neuron(id=300, neuron_type=NeuronType.INHIBITORY,
+                              threshold=0.5, subnet="bind_readout")
+    net.neurons[301] = Neuron(id=301, neuron_type=NeuronType.INHIBITORY,
+                              threshold=0.5)
+    monkeypatch.setattr(dev_mod, "_declared_subnet_ids", lambda: frozenset())
+    d = DevelopmentDriver(net)
+    d._repair_dormant_inhibitory()
+    assert not net.in_edges.get(300), "声明式子网抑制神经元不得被发育器接入"
+    assert net.in_edges.get(301), "对照组：普通休眠抑制仍应被修复"
+
+
+def test_repair_dormant_inhibitory_skips_zone_ids_without_subnet_tag(monkeypatch):
+    """即使神经元没打 subnet 标签，落在声明的专属区里也跳过（双保险）。"""
+    net = _make_net(400)
+    net.neurons[300] = Neuron(id=300, neuron_type=NeuronType.INHIBITORY,
+                              threshold=0.5)
+    monkeypatch.setattr(dev_mod, "_declared_subnet_ids", lambda: frozenset({300}))
+    d = DevelopmentDriver(net)
+    d._repair_dormant_inhibitory()
+    assert not net.in_edges.get(300)

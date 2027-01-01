@@ -648,6 +648,13 @@ _LOGIC_BIT_SLOT_OUT_NID = 45570
 #
 # bit2 那条的 id 取当时主网尾（num_neurons=45809）顺序分配，声明在
 # data/snn_subnets.json（neurons/edges/subnets），见 id_zones latch.readout。
+# 2027-01-01 Phase 2：读出扩到 4 位（0-15）。bit1/bit0 两条链镜像 bit2 的结构，
+# id 取当时主网尾 num_neurons=46183 顺序分配（声明在 data/snn_subnets.json，
+# 见 id_zones 的 bind.readout 区）：
+#   bit1: S 46183 → H 46184 → O 46185 → 槽 46186 → 中继 46187
+#                              → 读出槽 46188（output 动作 logic_bit1）
+#   bit0: S 46189 → H 46190 → O 46191 → 槽 46192 → 中继 46193
+#                              → 读出槽 46194（output 动作 logic_bit0）
 _BIT_READOUTS: Dict[int, Dict[str, object]] = {
     3: {"set_nid": _BIT_SET_NEURON, "hold_nid": 45270,
         "out_nid": _LOGIC_BIT_OUT_NID, "concept": "logic_bit",
@@ -656,11 +663,82 @@ _BIT_READOUTS: Dict[int, Dict[str, object]] = {
     2: {"set_nid": 45273, "hold_nid": 45271, "out_nid": 45809,
         "concept": "logic_bit2", "slot_nid": 45810, "relay_nid": 45811,
         "slot_out_nid": 45812},
+    1: {"set_nid": 46183, "hold_nid": 46184, "out_nid": 46185,
+        "concept": "logic_bit1", "slot_nid": 46186, "relay_nid": 46187,
+        "slot_out_nid": 46188},
+    0: {"set_nid": 46189, "hold_nid": 46190, "out_nid": 46191,
+        "concept": "logic_bit0", "slot_nid": 46192, "relay_nid": 46193,
+        "slot_out_nid": 46194},
 }
 # 读出槽动作名：参与竞争分、不进 argmax（位读出是观测信号，不是业务决策；
 # 否则稀疏帧里「只有位槽放电」时 decision 会变成 logic_bit/logic_bit2，污染 /ask）。
 _READOUT_ONLY_DECISIONS = frozenset(
     str(_c["concept"]) for _c in _BIT_READOUTS.values())
+
+# ── 整合结构（2027-01-01 Phase 1+2：bind.result 真 AND 门 + 数字字槽）────────
+# 逻辑脑区（位读出）与语言脑区（语块）在网内汇合：
+#
+#   L（bind_l 46210）: 逻辑侧「有结论」= bit_valid 46209(1.2) ∨ 4 位槽_out(0.5)
+#                      ∨ 10 数字槽(0.5) ∨ 数学概念中继 45154/45461/45510(0.5)
+#                      —— 中继/槽单路亚阈（<1.0），必须有真读出才放电
+#   R（lexeme:结果是 46211）: 语言侧「要说结果」= 算术中继 45153/45154/45461/45510
+#                      （1.2，任一算术帧即亮）
+#   G（bind_g 46212）: 真 AND 门 —— L(0.6) + R(0.6)，threshold 1.0、decay 1.0：
+#                      只亮一路 0.6 不过阈，两路同时到 1.2 才放电
+#   bind:result 46213: G 的读出槽（output 动作 bind:result）
+#
+# 数字字槽（网内译码，不查表）：lexeme:零…九（46195-46204，output）。
+#   每一位 hold（bit=1 的那一位才放）→ 数字槽 2.5（step=2）→ 数字槽
+#   threshold = 2.5 × (popcount - 0.6)（零：0.5，靠 bit_valid 1.0 驱动）：
+#     只亮齐「该位=1」的全部位才过阈，缺任一位不过阈（2 位→5.0≥3.5，
+#     缺一位→2.5<3.5；7 三位→7.5≥6.0，缺一位→5.0<6.0）；
+#   「该位=0」的位 → 该位的抑制神经元 inh_b（46205-46208，type=inh）→
+#     数字槽 10.0（step=1），与兴奋同拍到达（hold→inh step1，inh→槽 step1；
+#     hold→槽 step2），eff = mem - inh < 0 → 不放电。
+#   零（46195）没有「该位=1」的位 → 靠 bit_valid（0≤值≤15 才触发）1.0 驱动：
+#   值 0 时「无位亮」也能说出「零」；值 >15 / 负数 bit_valid 不触发 → 全链静默。
+_BIND_VALID_NID = 46209
+_BIND_L_NID = 46210
+_BIND_R_SLOT_NID = 46211          # output 槽，动作名 lexeme:结果是
+_BIND_GATE_NID = 46212
+_BIND_RESULT_SLOT_NID = 46213     # output 槽，动作名 bind:result
+_BIND_INH_NIDS: Dict[int, int] = {0: 46205, 1: 46206, 2: 46207, 3: 46208}
+_BIND_HOLD_NIDS: Dict[int, int] = {0: 46190, 1: 46184, 2: 45271, 3: 45270}
+_DIGIT_CHARS = "零一二三四五六七八九"
+_DIGIT_SLOTS: Dict[int, str] = {46195 + i: c for i, c in enumerate(_DIGIT_CHARS)}
+_DIGIT_TEXT_PREFIX = "结果是"
+_BIND_DECISION_PREFIX = "bind:"
+_BIND_DECISION_NAME = "bind:result"
+_BIND_DECISIONS = frozenset({_BIND_DECISION_NAME})
+# 内部语块槽：只作整合结构的中间词（「结果是」/数字字），**不单独当回复**——
+# 不进语块竞争（_fired_lexeme_scores 跳过）、不当选 argmax。
+_INTERNAL_LEXEMES = frozenset(
+    {"lexeme:结果是"} | {f"lexeme:{c}" for c in _DIGIT_CHARS})
+# 结构化动作名（位读出槽 + bind + 内部语块槽）：参与竞争分但不进 argmax。
+_STRUCTURAL_DECISIONS = (
+    _READOUT_ONLY_DECISIONS | _BIND_DECISIONS | _INTERNAL_LEXEMES)
+# 声明式静态输出槽（动作名 → nid）：由 data/snn_subnets.json 声明创建，
+# 不走动态槽分配（_ensure_dynamic_output_slot），但必须登记进 output_registry
+# 才能被 _decision_for_output / status 识别。
+_STATIC_OUTPUT_SLOTS: Dict[str, int] = {
+    **{f"lexeme:{c}": nid for nid, c in _DIGIT_SLOTS.items()},
+    "lexeme:结果是": _BIND_R_SLOT_NID,
+    _BIND_DECISION_NAME: _BIND_RESULT_SLOT_NID,
+}
+
+
+def _bind_result_enabled() -> bool:
+    """整合输出开关（BRAIN_BIND_RESULT，默认 off）。
+
+    off：整块静态拓扑照常运行（G/数字槽会放电、账本照记），但 decision 不改、
+    不产出整合整句 → 零回归（既有算术分支回复不变）。
+    on ：G 亮 ∧ 数字槽亮 → decision = bind:result，表达层产出整句
+         「结果是 八」（由网内「结果是」槽 + 数字槽拼出，不再走外部
+         f"结果是 {arith}" 格式化）。
+    每次重读环境变量（便于测试 monkeypatch / 热切换）。
+    """
+    return os.environ.get("BRAIN_BIND_RESULT", "0").strip().lower() in (
+        "1", "true", "yes", "on")
 
 # ── 位值进决策（语义开关，2027-01-01，默认 off，零回归）──────────────
 # 此前位读出只记账（slot_score 2.4~6.0，业务输出 chat 2162~4×10³），
@@ -700,12 +778,12 @@ def _bit_decision_margin() -> float:
 
 
 def _is_bit_decision(decision) -> bool:
-    """位值决策名：读出槽当选（logic_bit / logic_bit2，win）或位值直写
-    （bit:N，write）。表达层（语块/位编码说字）原本无条件把 decision 归一为
-    "chat"，位值决策生效时不再覆盖——否则写进决策槽的位值到 reason() 出口
-    就被改回 chat，业务侧（coordinator / /ask / /snn/reply）看不到。
+    """位值决策名：读出槽当选（logic_bit / logic_bit2，win）、位值直写
+    （bit:N，write）或整合输出（bind:result）。表达层（语块/位编码说字）原本
+    无条件把 decision 归一为 "chat"，位值/整合决策生效时不再覆盖——否则写进
+    决策槽的位值到 reason() 出口就被改回 chat，业务侧看不到。
     """
-    if decision in _READOUT_ONLY_DECISIONS:
+    if decision in _READOUT_ONLY_DECISIONS or decision in _BIND_DECISIONS:
         return True
     return str(decision or "").startswith(_BIT_DECISION_PREFIX)
 
@@ -1221,6 +1299,9 @@ class SNNRegion:
         _registry_path = os.path.join(os.path.dirname(self.save_path), "neuro_registry.json")
         self.input_registry = InputRegistry(_registry_path)
         self.output_registry = OutputRegistry(_registry_path)
+        # 声明式静态输出槽（整合结构：数字字槽 / 「结果是」/ bind:result）登记：
+        # 必须在 _apply_subnet_config_on_load 之后（神经元已由声明创建）。
+        self._register_static_output_slots()
         # 概念槽注册器（开放集概念 → 概念输入神经元）
         self.concept_registry = ConceptRegistry(_registry_path)
         # 概念槽 ID 集合（中继 ID 冲突守卫用，见 _ensure_concept_channel）。
@@ -1926,7 +2007,12 @@ class SNNRegion:
         # 槽位强度统一走 input_neurons 的 strength，不额外改 gain，
         # 避免打乱既有 AND 门的阈值算术。
         self._last_math_slots = []
-        if self._math_perception_enable and sig_type == "text":
+        # 2027-01-01（§8.20 整合结构）：chat 也注入数学感知槽。
+        # 整合门 R 路（「要说结果」）由数学概念中继驱动，而 /snn/reply 的
+        # sig_type == "chat"、/ask 的 user_request 之前不注入 → 中继永不放电
+        # → 网内整合在真实聊天路径上永远不亮。非算式文本 encode 为空 →
+        # _math_perception_neurons 返回 [] → 普通聊天零变化。
+        if self._math_perception_enable and sig_type in ("text", "chat"):
             _mtext = str((signal.payload or {}).get("text", "") or "")
             if _mtext and self._ensure_math_circuit():
                 _mslots = self._math_perception_neurons(_mtext)
@@ -2594,6 +2680,28 @@ class SNNRegion:
                 frame[_V1_BASE + pos] = float(val) * _V1_STRENGTH
         return frame
 
+    def _register_static_output_slots(self) -> int:
+        """登记声明式静态输出槽（整合结构：数字字槽 / 「结果是」/ bind:result）。
+
+        这些槽由 data/snn_subnets.json 的 neurons 声明创建（固定 nid，不经
+        _ensure_dynamic_output_slot 分配），必须登记进 output_registry 才能被
+        _decision_for_output / status 识别。只在神经元确实存在
+        （nid < num_neurons）时登记——配置未加载（测试 / 影子网）不登记，
+        避免污染注册表。返回本次新登记条数。
+        """
+        n = 0
+        try:
+            for action, nid in _STATIC_OUTPUT_SLOTS.items():
+                if int(nid) >= self.snn.num_neurons:
+                    continue
+                if self.output_registry.get(action) is not None:
+                    continue
+                self.output_registry.register_with_nid(action, int(nid))
+                n += 1
+        except Exception as e:
+            logger.warning(f"snn_region: register static output slots failed: {e}")
+        return n
+
     def _seed_lexeme_outputs(self) -> None:
         """初始化语块库：派生字源语块 + 登记意图候选 + 注册输出动作。
 
@@ -2605,6 +2713,13 @@ class SNNRegion:
         try:
             self.lexeme.derive_from_etymology()
             self.lexeme.seed_intent_lexemes()
+            # 整合结构内部词（「结果是」/数字字）：只登记语块（文本查表），
+            # 不进 _intent_lexemes → 不会被 _ensure_dynamic_output_slot 建成
+            # 动态槽（它们的槽是 snn_subnets.json 声明的静态槽）。
+            try:
+                self.lexeme.seed_structural_lexemes()
+            except Exception as _e_ss:
+                logger.debug(f"snn_region: structural lexeme seed failed: {_e_ss}")
             # 预注册意图种子语块为 SNN 输出动作（确保输出神经元存在）
             # 仅意图种子（约14个），不注册字符级语块（127个会爆炸网络规模）
             for intent, lexeme_ids in list(self.lexeme._intent_lexemes.items()):
@@ -3009,6 +3124,10 @@ class SNNRegion:
             for action, nid in self.output_registry.all_actions().items():
                 if not isinstance(action, str) or not action.startswith(LEXEME_ACTION_PREFIX):
                     continue
+                # 内部语块槽（「结果是」/数字字）只作整合结构的中间词，不单独
+                # 当回复：不进语块竞争（它们由 _record_bind_readout 消费）。
+                if action in _INTERNAL_LEXEMES:
+                    continue
                 # intent 过滤：只保留该意图的语块槽
                 if intent_lexemes is not None and action not in intent_lexemes:
                     continue
@@ -3249,6 +3368,50 @@ class SNNRegion:
                 return cid
         return candidates[0]
 
+    def _attach_bind_reply(self, result: Any, outputs: Dict[int, bool],
+                           window_fires: Optional[Dict[int, int]] = None) -> bool:
+        """整合输出（2027-01-01 Phase 1+2）：G 亮 ∧ 数字字槽亮 → 整句 chat_reply。
+
+        「结果是 八」= 语言槽（lexeme:结果是）文本 + 数字槽（lexeme:八）文本，
+        由本窗真正放电的槽拼出（不再由外部 f"结果是 {arith}" 格式化）。
+        返回 True 表示已产出整合表达（调用方不再走语块竞争）。
+        开关 BRAIN_BIND_RESULT=0（默认）或账本无「G 亮 ∧ 有数字」→ False。
+        """
+        if not _bind_result_enabled():
+            return False
+        br = getattr(self, "_last_bind_readout", None)
+        if not isinstance(br, dict) or not br.get("gate_fired") or not br.get("digit"):
+            return False
+        text = br.get("text")
+        if not text:
+            return False
+        if not _is_bit_decision(result.decision):
+            result.decision = _BIND_DECISION_NAME
+        params = {
+            "reply_text": text,
+            "lexeme_id": None,
+            "bind": True,
+            "bind_digit": br.get("digit"),
+            "bind_digit_value": br.get("digit_value"),
+            "bind_window": br.get("window"),
+            "expression_mode": None,
+            "acoustic_profile": None,
+        }
+        try:
+            params["expression_mode"] = self._decide_expression_mode(outputs, window_fires)
+            params["acoustic_profile"] = self._acoustic_profile_from_fires(
+                window_fires, outputs)
+        except Exception:
+            pass
+        result.actions = list(result.actions or []) + [Action(
+            type="chat_reply", reason=text, params=params)]
+        try:
+            self._stats["bind_replies"] = int(
+                self._stats.get("bind_replies", 0) or 0) + 1
+        except Exception:
+            pass
+        return True
+
     def _attach_lexeme_reply(self, result: Any, outputs: Dict[int, bool],
                               signal: Any = None,
                               window_fires: Optional[Dict[int, int]] = None,
@@ -3261,6 +3424,13 @@ class SNNRegion:
         """
         if self.lexeme is None or result is None:
             return
+        # 整合输出（BRAIN_BIND_RESULT=1）：G 亮 ∧ 数字字槽亮 → 整句「结果是 八」
+        # （网内「结果是」槽 + 数字槽拼出；优先于语块竞争/种子降级）。
+        try:
+            if self._attach_bind_reply(result, outputs, window_fires):
+                return
+        except Exception as _eb:
+            logger.debug("snn_region: bind reply failed: %s", _eb)
         try:
             # 概念意图（cv）：v2 注入 _concept_vector（approval/danger/chitchat 等）。
             # 语义真相优先——审批500 概念=approval 应回「同意」；
@@ -4735,7 +4905,7 @@ class SNNRegion:
                 if nid not in outputs_list and nid < self.snn.num_neurons:
                     # 读出槽（logic_bit）不算「被预测的输出」：它没有中继→槽的
                     # 预测边（predicted 恒 0），放进来只会摊薄 recall。
-                    if self._decision_for_output(nid) in _READOUT_ONLY_DECISIONS:
+                    if self._decision_for_output(nid) in _STRUCTURAL_DECISIONS:
                         continue
                     outputs_list.append(nid)
 
@@ -5168,9 +5338,9 @@ class SNNRegion:
         except Exception:
             return None  # type: ignore[return-value]
         # ── 本帧没注入数学感知槽 = 「没参与」，不是「不是算式」（2027-01-01）──
-        # `_encode_signal` 只在 sig_type == "text" 时注入数学槽（24000+）；
-        # /snn/reply 的 chat、/ask 的 user_request 都不注入 → 概念槽永远不会
-        # 放电。此前这里返回 {}，被 chat 的三态门读成「SNN 说这不是算式」→
+        # `_encode_signal` 只在 sig_type ∈ {text, chat} 时注入数学槽（24000+）；
+        # /ask 的 user_request 等其它类型不注入 → 概念槽永远不会放电。
+        # 此前这里返回 {}，被 chat 的三态门读成「SNN 说这不是算式」→
         # 跳过算术分支 → 问「3加5等于几」回语块「你好呀」、bits_match=null
         # （§8.18 实调暴露）。返回 None（未知）让上层走老路径（规则 solve）。
         if not getattr(self, "_last_math_slots", None):
@@ -5202,6 +5372,9 @@ class SNNRegion:
         # 逻辑位读出账本（记账型，2027-01-01）：本窗 O 是否放电 → bit 0/1。
         # 同样只记账，不改 decision / confidence。
         _bit_rd = self._record_logic_bit_readout(active, window_fires)
+        # 整合结构账本（2027-01-01 Phase 1+2）：G 亮否 ∧ 哪个数字字槽亮。
+        # 同样只记账（decision 改写见下方 BRAIN_BIND_RESULT 档）。
+        _bind_rd = self._record_bind_readout(active, window_fires)
         # 检查输出神经元是否在推理期间放电过(last_fire_time >= 0)
         # 注意:放电后 membrane 会重置为 0,不能用 membrane > 0 判断
         # 同时包含 outputs dict 标记 + 所有 last_fire_time>=0 的输出神经元。
@@ -5318,7 +5491,7 @@ class SNNRegion:
             _margin = _bit_decision_margin()
             _top_biz = max(
                 (sc for nid, sc in sorted_outputs
-                 if self._decision_for_output(nid) not in _READOUT_ONLY_DECISIONS),
+                 if self._decision_for_output(nid) not in _STRUCTURAL_DECISIONS),
                 default=0.0)
             _bits = (_bit_rd.get("bits") or {}) if isinstance(_bit_rd, dict) else {}
             for _b in _bits.values():
@@ -5337,7 +5510,7 @@ class SNNRegion:
             _eligible = list(sorted_outputs)
         else:
             _eligible = [(nid, sc) for nid, sc in sorted_outputs
-                         if self._decision_for_output(nid) not in _READOUT_ONLY_DECISIONS]
+                         if self._decision_for_output(nid) not in _STRUCTURAL_DECISIONS]
         _pick = _eligible or sorted_outputs
         top_nid, top_score = _pick[0]
         decision = self._decision_for_output(top_nid)
@@ -5369,6 +5542,30 @@ class SNNRegion:
                     st["bit_decision_last"] = _decision_slot
                 except Exception:
                     pass
+
+        # 整合输出（BRAIN_BIND_RESULT=1，2027-01-01 Phase 1+2）：G 亮 ∧ 数字字槽亮
+        # → 决策写成 bind:result（整句「结果是 八」由表达层按本窗放电槽拼出，
+        # 见 _attach_bind_reply）；原竞争胜者留档供审计。
+        if (_bind_result_enabled() and isinstance(_bind_rd, dict)
+                and _bind_rd.get("gate_fired") and _bind_rd.get("digit")):
+            _decision_slot = {
+                "mode": "bind",
+                "source": "bind_readout",
+                "digit": _bind_rd.get("digit"),
+                "digit_value": _bind_rd.get("digit_value"),
+                "text": _bind_rd.get("text"),
+                "decision": _BIND_DECISION_NAME,
+                "overrode": decision,
+                "overrode_neuron": top_nid,
+            }
+            decision = _BIND_DECISION_NAME
+            try:
+                st = self._stats
+                st["bind_result_overrides"] = int(
+                    st.get("bind_result_overrides", 0) or 0) + 1
+                st["bind_result_last"] = _decision_slot
+            except Exception:
+                pass
 
         total_score = sum(max(0.0, score) for _, score in _pick)
         confidence = 0.35
@@ -5425,8 +5622,10 @@ class SNNRegion:
                 # 逻辑位读出账本（记账型，2027-01-01）：本窗 O 放电 → bit=1。
                 # 只观测；O→37 的驱动走竞争分（_legacy_drive），不在这里加权。
                 "logic_bit_readout": _bit_rd,
+                # 整合结构账本（2027-01-01 Phase 1+2）：G 亮否 ∧ 数字字槽。
+                "bind_readout": _bind_rd,
                 # 位值写决策槽留档（BRAIN_BIT_DECISION=write 且本窗 value!=0
-                # 时才有值；off/win 恒 None）。
+                # 时才有值；off/win 恒 None；BRAIN_BIND_RESULT=1 时 mode=bind）。
                 "decision_slot": _decision_slot,
             },
         )
@@ -7411,7 +7610,7 @@ class SNNRegion:
         它可能成为 snn 决策，被 LLM 教师判错不该反过来惩罚读出链（O→槽）的边；
         "bit:*"（write 模式）也不对应任何槽 → None（不惩罚）。
         """
-        if decision in _READOUT_ONLY_DECISIONS:
+        if decision in _READOUT_ONLY_DECISIONS or decision in _BIND_DECISIONS:
             return None
         if str(decision or "").startswith(_BIT_DECISION_PREFIX):
             return None
@@ -8851,6 +9050,116 @@ class SNNRegion:
         except Exception:
             return {}
 
+    def _record_bind_readout(self, active, window_fires=None) -> dict:
+        """整合结构账本（2027-01-01 Phase 1+2）：G 是否放电 ∧ 哪个数字字槽放电。
+
+        与 logic_bit_readout 同模式：**只记账**（窗口口径，不读历史
+        last_fire_time）；返回值随 ``memory_updates["bind_readout"]`` 交上层。
+        decision 的改写（bind:result）与整句产出只在 ``BRAIN_BIND_RESULT=1``
+        时生效（见 ``_bind_result_enabled``）。
+
+        字段：gate_fired（bind:result 槽本窗放电 = G 亮过）、l_fired / r_fired /
+        valid_fired（三路观测）、digit / digit_nid / digit_value（哪个数字字槽
+        放电）、digits_fired（全部放电的数字字槽，正常应恰一个）、text（G 亮 ∧
+        有数字槽 → 「结果是 八」，由「结果是」槽文本 + 数字字拼出）。
+        写 ``_stats["bind_readout_windows|gate_windows|digit_windows|digits|
+        values|last"]``；异常吞掉，返回 {}。
+        """
+        try:
+            st = self._stats
+            for _k, _d in (("bind_readout_windows", 0),
+                           ("bind_readout_gate_windows", 0),
+                           ("bind_readout_digit_windows", 0),
+                           ("bind_readout_last", None),
+                           ("bind_readout_digits", {}),
+                           ("bind_readout_values", {})):
+                st.setdefault(_k, _d)
+
+            def _win_fired(_nid):
+                _wf = 0
+                if window_fires:
+                    try:
+                        _wf = int(window_fires.get(_nid, 0) or 0)
+                    except Exception:
+                        _wf = 0
+                try:
+                    _in = _nid in active
+                except Exception:
+                    _in = False
+                return _wf, bool(_wf >= 1 or _in)
+
+            _gwf, _gfired = _win_fired(_BIND_RESULT_SLOT_NID)
+            _, _lfired = _win_fired(_BIND_L_NID)
+            _, _rfired = _win_fired(_BIND_R_SLOT_NID)
+            _, _vfired = _win_fired(_BIND_VALID_NID)
+            digits: List[str] = []
+            digit = None
+            digit_nid = None
+            _digit_best = -1
+            for _nid, _ch in _DIGIT_SLOTS.items():
+                _, _df = _win_fired(_nid)
+                if _df:
+                    digits.append(_ch)
+                    # 正常应恰一个数字字槽放电（每位匹配：1→hold 兴奋、0→inh 抑制，
+                    # 且数字槽 decay=0 不靠残留膜补放）。若仍多个（如退化网），取
+                    # popcount 最大者（位最全的那个字），避免恒取「零」。
+                    _pc = bin(_DIGIT_CHARS.index(_ch)).count("1")
+                    if _pc > _digit_best:
+                        _digit_best = _pc
+                        digit, digit_nid = _ch, _nid
+            digit_value = _DIGIT_CHARS.index(digit) if digit else None
+            prefix = _DIGIT_TEXT_PREFIX
+            try:
+                _lx = getattr(self, "lexeme", None)
+                if _lx is not None:
+                    _t = _lx.text_of("lexeme:结果是")
+                    if _t:
+                        prefix = _t
+            except Exception:
+                pass
+            text = f"{prefix} {digit}" if (_gfired and digit) else None
+            st["bind_readout_windows"] = int(
+                st.get("bind_readout_windows", 0) or 0) + 1
+            if _gfired:
+                st["bind_readout_gate_windows"] = int(
+                    st.get("bind_readout_gate_windows", 0) or 0) + 1
+            if digit:
+                st["bind_readout_digit_windows"] = int(
+                    st.get("bind_readout_digit_windows", 0) or 0) + 1
+                _dc = st["bind_readout_digits"]
+                if not isinstance(_dc, dict):
+                    _dc = st["bind_readout_digits"] = {}
+                for _ch in digits:
+                    _dc[_ch] = int(_dc.get(_ch, 0) or 0) + 1
+                _vc = st["bind_readout_values"]
+                if not isinstance(_vc, dict):
+                    _vc = st["bind_readout_values"] = {}
+                _vk = str(digit_value)
+                _vc[_vk] = int(_vc.get(_vk, 0) or 0) + 1
+            info = {
+                "window": int(st["bind_readout_windows"]),
+                "enabled": bool(_bind_result_enabled()),
+                "gate_nid": _BIND_RESULT_SLOT_NID,
+                "gate_fired": bool(_gfired),
+                "gate_fires_in_window": _gwf,
+                "l_nid": _BIND_L_NID,
+                "l_fired": bool(_lfired),
+                "r_nid": _BIND_R_SLOT_NID,
+                "r_fired": bool(_rfired),
+                "valid_nid": _BIND_VALID_NID,
+                "valid_fired": bool(_vfired),
+                "digit": digit,
+                "digit_nid": digit_nid,
+                "digit_value": digit_value,
+                "digits_fired": digits,
+                "text": text,
+            }
+            st["bind_readout_last"] = info
+            self._last_bind_readout = info
+            return info
+        except Exception:
+            return {}
+
     def _record_shadow_stats(self, fallback: bool = False) -> None:
         """把 SNN 的影子观测读数增量并入 _stats（2026-12-31）。
 
@@ -9051,16 +9360,19 @@ class SNNRegion:
             return False
 
     def _bit_triggers(self, signal) -> dict:
-        """位值编码触发（2027-01-01）：算术求值 → bit3/bit2 → 置位 S0/S1。
+        """位值编码触发（2027-01-01）：算术求值 → 4 位 → 置位 S_i + bit_valid。
 
         算术题文本 → ``arithmetic.solve`` 精确求值（返回结果字符串）→
         按 ``_BIT_READOUTS`` 逐位取：第 i 位为 1 → 往该位的置位神经元
-        （bit3→S0 45272、bit2→S1 45273）注入 ``_BIT_SET_STRENGTH``，交给
-        ``step_with_learning(triggers=...)``（在 ``_prepare_rest`` 之后注入，
-        避免 relax 沉降把脉冲漏掉）；为 0 / 非算术题 / 结果不可解析 → ``{}``。
-        之后算术帧的使能（45153→45274）把已存的位权（bit3: 0.3、bit2: 0.6）
-        与 0.8 相加顶过阈值：bit3 → H0 1.1 → O0 45275；bit2 → H1 1.4 → O1 45809。
-        两位可以同时置位（返回两个键），读出端各记各的位。
+        （bit3→S0 45272、bit2→S1 45273、bit1→S2 46183、bit0→S3 46189）注入
+        ``_BIT_SET_STRENGTH``，交给 ``step_with_learning(triggers=...)``（在
+        ``_prepare_rest`` 之后注入，避免 relax 沉降把脉冲漏掉）。
+        0 ≤ val ≤ 15 时另给 bit_valid（46209）注入同一强度——它是数字字槽的
+        「这一帧有合法读出」门（值 0 时没有任何位亮，靠它驱动「零」；
+        >15 / 负数一律 ``{}``，避免 4 位溢出读错数）。
+        之后算术帧的使能（45153→45274）把已存的位权（set→hold 0.6）与 0.8
+        相加顶过阈值：0.6+0.8=1.4 → H_i 放电 → O_i → 读出槽。
+        四位可以同时置位（返回多个键），读出端各记各的位。
         异常吞掉，返回 {}。
         """
         try:
@@ -9076,12 +9388,13 @@ class SNNRegion:
                 val = int(str(res).strip())
             except (TypeError, ValueError):
                 return {}
-            if val < 0:
+            if val < 0 or val > 15:
                 return {}
             out: Dict[int, float] = {}
             for _idx, _cfg in _BIT_READOUTS.items():
                 if (val >> int(_idx)) & 1:
                     out[int(_cfg["set_nid"])] = _BIT_SET_STRENGTH
+            out[int(_BIND_VALID_NID)] = _BIT_SET_STRENGTH
             return out
         except Exception:
             pass
@@ -9315,6 +9628,22 @@ class SNNRegion:
                 "mode": _bit_decision_mode(),
                 "overrides": int(self._stats.get("bit_decision_overrides", 0) or 0),
                 "last": self._stats.get("bit_decision_last"),
+            },
+            # 整合结构（2027-01-01 Phase 1+2）：开关 / 窗数 / G 亮窗数 / 数字槽
+            # 亮窗数 / 各数字字计数 / 最近一窗账本（与 memory_updates["bind_readout"] 同源）。
+            "bind_readout": {
+                "enabled": bool(_bind_result_enabled()),
+                "windows": int(self._stats.get("bind_readout_windows", 0) or 0),
+                "gate_windows": int(self._stats.get("bind_readout_gate_windows", 0) or 0),
+                "digit_windows": int(self._stats.get("bind_readout_digit_windows", 0) or 0),
+                "digits": {str(_k): int(_v or 0) for _k, _v in
+                           (self._stats.get("bind_readout_digits") or {}).items()},
+                "values": {str(_k): int(_v or 0) for _k, _v in
+                           (self._stats.get("bind_readout_values") or {}).items()},
+                "last": self._stats.get("bind_readout_last"),
+                "replies": int(self._stats.get("bind_replies", 0) or 0),
+                "overrides": int(self._stats.get("bind_result_overrides", 0) or 0),
+                "last_override": self._stats.get("bind_result_last"),
             },
             # 子网声明式配置（2026-12-31）：文件路径 / 是否找到 / 已应用子网 / 错误
             "subnet_config": dict(getattr(self, "_subnet_config_info", {}) or {}),

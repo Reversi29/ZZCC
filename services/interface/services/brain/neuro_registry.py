@@ -264,6 +264,27 @@ class OutputRegistry:
         logger.info(f"neuro_registry: new output slot {nid} for action '{action}'")
         return nid
 
+    def register_with_nid(self, action: str, nid: int) -> int:
+        """按固定 nid 登记输出动作（声明式静态槽用，如整合结构的数字字槽）。
+
+        与 register() 不同：**不分配新槽、不动 _next_slot**（静态槽的 nid 由
+        data/snn_subnets.json 的 neurons 声明）。幂等：同 action 已登记 → 返回
+        现值；nid 已被别的动作占用 → 抛 ValueError（不静默覆盖）。
+        """
+        action = (action or "").lower()
+        nid = int(nid)
+        cur = self._action_to_neuron.get(action)
+        if cur is not None:
+            return cur
+        owner = self._neuron_to_action.get(nid)
+        if owner is not None and owner != action:
+            raise ValueError(f"output nid {nid} already used by '{owner}'")
+        self._action_to_neuron[action] = nid
+        self._neuron_to_action[nid] = action
+        self._save()
+        logger.info(f"neuro_registry: static output slot {nid} for action '{action}'")
+        return nid
+
     def get(self, action: str) -> Optional[int]:
         return self._action_to_neuron.get((action or "").lower())
 

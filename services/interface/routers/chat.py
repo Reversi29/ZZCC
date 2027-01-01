@@ -1102,7 +1102,8 @@ def _snn_bit_readout(memory_updates) -> Optional[dict]:
     两种形态兼容（与 math_concepts 同一读法）：
       v2 正常路径 → memory_updates["snn"]["logic_bit_readout"]
       v1 回退路径 → memory_updates["logic_bit_readout"]（扁平）
-    返回 {"value": int, "bits": {"3": 0|1, "2": 0|1}, "window": n}；取不到 → None。
+    返回 {"value": int, "bits": {"3": 0|1, "2": 0|1, "1": 0|1, "0": 0|1}, "window": n}；
+    取不到 → None。2027-01-01（§8.20）位读出扩到 4 位（0-15）。
     """
     try:
         mu = memory_updates or {}
@@ -1121,9 +1122,10 @@ def _snn_bit_readout(memory_updates) -> Optional[dict]:
 
 
 def _snn_bits_match(bits_value, result_text) -> Optional[bool]:
-    """SNN 位读出（bit3/bit2）与规则层算术结果的一致性。
+    """SNN 位读出（bit3..bit0）与规则层算术结果的一致性。
 
-    两位读出 value = (n >> 3 & 1)*8 + (n >> 2 & 1)*4 = n & 0b1100。
+    四位读出 value = (n >> 3 & 1)*8 + (n >> 2 & 1)*4 + (n >> 1 & 1)*2 + (n & 1)
+    = n & 0b1111（0-15）。
     结果非整数 / 负数 → None（不比较）。
     """
     try:
@@ -1132,7 +1134,7 @@ def _snn_bits_match(bits_value, result_text) -> Optional[bool]:
         return None
     if n < 0:
         return None
-    return int(bits_value) == (n & 0b1100)
+    return int(bits_value) == (n & 0b1111)
 
 
 @router.post("/snn/reply", response_model=SnnReplyResponse)
@@ -1263,11 +1265,17 @@ async def snn_reply(
         # 这是 SNN 自己学会的回复，不再用 JSON 结构化字符。
         lexeme_text = None
         lexeme_id = None
+        # 网内整合整句（§8.20，BRAIN_BIND_RESULT=1）：chat_reply 的 params 带
+        # bind=True → 文本是网内「结果是 + 数字字」拼出的整句，不是外部 demo。
+        _bind_params = None
         for _a in (cognition.actions or []):
             if _a.type == "chat_reply" and (_a.reason or _a.params.get("reply_text")):
                 lexeme_text = _a.reason or _a.params.get("reply_text")
                 lexeme_id = _a.params.get("lexeme_id")
+                if (_a.params or {}).get("bind"):
+                    _bind_params = dict(_a.params or {})
                 break
+        _bind_sentence = bool(_bind_params)
         # ── 通用算术题（用户 2026-12-09）：SNN 识别算术意图，规则层精确计算 ──
         # 算术是通用结构化逻辑（非业务特化），SNN 是脉冲网络不做数值运算。
         # SNN 识别意图（arithmetic 概念），本层执行精确计算返回结果。
@@ -1307,17 +1315,30 @@ async def snn_reply(
         except Exception:
             _arith_reply = None
         if _arith_reply is not None:
-            reply_text = f"结果是 {_arith_reply}"
-            # SNN 位读出交叉校验：规则层结果低两位（bit3/bit2）应与 SNN 读出 value 一致。
-            # 不一致只告警不改回复（规则引擎是确定性权威，SNN 是脉冲网近似）；
-            # 一致性结果进响应体，供上层/前端观测「SNN 自己算的位」。
-            _bit_match = (_snn_bits_match(_bit_val, _arith_reply)
-                          if _bit_val is not None else None)
-            if _bit_match is False:
-                _log.warning(
-                    "chat arithmetic: snn_bits=%s 与结果 %s 不一致（低两位 %s）",
-                    _bit_val, _arith_reply, int(_arith_reply) & 0b1100
-                    if str(_arith_reply).strip().lstrip("-").isdigit() else "?")
+            if _bind_sentence and lexeme_text:
+                # 网内整合结构已产出整句（「结果是 八」）：SNN 自己完成
+                # 位读出 → 数字字槽 → 绑定门 → 表达，优先于规则层的阿拉伯数字格式。
+                reply_text = lexeme_text
+                _bind_dv = _bind_params.get("bind_digit_value")
+                _bit_match = (int(_bit_val) == int(_bind_dv)
+                              if (_bit_val is not None and _bind_dv is not None)
+                              else None)
+                if _bit_match is False:
+                    _log.warning(
+                        "chat bind: snn_bits=%s 与数字字槽 %s 不一致",
+                        _bit_val, _bind_dv)
+            else:
+                reply_text = f"结果是 {_arith_reply}"
+                # SNN 位读出交叉校验：规则层结果低四位（bit3..bit0）应与 SNN 读出 value 一致。
+                # 不一致只告警不改回复（规则引擎是确定性权威，SNN 是脉冲网近似）；
+                # 一致性结果进响应体，供上层/前端观测「SNN 自己算的位」。
+                _bit_match = (_snn_bits_match(_bit_val, _arith_reply)
+                              if _bit_val is not None else None)
+                if _bit_match is False:
+                    _log.warning(
+                        "chat arithmetic: snn_bits=%s 与结果 %s 不一致（低四位 %s）",
+                        _bit_val, _arith_reply, int(_arith_reply) & 0b1111
+                        if str(_arith_reply).strip().lstrip("-").isdigit() else "?")
         # 优先从 cognition.actions 取 chat_reply 的 reason（语块真实文本），
         # 这是 SNN 自己学会的回复，不再用 JSON 结构化字符。
         elif lexeme_text:

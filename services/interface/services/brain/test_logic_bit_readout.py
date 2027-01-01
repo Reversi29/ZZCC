@@ -140,20 +140,25 @@ def test_slot_constants():
     """读出槽 id 与「读出槽动作名」集合固定（参与竞争但不当选）。"""
     from services.brain import snn_region as sr
     assert sr._LOGIC_BIT_SLOT_OUT_NID == 45570
-    assert sr._READOUT_ONLY_DECISIONS == frozenset({"logic_bit", "logic_bit2"})
+    assert sr._READOUT_ONLY_DECISIONS == frozenset(
+        {"logic_bit", "logic_bit2", "logic_bit1", "logic_bit0"})
 
 
 # ── 每 bit 一条读出（2027-01-01 第七步）────────────────────────────
 
 def test_bit_readouts_table():
-    """位读出表：bit3/bit2 各一条，O_i→槽_i→中继_i 且各有读出槽。"""
+    """位读出表：bit3..bit0 各一条，O_i→槽_i→中继_i 且各有读出槽（§8.20 扩 4 位）。"""
     from services.brain import snn_region as sr
-    assert set(sr._BIT_READOUTS) == {3, 2}
+    assert set(sr._BIT_READOUTS) == {3, 2, 1, 0}
     b3, b2 = sr._BIT_READOUTS[3], sr._BIT_READOUTS[2]
+    b1, b0 = sr._BIT_READOUTS[1], sr._BIT_READOUTS[0]
     assert (b3["set_nid"], b3["hold_nid"], b3["out_nid"]) == (45272, 45270, 45275)
     assert (b2["set_nid"], b2["hold_nid"], b2["out_nid"]) == (45273, 45271, 45809)
-    # 两个读出槽互不相同，且动作名都进「只读不当选」集合
-    assert {b3["slot_out_nid"], b2["slot_out_nid"]} == {45570, 45812}
+    assert (b1["set_nid"], b1["hold_nid"], b1["out_nid"]) == (46183, 46184, 46185)
+    assert (b0["set_nid"], b0["hold_nid"], b0["out_nid"]) == (46189, 46190, 46191)
+    # 四个读出槽互不相同，且动作名都进「只读不当选」集合
+    assert {b3["slot_out_nid"], b2["slot_out_nid"],
+            b1["slot_out_nid"], b0["slot_out_nid"]} == {45570, 45812, 46188, 46194}
     assert sr._READOUT_ONLY_DECISIONS == frozenset(
         str(c["concept"]) for c in sr._BIT_READOUTS.values())
 

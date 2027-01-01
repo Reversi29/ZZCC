@@ -1,11 +1,16 @@
 # -*- coding: utf-8 -*-
-"""位值编码触发（2027-01-01，第三步闭环 + 第七步每 bit 一条读出）单测。
+"""位值编码触发（2027-01-01，第三步闭环 + 第七步每 bit 一条读出 + §8.20 扩 4 位）单测。
 
-``SNNRegion._bit_triggers(signal)``：算术求值 → bit3/bit2 → 置位 S0/S1。
-- bit3=1 → S0(45272) 注入 10.0（3+5=8、10+0=10 → {45272: 10.0}）
-- bit2=1 → S1(45273) 注入 10.0（3+4=7 → {45273: 10.0}；7 的 bit3=0）
-- 两位都 1 → 两个键都注入（12 → {45272: 10.0, 45273: 10.0}）
-- 两位都 0（1+0=1）→ {}（不置位 → 使能 0.8 不过阈 → 不读出）
+``SNNRegion._bit_triggers(signal)``：算术求值 → bit3..bit0 → 置位 S3/S2/S1/S0，
+另注入 bit_valid（VALID，46209，0≤值≤15 恒触发）。
+
+- bit3=1 → S3(45272)（3+5=8、10+0=10）
+- bit2=1 → S2(45273)（3+4=7）
+- bit1=1 → S1(46183)（1+1=2、7=0b0111）
+- bit0=1 → S0(46189)（1+0=1、7=0b0111）
+- 四位全 1 → 15（9+6）
+- 0 → 只有 VALID（0+0=0）
+- >15 / 负数 → {}（VALID 也不注入：网内无对应位读出）
 - 非算术题（报销/你好）→ {}
 - payload 缺失 / 非 dict → {}
 """
@@ -16,10 +21,15 @@ from types import SimpleNamespace
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from services.brain.snn_region import (  # noqa: E402
-    SNNRegion, _BIT_SET_NEURON, _BIT_SET_STRENGTH,
+    SNNRegion, _BIT_SET_NEURON, _BIT_SET_STRENGTH, _BIT_READOUTS,
+    _BIND_VALID_NID,
 )
 
-_BIT2_SET = 45273   # latch 置位 S1（bit2=1 → 置位 H1）
+_BIT2_SET = _BIT_READOUTS[2]["set_nid"]   # 45273
+_BIT1_SET = _BIT_READOUTS[1]["set_nid"]   # 46183
+_BIT0_SET = _BIT_READOUTS[0]["set_nid"]   # 46189
+_VALID = _BIND_VALID_NID                  # 46209
+_S = float(_BIT_SET_STRENGTH)
 
 
 def _region():
@@ -32,34 +42,65 @@ def _sig(text):
 
 
 def test_bit3_set_for_8():
+    """8 = 0b1000 → S3 + VALID。"""
     r = _region()
     assert r._bit_triggers(_sig("3加5等于几")) == {
-        _BIT_SET_NEURON: _BIT_SET_STRENGTH}
+        _BIT_SET_NEURON: _S, _VALID: _S}
 
 
-def test_bit3_set_for_10():
+def test_bit3_bit1_set_for_10():
+    """10 = 0b1010 → S3 + S1 + VALID。"""
     r = _region()
     assert r._bit_triggers(_sig("10加0等于几")) == {
-        _BIT_SET_NEURON: _BIT_SET_STRENGTH}
+        _BIT_SET_NEURON: _S, _BIT1_SET: _S, _VALID: _S}
 
 
-def test_bit2_set_for_7():
-    """7 = 0b111 → bit3=0、bit2=1 → 只置位 S1（每 bit 一条置位）。"""
+def test_bits_2_1_0_set_for_7():
+    """7 = 0b0111 → S2 + S1 + S0 + VALID。"""
     r = _region()
-    assert r._bit_triggers(_sig("3加4等于几")) == {_BIT2_SET: _BIT_SET_STRENGTH}
+    assert r._bit_triggers(_sig("3加4等于几")) == {
+        _BIT2_SET: _S, _BIT1_SET: _S, _BIT0_SET: _S, _VALID: _S}
 
 
-def test_both_bits_set_for_12():
-    """12 = 0b1100 → bit3=1、bit2=1 → 两个置位键都返回。"""
+def test_both_high_bits_set_for_12():
+    """12 = 0b1100 → S3 + S2 + VALID。"""
     r = _region()
     assert r._bit_triggers(_sig("6加6等于几")) == {
-        _BIT_SET_NEURON: _BIT_SET_STRENGTH, _BIT2_SET: _BIT_SET_STRENGTH}
+        _BIT_SET_NEURON: _S, _BIT2_SET: _S, _VALID: _S}
 
 
-def test_no_bit_no_trigger():
-    """1 → bit3=0、bit2=0 → 不置位（使能帧 0.8 不过阈，不读出）。"""
+def test_bit1_set_for_2():
+    """2 = 0b0010 → S1 + VALID（1+1=2）。"""
     r = _region()
-    assert r._bit_triggers(_sig("1加0等于几")) == {}
+    assert r._bit_triggers(_sig("1加1等于几")) == {
+        _BIT1_SET: _S, _VALID: _S}
+
+
+def test_bit0_set_for_1():
+    """1 = 0b0001 → S0 + VALID。"""
+    r = _region()
+    assert r._bit_triggers(_sig("1加0等于几")) == {
+        _BIT0_SET: _S, _VALID: _S}
+
+
+def test_all_four_bits_for_15():
+    """15 = 0b1111 → 四个置位 + VALID。"""
+    r = _region()
+    assert r._bit_triggers(_sig("9加6等于几")) == {
+        _BIT_SET_NEURON: _S, _BIT2_SET: _S, _BIT1_SET: _S,
+        _BIT0_SET: _S, _VALID: _S}
+
+
+def test_zero_only_valid():
+    """0 = 0b0000 → 不置位，只有 VALID（零由 VALID 驱动）。"""
+    r = _region()
+    assert r._bit_triggers(_sig("0加0等于几")) == {_VALID: _S}
+
+
+def test_out_of_range_no_trigger():
+    """>15（4 位读不出）→ {}，VALID 也不注入 → 全链静默。"""
+    r = _region()
+    assert r._bit_triggers(_sig("20加0等于几")) == {}
 
 
 def test_non_arithmetic_no_trigger():
