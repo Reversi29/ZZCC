@@ -980,3 +980,57 @@ step5 logic_bit 槽(45462)      ← O 放电点亮了逻辑读出概念
 **配置 apply**：`edges_created=[[45275,45462]]`、`edges_existing=12`、`errors=[]`。
 **下一步（第三步）**：把 3+5 的结果编码成位值（`arithmetic` 求值 8 → bit3=1）→
 置位 H0 → 使能读出 O，验证「3+5=8 的第 3 位是 1」。
+
+### 8.10 第三步：位值读出验证「3+5=8 的第 3 位是 1」（2027-01-01）
+
+**目标**：验证「置位 → 使能 → 读出」整条链路——给定一个位值（bit3=1），
+SNN 在算术帧里读出 O，并点亮 `logic_bit` 概念槽。**本步 SNN 还不自己算 3+5**：
+`arithmetic.solve` 仍只在 `routers/chat.py`（1252/1257/1306）做数值求值，SNN 只识别
+意图；位值由调试端点注入。
+
+**新增两个调试端点**（`routers/brain.py`，只读/注入，不参与决策）：
+
+| 端点 | 作用 |
+| --- | --- |
+| `POST /api/v1/brain/snn/inject?nid=&strength=` | `net.inject_input(nid, strength)` 注入脉冲 |
+| `GET  /api/v1/brain/snn/neuron?nid=` | 读单个神经元实时状态（`membrane`/`adapt`/`fire_count`…，向量化实例优先读 `_mem` 数组） |
+
+**踩到的坑：注入被 relax 沉降吃掉**。全局静息模式是 `relax`：`_prepare_rest()` 在
+开窗前 `is_quiescent` 判否 → 先按 `rest_quench=0.2` 缩全部非 persist 膜电位，
+再 `rest_leak=0.8` 零输入沉降（实测 25–28 拍）。S0(45272) 不在 `persist` 子网（P = 时钟
+45210/45211 + 保持位 45270/45271，共 4 个），注入 1.2 被缩成 **0.24** 后漏到静息，
+S0 一次都没放 → H0 没置位 → O 自然不放（第一次探针 `step1 arithmetic, step2 R/E` 就断了）。
+`step_with_learning` 的 `triggers` 参数注释已写明同一件事：「若在开窗前注入，relax 沉降
+会把注入漏电吃掉」。
+
+**绕法：注入强度要能穿过 quench**。`0.2 × strength ≥ threshold + adapt(≈0.15)` → 用 **10.0**
+（0.2×10=2.0，沉降第一拍 S0 放电）。注入后 `fire_count` 45272 88→89 即 S0 在沉降期放的电。
+
+**线上实测（干净重启后，inject 45272=10 → ask「3加5等于几」）**：
+
+```
+step 1 arithmetic(45153) + math_add(45154)
+step 2 R/E(45274)
+step 4 O(45275)            ← 使能 0.8 + 已存 0.3 = 1.1 过阈
+step 5 logic_bit 槽(45462)  ← O 点亮通用逻辑读出
+fire_count: 45272 88→89, 45270 70→71, 45275 45→46, 45462 4→5
+```
+
+**四组对照（全部通过）**：
+
+| # | 操作 | 期望 | 实测 |
+| --- | --- | --- | --- |
+| A | 不注入，直接 3+5 | 不读出 O | union = arithmetic, R/E；无 O ✓ |
+| B | 注入 bit3=1，问「讲个笑话」 | 无使能不读出 | union = []，O 不放 ✓ |
+| C | 再问 3+5 | 位跨帧保持 → 读出 O | step4 O + step5 logic_bit ✓ |
+| D | 再问 3+5 | 读后清零 | 只有 arithmetic, R/E ✓ |
+
+即「**注入位值 → 无使能不读、有使能读一次、读后清零、位跨帧保持**」全链路成立。
+
+**单测**：`test_snn_latch.py` 新增 `test_latch_enable_bit3_margin`（3 条参数化，
+`_build_latch_enable(bit_w=0.3)` 复现线上 0.3/0.8/1.0 边距）——无位使能只到 0.8 不放、
+置位 0.3 保持、使能后 O 放一次且清零。全套 **22 passed**。
+
+**结论 / 下一步**：电路层面「位值 → latch → 使能读出 → 通用逻辑概念」已打通；
+还差的是让 SNN **自己**产生位值（`arithmetic.solve` 结果编码成 bit 注入，或在 SNN 内
+做位值编码），以及 `logic_bit` 中继阈值/权重调优让多概念叠加能驱动中继。

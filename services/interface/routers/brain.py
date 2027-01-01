@@ -1265,6 +1265,53 @@ async def snn_save():
     return {"ok": ok}
 
 
+@router.post("/snn/inject")
+async def snn_inject(nid: int = Query(..., ge=0), strength: float = Query(1.0)):
+    """向指定神经元注入脉冲（调试 / 位值读出验证用）。
+
+    用于验证「位值 → latch」链路：注入 45272（置位 S0）后，下一次
+    ask 的 arithmetic 中继（45153）会驱动使能 R（45274），读出 O（45275）。
+    """
+    net = getattr(snn_mod.snn_region, "snn", None)
+    if net is None:
+        return {"ok": False, "error": "no snn instance"}
+    try:
+        net.inject_input(int(nid), float(strength))
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+    return {"ok": True, "nid": int(nid), "strength": float(strength)}
+
+
+@router.get("/snn/neuron")
+async def snn_neuron(nid: int = Query(..., ge=0)):
+    """读取单个神经元的实时状态（调试 / 位值读出验证用）。
+
+    向量化实例下数组（_mem）是权威态，优先读数组值；对象值可能滞后。
+    """
+    net = getattr(snn_mod.snn_region, "snn", None)
+    if net is None:
+        return {"ok": False, "error": "no snn instance"}
+    try:
+        n = net.neurons[int(nid)]
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+    mem = float(getattr(n, "membrane", 0.0) or 0.0)
+    try:
+        if hasattr(net, "_mem") and int(nid) < len(net._mem):
+            mem = float(net._mem[int(nid)])
+    except Exception:
+        pass
+    return {
+        "ok": True,
+        "nid": int(nid),
+        "membrane": round(mem, 4),
+        "adapt": round(float(getattr(n, "adapt", 0.0) or 0.0), 4),
+        "threshold": float(getattr(n, "threshold", 0.0) or 0.0),
+        "refractory_until": int(getattr(n, "refractory_until", -1) or -1),
+        "fire_count": int(getattr(n, "fire_count", 0) or 0),
+    }
+
+
 @router.post("/snn/disclose")
 async def snn_disclose():
     """触发 SNN 自决标记值得分享的神经元（对黑箱的可解释读出）。

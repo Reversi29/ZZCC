@@ -263,7 +263,7 @@ def test_latch_reset_clears_stored_bit(cls, runtime, monkeypatch):
 
 # ── 4b. latch：使能 E 门控读出 ───────────────────────────────
 
-def _build_latch_enable(cls, runtime="objects"):
+def _build_latch_enable(cls, runtime="objects", bit_w=0.6):
     """使能门版 latch：时钟只做节拍，读出必须由 RST（使能）沿驱动。"""
     net = cls(N_LATCH)
     _tune(net)
@@ -272,7 +272,7 @@ def _build_latch_enable(cls, runtime="objects"):
     net.connect(C1, C0, weight=RING_W, step=RING_S2)
     for h in (H0, H1):
         net.neurons[h].decay = 1.0
-    net.connect(S0, H0, weight=0.6, step=1)
+    net.connect(S0, H0, weight=bit_w, step=1)
     net.connect(S1, H1, weight=0.6, step=1)
     # 使能沿：RST → 保持位（读出）；时钟不再直连保持位
     net.connect(RST, H0, weight=0.8, step=1)
@@ -304,6 +304,27 @@ def test_latch_enable_gates_readout(cls, runtime, monkeypatch):
     fires2 = _run(net, {}, horizon=12)
     assert 11 in fires2 and OUT in fires2[11]
     assert sum(1 for t, s in fires2.items() if OUT in s) == 1
+    assert _mem(net, H0) == pytest.approx(0.0, abs=1e-6)
+
+
+@pytest.mark.parametrize("cls,runtime", CASES)
+def test_latch_enable_bit3_margin(cls, runtime, monkeypatch):
+    """线上权重边距（第三步验证的电路原型）：S0→H0 0.3 + E→H0 0.8 = 1.1。
+
+    无位时使能只到 0.8 < 1.0 不过阈（O 不放，拍末清零）；
+    有位时 1.1 ≥ 1.0 过阈 → H0 放一次 → O 放一次 → 拍末清零。
+    单次连续 _run（plan 的 tick 即 net.time）避免多次 _run 的 tick 重号。
+    """
+    monkeypatch.setenv("BRAIN_SNN_RUNTIME", runtime)
+    net = _build_latch_enable(cls, runtime, bit_w=0.3)
+    fires = _run(net, {
+        1: [(RST, PULSE)],    # 无位使能：H0 只到 0.8 → 不放，O 不放
+        8: [(S0, PULSE)],     # 置位：H0 = 0.3，低于阈值，跨拍保持
+        14: [(RST, PULSE)],   # 使能：0.3 + 0.8 = 1.1 → H0 放 → O 放一次
+    }, horizon=22)
+    out_ticks = [t for t, s in fires.items() if OUT in s]
+    assert len(out_ticks) == 1
+    assert out_ticks[0] == 16
     assert _mem(net, H0) == pytest.approx(0.0, abs=1e-6)
 
 
