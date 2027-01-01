@@ -195,3 +195,64 @@ def test_repair_dormant_inhibitory_skips_zone_ids_without_subnet_tag(monkeypatch
     d = DevelopmentDriver(net)
     d._repair_dormant_inhibitory()
     assert not net.in_edges.get(300)
+
+
+# ── 2027-01-01 §8.20 上线事故：声明式子网抑制神经元被当「死抑制」重连 ──
+# 现场：bind_readout 的 inh_0..3（46205-46208）fire_count==0 → _fill_inhibition_gaps
+# 先 pop 掉全部出边（含声明边）再随机接活跃兴奋 → 12 条 undeclared 边、声明边被删。
+
+
+def _declared_dead_inh_net():
+    net = _make_net(400)
+    net._registered_at = {}          # 生产是 dict（id → 注册时刻）
+    net.neurons[300] = Neuron(id=300, neuron_type=NeuronType.INHIBITORY,
+                              threshold=0.5, subnet="bind_readout")
+    net.neurons[301] = Neuron(id=301, neuron_type=NeuronType.INHIBITORY,
+                              threshold=0.5)
+    net.connect(300, 350, weight=1.0, step=1)   # 声明边（手写拓扑）
+    net.connect(301, 350, weight=1.0, step=1)   # 普通死抑制的旧边（可重连）
+    return net
+
+
+def test_fill_inhibition_gaps_keeps_declared_subnet_dead_inh(monkeypatch):
+    """_fill_inhibition_gaps 的死抑制重连不得碰声明式子网成员（声明边原样保留）。"""
+    net = _declared_dead_inh_net()
+    monkeypatch.setattr(dev_mod, "_declared_subnet_ids", lambda: frozenset())
+    d = DevelopmentDriver(net)
+    res = d._fill_inhibition_gaps(target_ratio=10000)   # 大 ratio → 不新建
+    assert res["dead_candidates"] == 1, "只有普通死抑制 301 算候选"
+    assert res["repaired"] == 1
+    assert set(net.out_edges.get(300, {})) == {350}, "声明边被删/被加边"
+    assert net.out_edges.get(301), "对照组：普通死抑制应被重连"
+    assert 350 not in net.out_edges[301], "对照组旧边应被替换"
+
+
+def test_dead_inh_pool_excludes_declared_subnet(monkeypatch):
+    """死抑制复用池不收录声明式子网成员（_next_inh_id 不会把它交给 _revive_dead_inh）。"""
+    net = _declared_dead_inh_net()
+    monkeypatch.setattr(dev_mod, "_declared_subnet_ids", lambda: frozenset())
+    d = DevelopmentDriver(net)
+    pool = d._dead_inh_pool()
+    assert 300 not in pool and 301 in pool
+    nid, reused = d._next_inh_id()
+    assert (nid, reused) == (301, True)
+
+
+def test_revive_dead_inh_refuses_declared_subnet(monkeypatch):
+    """即便被直接调用，_revive_dead_inh 也拒绝复活声明式子网成员（边不动）。"""
+    net = _declared_dead_inh_net()
+    monkeypatch.setattr(dev_mod, "_declared_subnet_ids", lambda: frozenset())
+    d = DevelopmentDriver(net)
+    assert d._revive_dead_inh(300) == 0
+    assert set(net.out_edges.get(300, {})) == {350}
+
+
+def test_recycle_zero_neurons_skips_declared_subnet_lowact_inh(monkeypatch):
+    """低活性抑制回收不回收声明式子网成员（fire_count==0 是手写拓扑的正常状态）。"""
+    net = _declared_dead_inh_net()
+    monkeypatch.setattr(dev_mod, "_declared_subnet_ids", lambda: frozenset())
+    d = DevelopmentDriver(net)
+    d.recycle_zero_neurons(time=1000, batch=10)
+    assert 300 not in net._recycled
+    assert net.neurons[300].threshold == 0.5
+    assert 301 in net._recycled, "对照组：普通低活性抑制应被回收"

@@ -485,6 +485,36 @@ def test_live_config_declares_bind_readout():
     assert sr._BIND_RESULT_SLOT_NID in sn[0]["neurons"]
 
 
+def test_live_config_drops_spurious_inh_edges():
+    """§8.20 上线事故回归：inh_0..3 被发育器重连出的 12 条越界边已声明删除。
+
+    现场：4 个 0 位抑制神经元 fire_count==0 → 被当死抑制重连，pop 掉声明边后
+    随机接到活跃兴奋（weight=-0.3）。修复后配置 `edges_drop` 显式声明这 12 条
+    边（加载时删除 + connect 拒绝重建），并且 inh 的声明出边只允许连数字槽。
+    """
+    import json
+    cfg_p = os.path.join(_HERE, "..", "..", "data", "snn_subnets.json")
+    if not os.path.exists(cfg_p):
+        pytest.skip("local data/ not present")
+    cfg = json.load(open(cfg_p, encoding="utf-8"))
+    drop = {(int(e["src"]), int(e["tgt"])) for e in cfg.get("edges_drop", [])}
+    spurious = {
+        (46205, 149), (46205, 6792), (46205, 705),
+        (46206, 6792), (46206, 705), (46206, 613),
+        (46207, 705), (46207, 613), (46207, 158),
+        (46208, 7175), (46208, 7173), (46208, 6482),
+    }
+    assert spurious <= drop, spurious - drop
+    edges = {(int(e["src"]), int(e["tgt"])) for e in cfg["edges"]}
+    digit_slots = set(range(46195, 46205))
+    for b, nid in sr._BIND_INH_NIDS.items():
+        tgts = {t for (s, t) in edges if s == nid}
+        assert tgts, "inh_%d 没有声明出边" % b
+        assert tgts <= digit_slots, (b, tgts - digit_slots)
+    # 声明删除的越界边恰好就是这 12 条（没有误删别的）
+    assert {p for p in drop if p[0] in sr._BIND_INH_NIDS.values()} == spurious
+
+
 # ── §8.20 上线回归：v2 chat 帧（带 _concept_vector）不注入数学槽 ──────
 
 def test_chat_math_slots_only_without_concept_vector(tmp_path, monkeypatch):

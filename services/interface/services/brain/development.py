@@ -103,6 +103,23 @@ def _declared_subnet_ids() -> frozenset:
     except Exception:
         return frozenset()
 
+
+def _is_declared_subnet_neuron(x) -> bool:
+    """声明式子网成员：neurons[].subnet != "" 或落在专属区（id_zones.SUBNET_ZONES）。
+
+    2027-01-01（§8.20 上线事故）：bind_readout 的 inh_0..3（46205-46208）由
+    snn_subnets.json 声明创建，拓扑是手写的（只接收对应 HOLD 位 + 抑制数字槽）。
+    发育器把「fire_count==0 的抑制」一律当死抑制重连（_fill_inhibition_gaps
+    先 pop 掉全部出边再随机接活跃兴奋 / _dead_inh_pool 复活 / 低活性回收），
+    结果声明边被删、生出 12 条 undeclared 边。声明式结构发育器不碰：
+    死抑制重连 / 复用 / 回收都先过这个守卫。
+    """
+    try:
+        return bool(getattr(x, "subnet", "")) or \
+            int(getattr(x, "id", -1)) in _declared_subnet_ids()
+    except Exception:
+        return False
+
 # 发育区边界：动态区 40-199（输入槽 40-99 / 输出槽 100-199）
 # 概念区 220+ 由 concept_registry 管理，不在发育驱动范围内
 _DEV_START = 40
@@ -629,7 +646,7 @@ class DevelopmentDriver:
             # 发育器不得把它当「休眠抑制」自动接入/接出——混入无关兴奋输入会
             # 让 0 位抑制误触发、把数字槽压灭。与 _pick_inh_targets 的
             # 「声明式子网专属区不当靶点」同一原则：声明式结构发育器不碰。
-            if getattr(x, "subnet", "") or x.id in _declared_subnet_ids():
+            if _is_declared_subnet_neuron(x):
                 continue
             # 方案 A：零放电死抑制（fire_count==0）即使有入边也重连
             is_dead = getattr(x, "fire_count", 0) == 0
@@ -848,6 +865,9 @@ class DevelopmentDriver:
             n for n in self.snn.neurons
             if getattr(n.neuron_type, "value", None) == "inh"
             and n.fire_count == 0
+            # 2027-01-01（§8.20 上线事故）：声明式子网（bind_readout 的 inh_0..3
+            # 等）不是死抑制——拓扑是手写的，重连会先 pop 掉声明出边再乱接。
+            and not _is_declared_subnet_neuron(n)
         ]
         _dead_cands.sort(
             key=lambda n: getattr(self.snn, "_registered_at", {}).get(n.id, 0))
@@ -1333,6 +1353,10 @@ class DevelopmentDriver:
                 # 抑制，fire_count 也是 0，但它们承担业务侧抑制，不是死抑制）
                 and n.id >= _DEV_START
                 and n.id not in self.snn._recycled
+                # 2027-01-01（§8.20 上线事故）：声明式子网成员永不进死抑制池
+                # （否则 _next_inh_id 会把它当可复用 ID 交给 _revive_dead_inh
+                # 清空入出边重连，声明边被删）。
+                and not _is_declared_subnet_neuron(n)
                 # 考察期：刚复活/刚补的抑制不算死抑制（否则同一周期反复复用，
                 # 幂等被破坏——实测 test_idempotent_when_satisfied created=200）。
                 # 注意：reg_at 可能是 0（time 从 0 起），不能靠真值判断，
@@ -1361,6 +1385,11 @@ class DevelopmentDriver:
         """
         try:
             n = self.snn.neurons[inh_id]
+            if _is_declared_subnet_neuron(n):
+                logger.warning(
+                    "development: refuse to revive declared subnet neuron %d",
+                    inh_id)
+                return 0
             n.threshold = 1.0
             n.membrane = 0.0
             n.is_firing = False
@@ -1449,6 +1478,10 @@ class DevelopmentDriver:
                     continue
                 if getattr(x, "fire_count", 0) > inh_floor:
                     continue  # 活跃抑制，保留
+                # 2027-01-01（§8.20 上线事故）：声明式子网成员不回收（fire_count==0
+                # 是手写拓扑的正常状态，不是低活性冗余）。
+                if _is_declared_subnet_neuron(x):
+                    continue
                 # 考察期：未满 grace 不回收（防误伤刚补的）
                 reg_at = getattr(snn, "_registered_at", {}).get(x.id, 0)
                 if reg_at and (time - reg_at) < recycle_grace:
