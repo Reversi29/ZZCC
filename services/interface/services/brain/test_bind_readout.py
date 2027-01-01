@@ -483,3 +483,35 @@ def test_live_config_declares_bind_readout():
     assert sn and len(sn[0]["neurons"]) == 29
     assert 46184 not in sn[0]["neurons"] and 46190 not in sn[0]["neurons"]
     assert sr._BIND_RESULT_SLOT_NID in sn[0]["neurons"]
+
+
+# ── §8.20 上线回归：v2 chat 帧（带 _concept_vector）不注入数学槽 ──────
+
+def test_chat_math_slots_only_without_concept_vector(tmp_path, monkeypatch):
+    """chat 帧带 `_concept_vector`（v2 coordinator 路径）不注入数学感知槽。
+
+    原因：v2 的数学概念由向量通道驱动（cArith233/cAdd234），`CONCEPT_NID`
+    那批概念神经元不放电 → `_fired_math_concepts` 返回 {} → chat.py 读成
+    「SNN 说这不是算式」→ 算术题回落成语块「你好呀」（上线实测回归）。
+    有概念向量时保持 None → 规则 solve（§8.19 行为）；纯文本 chat 才注入。
+    """
+    from models.brain import NeuralSignal
+    from services.brain import math_trainer as _mt
+    r = _fresh_region(tmp_path, monkeypatch)
+    monkeypatch.setattr(r, "_math_perception_enable", True, raising=False)
+    monkeypatch.setattr(r, "_ensure_math_circuit", lambda: True)
+    monkeypatch.setattr(r, "_math_perception_neurons", lambda text: [24003, 24004])
+    monkeypatch.setattr(_mt, "op_weights", lambda snn: {"add": 0.5})  # 已训练
+
+    sig_cv = NeuralSignal(type="chat", payload={
+        "question": "3加5等于几", "text": "3加5等于几",
+        "_concept_vector": {"arithmetic": 0.85, "math_add": 0.85}})
+    r._encode_signal(sig_cv)
+    assert r._last_math_slots == []
+    assert r._fired_math_concepts([]) is None        # 没参与 → 上层走规则 solve
+
+    sig_plain = NeuralSignal(type="chat", payload={
+        "question": "3加5等于几", "text": "3加5等于几"})
+    r._encode_signal(sig_plain)
+    assert r._last_math_slots == [24003, 24004]
+    assert r._fired_math_concepts([]) == {}          # 注入了但没概念放电 → SNN 说不是算式

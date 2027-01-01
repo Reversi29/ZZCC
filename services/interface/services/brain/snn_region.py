@@ -2007,12 +2007,20 @@ class SNNRegion:
         # 槽位强度统一走 input_neurons 的 strength，不额外改 gain，
         # 避免打乱既有 AND 门的阈值算术。
         self._last_math_slots = []
-        # 2027-01-01（§8.20 整合结构）：chat 也注入数学感知槽。
-        # 整合门 R 路（「要说结果」）由数学概念中继驱动，而 /snn/reply 的
-        # sig_type == "chat"、/ask 的 user_request 之前不注入 → 中继永不放电
-        # → 网内整合在真实聊天路径上永远不亮。非算式文本 encode 为空 →
-        # _math_perception_neurons 返回 [] → 普通聊天零变化。
-        if self._math_perception_enable and sig_type in ("text", "chat"):
+        # 2027-01-01（§8.20 整合结构）：chat 也注入数学感知槽（**仅当本帧没有
+        # v2 概念向量 `_concept_vector`**）。
+        # 整合门 R 路（「要说结果」）由数学中继驱动，而 /snn/reply 的
+        # sig_type == "chat" 之前不注入 → 中继永不放电 → 网内整合在真实聊天
+        # 路径上永远不亮。非算式文本 encode 为空 → _math_perception_neurons
+        # 返回 [] → 普通聊天零变化。
+        # 但 v2 路径（coordinator 带 `_concept_vector`）里数学概念由向量通道
+        # 驱动（cArith233/cAdd234），`_mt.CONCEPT_NID` 那批概念神经元不放电 →
+        # `_fired_math_concepts` 会返回 {}（被 chat.py 读成「SNN 说这不是算式」）
+        # → 算术题回落成语块「你好呀」（§8.20 上线实测回归）。所以有概念向量时
+        # 不注入数学槽，保持三态门 None → chat.py 走规则 solve（§8.19 行为）。
+        _has_cv = bool((signal.payload or {}).get("_concept_vector"))
+        if (self._math_perception_enable and sig_type in ("text", "chat")
+                and not _has_cv):
             _mtext = str((signal.payload or {}).get("text", "") or "")
             if _mtext and self._ensure_math_circuit():
                 _mslots = self._math_perception_neurons(_mtext)
