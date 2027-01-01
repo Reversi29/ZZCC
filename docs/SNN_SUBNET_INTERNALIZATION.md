@@ -1872,6 +1872,32 @@ _snn_bits_match(bits_value, result_text) -> True/False/None
 - `BRAIN_BIND_RESULT=0`（默认）：3+5 / 0+0 / 你好 的 decision 仍 `chat`、
   `chat_reply` 仍是语块（「你好」/「你好呀」），账本照记 `gate_fired=True, digit=八` —— 零回归。
 
+**线上灰度实调（2027-01-01 20:58，`.env` 加 `BRAIN_BIND_RESULT=1` 重建容器，
+`/snn/reply` 真调，room SNN 智能体，脚本 `/tmp/live_bind_gray.py`，结果 `/tmp/bind_gray_table.json`）**
+
+| 问句 | decision | conf | snn_bits.value | bits_match | body | event_id |
+| --- | --- | --- | --- | --- | --- | --- |
+| 3加5等于几 | **bind:result** | 0.8 | 8 | true | 结果是 八 | `$17d2d19c-2b44-48a8-a085-4e7b37812966` |
+| 1加1等于几 | **bind:result** | 0.8 | 2 | true | 结果是 二 | `$fc6af298-2c50-4e46-94fa-a58b20e4b63b` |
+| 0加0等于几 | **bind:result** | 0.8 | 0 | true | 结果是 零 | `$09e37eae-2481-4f58-a90a-55779291dcf1` |
+| 1加0等于几 | **bind:result** | 0.8 | 1 | true | 结果是 一 | `$95f4890c-db99-4659-a84d-37495c1a4d36` |
+| 2乘4等于几 | **bind:result** | 0.8 | 8 | true | 结果是 八 | `$3990768d-b00e-42ce-a05c-b85a3bcb9076` |
+| 3减1等于几 | **bind:result** | 0.8 | 2 | true | 结果是 二 | `$e5e3d765-f01e-4e36-a547-e1954742f9c1` |
+| 9加6等于几 | chat（回落） | 0.8 | 15 | true | 结果是 15 | `$82b3cefe-d270-4564-974e-4d50e4d341ea` |
+| 6加6等于几 | chat（回落） | 0.8 | 12 | true | 结果是 12 | `$e5f66fb5-8ad5-4f78-a209-3d6642e06c52` |
+| 你好 | chat | 0.8 | 0 | null | 你好 | `$ce5dd81f-2f66-4775-bbc7-ac0c7582de68` |
+| 报销 | chat | 0.8 | 0 | null | 同意 | `$754365b6-b5f1-4eb1-be9b-9ab7d0987365` |
+
+- 与 8.20.6 本地探针表 **10/10 一致**：0-9 范围 6 题全部 `bind:result` + 网内整句（中文数字），
+  10-15 两题回落 `chat` + 规则层阿拉伯数字，非算术两题 `chat` + 语块、`bits_match=null`。
+- 账本（`status.bind_readout`）：`enabled=true, replies=6, overrides=6`，`digits={零:3,八:7,一:2,二:2}`，
+  `last_override={mode:"bind", source:"bind_readout", digit:"二", digit_value:2, text:"结果是 二",
+  decision:"bind:result", overrode:"chat", overrode_neuron:37}`；启动后已 `applied` 6 子网、`errors=[]`、
+  `topology_diff.ok=true`（灰度期间无 `chat bind ... 不一致` / 超时告警）。
+- 关闭灰度：还原 `.env`（备份 `.env.bak_bind_gray_20270101_2057`）→ 重建容器 →
+  `enabled=false`、`topology_diff.ok=true`；复调 `3加5 → chat / 0.8 / 8 / true / 结果是 8`（回到 §8.19 行为）。
+  注：`bind_readout` 账本计数（windows/gate/digit/replies/overrides）随存档/统计持久化，重启后不清零。
+
 ### 8.20.7 诚实边界
 
 1. **SNN 仍不算数值**：位值由 `arithmetic.solve`（规则层）求值后注入 S_i + bit_valid；
