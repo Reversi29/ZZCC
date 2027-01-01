@@ -141,3 +141,28 @@ def test_declared_edge_pairs_reads_config(monkeypatch, tmp_path):
         '"subnets":[]}', encoding="utf-8")
     monkeypatch.setenv("BRAIN_SNN_SUBNET_CONFIG", str(p))
     assert dev_mod._declared_edge_pairs() == frozenset({(250, 300)})
+
+
+def test_declared_edge_pairs_survives_schema_error(monkeypatch, tmp_path):
+    """配置有 schema 错误时仍能读出声明边（2027-01-01 线上事故回归）。
+
+    同一条边同时出现在 edges 与 edges_drop → load_subnet_config 抛 ValueError；
+    旧实现整函数返回空集 → 冻结失效 → 3 条中继边 step 被改到 5。
+    现在直接读原始 JSON，schema 非法只影响「应用」，不影响「冻结」。
+    """
+    p = tmp_path / "subnets_bad.json"
+    p.write_text(
+        '{"version":1,"edges":[{"src":250,"tgt":300,"weight":0.45,"step":1}],'
+        '"edges_drop":[{"src":250,"tgt":300}],"subnets":[]}', encoding="utf-8")
+    monkeypatch.setenv("BRAIN_SNN_SUBNET_CONFIG", str(p))
+    assert dev_mod._declared_edge_pairs() == frozenset({(250, 300)})
+
+
+def test_declared_edge_pairs_bad_json_returns_empty(monkeypatch, tmp_path):
+    """文件不是合法 JSON / 不存在 → 空集（不抛、不冻结）。"""
+    p = tmp_path / "broken.json"
+    p.write_text("{not json", encoding="utf-8")
+    monkeypatch.setenv("BRAIN_SNN_SUBNET_CONFIG", str(p))
+    assert dev_mod._declared_edge_pairs() == frozenset()
+    monkeypatch.setenv("BRAIN_SNN_SUBNET_CONFIG", str(tmp_path / "nope.json"))
+    assert dev_mod._declared_edge_pairs() == frozenset()

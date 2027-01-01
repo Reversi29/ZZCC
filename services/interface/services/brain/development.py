@@ -54,10 +54,16 @@ def _declared_edge_pairs() -> frozenset:
     声明 step=1，但端点在概念区、无放电证据 → 被 `_evolve_steps` 按权重分位
     改到 step 5（脉冲 5 拍后才到，中继永远凑不够阈值）。凡在配置 `edges` 里
     声明过的边，step 是手写时序的一部分，一律不参与步长演化。
-    读取失败返回空集（宁可不冻结也不让发育崩）。
+
+    2027-01-01（线上事故复盘）：原先走 `load_subnet_config` 做完整 schema 校验，
+    一旦配置本身有 schema 错误（如同一条边同时出现在 `edges` 与 `edges_drop`），
+    它抛 ValueError → 本函数返回空集 → 冻结集瞬间失效，发育器把 3 条声明边
+    从 step 1 改回 5。故改为**直接读原始 JSON**（不做 schema 校验），配置非法
+    只影响「应用」，不该影响「冻结」。仅当文件缺失/JSON 不可解析时返回空集。
     """
     try:
-        from services.brain.snn_subnet_config import load_subnet_config, DEFAULT_FILENAME
+        import json as _json
+        from services.brain.snn_subnet_config import DEFAULT_FILENAME
         env = (os.environ.get("BRAIN_SNN_SUBNET_CONFIG", "") or "").strip()
         if env:
             path = env
@@ -70,12 +76,15 @@ def _declared_edge_pairs() -> frozenset:
                 if os.path.isdir(local):
                     d = local
             path = os.path.join(d, DEFAULT_FILENAME)
-        cfg = load_subnet_config(path)
-        if not cfg:
+        if not os.path.exists(path):
+            return frozenset()
+        with open(path, "r", encoding="utf-8") as f:
+            raw = _json.load(f)
+        if not isinstance(raw, dict):
             return frozenset()
         return frozenset(
             (int(e["src"]), int(e["tgt"]))
-            for e in (cfg.get("edges") or [])
+            for e in (raw.get("edges") or [])
             if isinstance(e, dict) and "src" in e and "tgt" in e
         )
     except Exception:
