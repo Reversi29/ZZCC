@@ -728,16 +728,17 @@ _STATIC_OUTPUT_SLOTS: Dict[str, int] = {
 
 
 def _bind_result_enabled() -> bool:
-    """整合输出开关（BRAIN_BIND_RESULT，默认 off）。
+    """整合输出开关（BRAIN_BIND_RESULT，默认 on；2027-01-02 灰度转正）。
 
-    off：整块静态拓扑照常运行（G/数字槽会放电、账本照记），但 decision 不改、
-    不产出整合整句 → 零回归（既有算术分支回复不变）。
-    on ：G 亮 ∧ 数字槽亮 → decision = bind:result，表达层产出整句
-         「结果是 八」（由网内「结果是」槽 + 数字槽拼出，不再走外部
-         f"结果是 {arith}" 格式化）。
+    on（默认）：G 亮 ∧ 数字槽亮 → decision = bind:result，表达层产出整句
+        「结果是 八」（由网内「结果是」槽 + 数字槽拼出，不再走外部
+        f"结果是 {arith}" 格式化）；账本照记。
+    off（显式 BRAIN_BIND_RESULT=0/false/...）：整块静态拓扑照常运行
+        （G/数字槽会放电、账本照记），但 decision 不改、不产出整合整句
+        → 回到 §8.19 行为（chat + 外部格式化）。
     每次重读环境变量（便于测试 monkeypatch / 热切换）。
     """
-    return os.environ.get("BRAIN_BIND_RESULT", "0").strip().lower() in (
+    return os.environ.get("BRAIN_BIND_RESULT", "1").strip().lower() in (
         "1", "true", "yes", "on")
 
 # ── 位值进决策（语义开关，2027-01-01，默认 off，零回归）──────────────
@@ -3383,7 +3384,7 @@ class SNNRegion:
         「结果是 八」= 语言槽（lexeme:结果是）文本 + 数字槽（lexeme:八）文本，
         由本窗真正放电的槽拼出（不再由外部 f"结果是 {arith}" 格式化）。
         返回 True 表示已产出整合表达（调用方不再走语块竞争）。
-        开关 BRAIN_BIND_RESULT=0（默认）或账本无「G 亮 ∧ 有数字」→ False。
+        开关关闭（BRAIN_BIND_RESULT=0）或账本无「G 亮 ∧ 有数字」→ False。
         """
         if not _bind_result_enabled():
             return False
@@ -3432,7 +3433,7 @@ class SNNRegion:
         """
         if self.lexeme is None or result is None:
             return
-        # 整合输出（BRAIN_BIND_RESULT=1）：G 亮 ∧ 数字字槽亮 → 整句「结果是 八」
+        # 整合输出（BRAIN_BIND_RESULT 默认 on）：G 亮 ∧ 数字字槽亮 → 整句「结果是 八」
         # （网内「结果是」槽 + 数字槽拼出；优先于语块竞争/种子降级）。
         try:
             if self._attach_bind_reply(result, outputs, window_fires):
@@ -5551,7 +5552,7 @@ class SNNRegion:
                 except Exception:
                     pass
 
-        # 整合输出（BRAIN_BIND_RESULT=1，2027-01-01 Phase 1+2）：G 亮 ∧ 数字字槽亮
+        # 整合输出（BRAIN_BIND_RESULT 默认 on，2027-01-01 Phase 1+2）：G 亮 ∧ 数字字槽亮
         # → 决策写成 bind:result（整句「结果是 八」由表达层按本窗放电槽拼出，
         # 见 _attach_bind_reply）；原竞争胜者留档供审计。
         if (_bind_result_enabled() and isinstance(_bind_rd, dict)
@@ -9063,8 +9064,8 @@ class SNNRegion:
 
         与 logic_bit_readout 同模式：**只记账**（窗口口径，不读历史
         last_fire_time）；返回值随 ``memory_updates["bind_readout"]`` 交上层。
-        decision 的改写（bind:result）与整句产出只在 ``BRAIN_BIND_RESULT=1``
-        时生效（见 ``_bind_result_enabled``）。
+        decision 的改写（bind:result）与整句产出只在 ``BRAIN_BIND_RESULT``
+        开启（默认 on）时生效（见 ``_bind_result_enabled``）。
 
         字段：gate_fired（bind:result 槽本窗放电 = G 亮过）、l_fired / r_fired /
         valid_fired（三路观测）、digit / digit_nid / digit_value（哪个数字字槽

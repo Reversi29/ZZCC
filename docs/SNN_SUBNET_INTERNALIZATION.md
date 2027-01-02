@@ -1814,7 +1814,8 @@ _snn_bits_match(bits_value, result_text) -> True/False/None
   digit / digit_nid / digit_value / digits_fired / text`；`_stats["bind_readout_*"]`
   记窗数 / G 亮窗数 / 数字槽亮窗数 / 各字计数 / 值分布 / last；`status()["bind_readout"]`
   同源暴露（含 `enabled / replies / overrides / last_override`）。
-- **开关** `_bind_result_enabled()` 读 `BRAIN_BIND_RESULT`（默认 off，每次重读 env）。
+- **开关** `_bind_result_enabled()` 读 `BRAIN_BIND_RESULT`（默认 on；2027-01-02 灰度转正，
+  显式 `0/false` 关闭；每次重读 env）。
 - **`_decode_output`**：on 且 `gate_fired ∧ digit` → `decision = "bind:result"`，
   `decision_slot = {mode:"bind", source:"bind_readout", digit, digit_value, text,
   overrode, overrode_neuron}`，`_stats["bind_result_overrides|last"]` 留档；
@@ -1905,7 +1906,9 @@ _snn_bits_match(bits_value, result_text) -> True/False/None
 2. **数字字槽只覆盖 0-9**：10-15（6+6=12、9+6=15）G 亮但无数字槽 → `digit=None`
    → decision 保持 `chat` → `snn_reply` 回落规则层 `结果是 {arith}`。要覆盖 10-15
    需两位数字组合（Phase 3）。
-3. **默认 off**：`BRAIN_BIND_RESULT` 不设 → 决策与回复与 §8.19 完全一致；灰度时再开。
+3. **默认 on（2027-01-02 灰度转正）**：不设 `BRAIN_BIND_RESULT` 即开启（G 亮 ∧ 数字槽 →
+   `bind:result` + 网内整句）；显式 `BRAIN_BIND_RESULT=0` 可回到 §8.19 行为（`chat` +
+   规则层 `结果是 {arith}`）。只覆盖 0-9；非算术句不触发（扩样本 30/30，见 §8.20.11）。
 
 ### 8.20.8 单测与回归
 
@@ -1966,7 +1969,7 @@ _snn_bits_match(bits_value, result_text) -> True/False/None
     加载时删除 + `connect` 拒绝重建 + `topology_diff` 不算 undeclared。
 - **验证（重启后）**：`applied=['clock','readout','latch','logic_bit','logic_bit2',
   'bind_readout']`、`errors=[]`、`topology_diff.ok=true`（`edges_missing=[] /
-  edges_undeclared=[] / neuron_mismatch=[]`）、`bind_readout.enabled=false`（默认 off）、
+  edges_undeclared=[] / neuron_mismatch=[]`）、`bind_readout.enabled=false`（当时默认 off）、
   存档中 46205-46208 阈值 0.5、出边只有数字槽 46195-46204；实调 3加5 / 2乘4 / 1加0 / 你好
   同 §8.20.9 表。注：启动后第一次实调遇 coordinator `snn timeout (2594ms > 2000ms)`
   → 降级 `decision=no_action/conf=0/snn_bits=null/body=结果是 8`（冷启动瞬时，非回归），
@@ -1975,3 +1978,78 @@ _snn_bits_match(bits_value, result_text) -> True/False/None
   `_dead_inh_pool` 排除 / `_revive_dead_inh` 拒绝 / `recycle_zero_neurons` 跳过）→ **16 passed**；
   `test_bind_readout.py` 29→**30 passed**（+ `test_live_config_drops_spurious_inh_edges`）；
   回归 12 文件 **314 passed / 1 skipped**。
+
+### 8.20.11 灰度转正（2027-01-02）：扩样本 30 条实调 → `BRAIN_BIND_RESULT` 默认 on
+
+- **扩样本灰度实调**（`.env` 加 `BRAIN_BIND_RESULT=1` 重建容器后 `/snn/reply` 真调，脚本
+  `/tmp/live_bind_expand.py`，结果 `/tmp/bind_expand_table.json`）：**30/30 符合预期**——
+  算术 0-9 共 15 题全部 `bind:result` + 网内中文整句（`bits_match=true`）；算术 10-15 共 4 题回落
+  `chat`（阿拉伯数字 `结果是 12/15`）；含数字业务句 6 / 长句 2 / 闲聊 3 共 11 题**无一被
+  `bind:result` 覆盖**（`chat` 或 `no_action`，`snn_bits=0/null`）。
+
+
+| 组 | 问句 | decision | conf | bits | body | event_id |
+| --- | --- | --- | --- | --- | --- | --- |
+| A | 3加5等于几 | bind:result | 0.8 | 8 | 结果是 八 | `$66e4196a-9dc7-4ff2-a325-89e7b4723cb7` |
+| A | 1加1等于几 | bind:result | 0.8 | 2 | 结果是 二 | `$6d696a5e-910c-4fdb-bb96-1edfe9941dd6` |
+| A | 0加0等于几 | bind:result | 0.8 | 0 | 结果是 零 | `$e7e47a36-d2e4-420d-ba45-9c610d6f2753` |
+| A | 1加0等于几 | bind:result | 0.8 | 1 | 结果是 一 | `$6a0db310-6af7-42bc-8055-386ab2f263ed` |
+| A | 2乘4等于几 | bind:result | 0.8 | 8 | 结果是 八 | `$1949f598-a1f2-4ea0-9a21-a8065807aa25` |
+| A | 3减1等于几 | bind:result | 0.8 | 2 | 结果是 二 | `$315ee652-cf64-4cf2-9e79-6fc2674e5c24` |
+| A | 4加2等于几 | bind:result | 0.8 | 6 | 结果是 六 | `$af3d4ef7-a585-4acf-82a2-9fa7c31e9749` |
+| A | 5减5等于几 | bind:result | 0.8 | 0 | 结果是 零 | `$450c74fa-e8e7-4668-84c3-7376fa5e9fd2` |
+| A | 2加2等于几 | bind:result | 0.8 | 4 | 结果是 四 | `$69eacf07-9790-4793-993d-ee9c7514edb7` |
+| A | 3乘3等于几 | bind:result | 0.8 | 9 | 结果是 九 | `$51ea64e3-1fec-49cb-8799-b46d539d3dda` |
+| A | 4加4等于几 | bind:result | 0.8 | 8 | 结果是 八 | `$33e234f3-7821-4749-954b-c400ac950ac3` |
+| A | 6减2等于几 | bind:result | 0.8 | 4 | 结果是 四 | `$c545a459-a7c0-4794-80cd-378a3a8243d4` |
+| A | 7减3等于几 | bind:result | 0.8 | 4 | 结果是 四 | `$f5e06c29-30d5-4ea0-be8d-07510ccf613d` |
+| A | 2乘2等于几 | bind:result | 0.8 | 4 | 结果是 四 | `$4bb5bf09-4199-4e96-a614-af4903164073` |
+| A | 5加3等于几 | bind:result | 0.8 | 8 | 结果是 八 | `$5535c5b1-9d8d-43f7-9945-e2854e5adfaf` |
+| B | 9加6等于几 | chat | 0.8 | 15 | 结果是 15 | `$d01cb24c-34e9-45fc-b912-d27c585abcda` |
+| B | 6加6等于几 | chat | 0.8 | 12 | 结果是 12 | `$20e10966-98c7-42ea-8338-b3acd4b5adbd` |
+| B | 8加7等于几 | chat | 0.8 | 15 | 结果是 15 | `$65d4a06f-9e26-42fe-b6ed-9bda2ddc597a` |
+| B | 7加8等于几 | chat | 0.8 | 15 | 结果是 15 | `$7edf0f06-0e21-4d37-8b01-f357c6a6d5e4` |
+| C | 帮我报销 300 元 | chat | 0.8 | 0 | 同意 | `$a06867c4-5cb1-4c7b-a739-de48415f9a4b` |
+| C | 请审批 500 元报销 | chat | 0.8 | 0 | 通过 | `$608d08a7-543e-439e-80fd-0428e7bbaec9` |
+| C | 会议室 3 楼 5 号 | chat | 0.8 | 0 | 会议安排如下 | `$6786d4f3-a1b2-4687-9dff-c4c74179d91c` |
+| C | 我买了 3 个苹果花了 15 元 | chat | 0.8 | 0 | 今天天气怎么样 | `$d632b0e8-62d2-4060-a686-0ccac4dd9ecc` |
+| C | 今天气温 8 度 | chat | 0.8 | 0 | 今天天气怎么样 | `$87921db7-1d36-4cbd-aafc-ca736cd08390` |
+| C | 这个项目有 6 个阶段 | chat | 0.8 | 0 | 项目 | `$dc67be5e-8d6c-4a2a-8738-c619de5f45f6` |
+| D | 我们团队下周要去上海出差三天，预算大概两千元，请帮我安排一下行程 | no_action | 0.0 | None | （JSON，snn_bits=null） | `$21a6121a-70ef-4494-9b46-a374ef176b3e` |
+| D | 请把昨天的会议纪要整理一下发给所有参会同事 | chat | 0.8 | 0 | 会议时间已更新 | `$3c165444-ebc9-4f9e-815a-ffc69c835f6c` |
+| E | 你好 | chat | 0.8 | 0 | 你好 | `$12311d57-8379-47d4-b7a2-28298f516537` |
+| E | 谢谢 | chat | 0.8 | 0 | 不客气 | `$3cfdb24f-73ef-4c09-bca6-11ba0e05cf29` |
+| E | 报销 | chat | 0.8 | 0 | 同意 | `$b7eaf54e-94ef-4e9b-84cd-1a1a09bf49fd` |
+
+- 账本增量：`replies 6→21`、`overrides 6→21`（**+15 恰为组 A 题数**，组 B-E 零 override），
+  `digits` +15：`零+2（0加0/5减5）、一+1、二+2、四+4、六+1、八+4、九+1`。
+
+- **长句超时与开关无关（对照实验）**：灰度下第 1 条长句（团队出差行程）遇
+  `region snn timeout after 2364ms (budget 2000ms)` → 降级 `no_action / conf 0 / snn_bits null`；
+  关灰度后（`.env` 还原重建）同句复跑 5183ms `chat 0.8`，第 2 条长句（会议纪要）耗时 55447ms
+  `no_action`（`snn timeout after 54974ms`，coordinator slow 54977ms，snn_aux=3003ms）。
+  两种模式下长句均偶发超时 → 属既有 coordinator 慢路径（长句语义/SNN 慢），非 bind 回归；
+  灰度期间无 `chat bind ... 不一致` 告警。
+
+- **转正改动**：`_bind_result_enabled()` 默认 `"0"` → `"1"`（显式 `0/false` 仍可关闭，每次重读 env）；
+  `test_bind_readout.py`：`test_bind_result_enabled_env` 默认改断言 True、
+  `test_decode_output_off_keeps_decision` / `test_attach_bind_reply_off_returns_false` 改显式
+  `BRAIN_BIND_RESULT=0`、新增 `test_attach_bind_reply_default_on` → **31 passed**；
+  回归 12 文件（bind_readout / logic_bit_readout / bit_triggers / development_subnet_guard /
+  snn_latch / snn_subnet_config / subnet_topology_diff / math_concept_gate / cultivate_chain /
+  chat_snn_bits / inhibition_fill / inhibitory_balance）**341 passed / 1 skipped**。
+
+- **上线**：`docker compose build nebula-interface && docker compose up -d --no-deps nebula-interface`
+  （`.env` 不含 `BRAIN_BIND_RESULT`，容器 env 无该变量）→ `bind_readout.enabled=true`、
+  `applied` 6 子网（clock/readout/latch/logic_bit/logic_bit2/bind_readout）、`errors=[]`、
+  `topology_diff.ok=true`。
+
+- **转正后复核（不设任何环境变量）**：`3加5→bind:result 结果是 八/8`、`0加0→零/0`、
+  `2乘4→八/8`、`4加2→六/6`（conf 0.8，bits_match=true）；`9加6→chat 结果是 15`；
+  `帮我报销 300 元→chat 同意`、`会议室 3 楼 5 号→chat 会议安排如下`、`你好→你好`、
+  `谢谢→不客气`；账本 `replies/overrides 21→25`（+4 恰为 4 道 bind 题），
+  `last_override={mode:"bind", digit:"六", digit_value:6, text:"结果是 六", decision:"bind:result",
+  overrode:"chat", overrode_neuron:37}`；期间无 `snn timeout` / `不一致` 告警。
+
+- **回退开关**：`.env` 写 `BRAIN_BIND_RESULT=0` 重建容器即回到 §8.19 行为
+  （`chat` + 规则层 `结果是 {arith}`；单测 off 两例覆盖）。

@@ -1265,7 +1265,7 @@ async def snn_reply(
         # 这是 SNN 自己学会的回复，不再用 JSON 结构化字符。
         lexeme_text = None
         lexeme_id = None
-        # 网内整合整句（§8.20，BRAIN_BIND_RESULT=1）：chat_reply 的 params 带
+        # 网内整合整句（§8.20，BRAIN_BIND_RESULT 默认 on）：chat_reply 的 params 带
         # bind=True → 文本是网内「结果是 + 数字字」拼出的整句，不是外部 demo。
         _bind_params = None
         for _a in (cognition.actions or []):

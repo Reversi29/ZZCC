@@ -4,7 +4,7 @@
 覆盖：
   - 常量与线上拓扑一致（bit1/bit0 读出链、数字字槽 46195-46204、inh 46205-46208、
     bit_valid 46209 / bind_l 46210 / 结果是 46211 / bind_g 46212 / bind:result 46213）；
-  - `_bind_result_enabled()`（BRAIN_BIND_RESULT，默认 off）；
+  - `_bind_result_enabled()`（BRAIN_BIND_RESULT，默认 on，显式 0 关闭）；
   - `_record_bind_readout` 账本（窗口口径：G 亮 ∧ 数字槽 → text「结果是 X」）；
   - `_decode_output`：off 零回归；on 时 G 亮 ∧ 数字 → decision=bind:result；
   - `_attach_bind_reply` / `_attach_lexeme_reply` 优先走整合整句；
@@ -97,8 +97,9 @@ def test_internal_lexemes_and_structural_decisions():
 # ── 开关 ───────────────────────────────────────────────────────────
 
 def test_bind_result_enabled_env(monkeypatch):
+    # 2027-01-02 灰度转正：不设环境变量 = 默认 on
     monkeypatch.delenv("BRAIN_BIND_RESULT", raising=False)
-    assert sr._bind_result_enabled() is False
+    assert sr._bind_result_enabled() is True
     for on in ("1", "true", "YES", " on ", "True"):
         monkeypatch.setenv("BRAIN_BIND_RESULT", on)
         assert sr._bind_result_enabled() is True, on
@@ -201,8 +202,8 @@ def test_ledger_never_raises():
 # ── _decode_output：off 零回归 / on 写 bind:result ──────────────────
 
 def test_decode_output_off_keeps_decision(tmp_path, monkeypatch):
-    """默认 off：G 亮 + 数字槽亮也照记账本，但 decision 不变、decision_slot=None。"""
-    monkeypatch.delenv("BRAIN_BIND_RESULT", raising=False)
+    """显式 off（BRAIN_BIND_RESULT=0）：G 亮 + 数字槽亮照记账本，但 decision 不变。"""
+    monkeypatch.setenv("BRAIN_BIND_RESULT", "0")
     r = _fresh_region(tmp_path, monkeypatch)
     out_nid = next(n.id for n in r.snn.neurons
                    if n.neuron_type == NeuronType.OUTPUT
@@ -291,12 +292,23 @@ def _bind_ledger(**kw):
 
 
 def test_attach_bind_reply_off_returns_false(monkeypatch):
-    monkeypatch.delenv("BRAIN_BIND_RESULT", raising=False)
+    monkeypatch.setenv("BRAIN_BIND_RESULT", "0")
     r = _light()
     r._last_bind_readout = _bind_ledger()
     res = SimpleNamespace(decision="chat", actions=[])
     assert r._attach_bind_reply(res, {}) is False
     assert res.decision == "chat" and res.actions == []
+
+
+def test_attach_bind_reply_default_on(monkeypatch):
+    """灰度转正（2027-01-02）：不设 BRAIN_BIND_RESULT 即开启整合整句。"""
+    monkeypatch.delenv("BRAIN_BIND_RESULT", raising=False)
+    r = _light()
+    r._last_bind_readout = _bind_ledger()
+    res = SimpleNamespace(decision="chat", actions=[])
+    assert r._attach_bind_reply(res, {}) is True
+    assert res.decision == "bind:result"
+    assert res.actions[-1].params["reply_text"] == "结果是 八"
 
 
 def test_attach_bind_reply_on_appends_chat_reply(monkeypatch):
