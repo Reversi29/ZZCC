@@ -676,10 +676,12 @@ _READOUT_ONLY_DECISIONS = frozenset(
     str(_c["concept"]) for _c in _BIT_READOUTS.values())
 
 # ── 整合结构（2027-01-01 Phase 1+2：bind.result 真 AND 门 + 数字字槽）────────
+# 2027-01-02 泛化：模板表 `_BIND_TEMPLATES`（bind:<X>）；Phase 3：两位数字字槽
+# 十…十五（10-15）。原 bind:result 链（下）是模板表里的 "result" 一项：
 # 逻辑脑区（位读出）与语言脑区（语块）在网内汇合：
 #
 #   L（bind_l 46210）: 逻辑侧「有结论」= bit_valid 46209(1.2) ∨ 4 位槽_out(0.5)
-#                      ∨ 10 数字槽(0.5) ∨ 数学概念中继 45154/45461/45510(0.5)
+#                      ∨ 16 数字槽(0.5) ∨ 数学概念中继 45154/45461/45510(0.5)
 #                      —— 中继/槽单路亚阈（<1.0），必须有真读出才放电
 #   R（lexeme:结果是 46211）: 语言侧「要说结果」= 算术中继 45153/45154/45461/45510
 #                      （1.2，任一算术帧即亮）
@@ -707,24 +709,93 @@ _BIND_HOLD_NIDS: Dict[int, int] = {0: 46190, 1: 46184, 2: 45271, 3: 45270}
 _DIGIT_CHARS = "零一二三四五六七八九"
 _DIGIT_SLOTS: Dict[int, str] = {46195 + i: c for i, c in enumerate(_DIGIT_CHARS)}
 _DIGIT_TEXT_PREFIX = "结果是"
+
+# ── Phase 3（2027-01-02）：两位数字字槽 十…十五（覆盖 10-15）──────────────
+# 4 位二进制读出的 10-15 无法按「十位/个位」拆回位模式（11=1011 的低三位是 3
+# 而不是 1，没有 4 位 BCD），所以网内用 6 个两位整词槽（十/十一/…/十五）各配
+# 自己的位模式，机制与 0-9 完全同一条公式：
+#   threshold = 2.5 × (popcount(v) − 0.6)
+#   （十 3.5 / 十一 6.0 / 十二 3.5 / 十三 6.0 / 十四 6.0 / 十五 8.5）
+#   该位=1 → hold_b 2.5/step2（位齐才过阈）；该位=0 → inh_b 10.0/step1 压灭。
+# id 取建网时主网尾 num_neurons=47130 顺序分配（声明在 data/snn_subnets.json，
+# 见 id_zones 的 bind.templates 区）。
+_BIND_TEEN_TEXTS = ("十", "十一", "十二", "十三", "十四", "十五")
+_BIND_TEEN_BASE_NID = 47130
+_BIND_TEEN_SLOTS: Dict[int, str] = {
+    _BIND_TEEN_BASE_NID + i: t for i, t in enumerate(_BIND_TEEN_TEXTS)}
+# 数字/两位数字字槽统一表：nid → (文本, 数值)，值 0-15。
+_BIND_WORD_SLOTS: Dict[int, "Tuple[str, int]"] = {
+    **{nid: (c, i) for i, (nid, c) in enumerate(sorted(_DIGIT_SLOTS.items()))},
+    **{nid: (t, 10 + i)
+       for i, (nid, t) in enumerate(sorted(_BIND_TEEN_SLOTS.items()))},
+}
+
+# ── 泛化 bind:<X> 模板（2027-01-02）：模板表 ─────────────────────────
+# 每个模板 = 一条「L ∧ R → G → 输出槽」的整合链：
+#   L（逻辑侧「有结论」）= 共享 bind_l 46210（bit_valid / 位槽 / 数字槽 / 数学中继）
+#   R（语言侧「要说结果」）= 模板自己的词槽 lexeme:<引导语>
+#   G（真 AND 门）= L 0.6 + R 0.6 → 输出槽 bind:<X>；result 的 G decay 1.0，
+#   sum 的 G decay 0.85（L 先亮、R 晚一步时 0.6 + 0.6×0.85 = 1.11 仍可过阈，
+#   又不让 L 二次放电的残膜累积成假 G）
+# 表序 = 优先级（靠前先选）：语言线索更具体的模板在前。
+#   result: R = lexeme:结果是（46211）← 算术中继 45153/45154/45461/45510
+#           （任一算术帧即亮）；G 46212 → bind:result 46213
+#   sum   : R = lexeme:一共（47136）← 文字线索输入槽 47139（一共/总共/合计/
+#           加总/求和 → 1.2）；G 47137 → bind:sum 47138
+# 两个模板共享 L 与数字字槽：谁亮取决于 R（「要说哪句引导语」）。
+_BIND_SUM_R_NID = 47136           # output 槽，动作名 lexeme:一共
+_BIND_SUM_GATE_NID = 47137        # bind:sum 的 G（exc，thr 1.0，decay 0.85）
+_BIND_SUM_SLOT_NID = 47138        # output 槽，动作名 bind:sum
+_BIND_SUM_CUE_NID = 47139         # 线索输入槽（input，thr 0.5）
+_BIND_SUM_CUES = ("一共", "总共", "合计", "加总", "求和")
+_BIND_TEMPLATES: Dict[str, Dict[str, Any]] = {
+    "sum": {
+        "decision": "bind:sum",
+        "r_nid": _BIND_SUM_R_NID,
+        "r_lexeme": "lexeme:一共",
+        "prefix": "一共",
+        "gate_nid": _BIND_SUM_GATE_NID,
+        "out_nid": _BIND_SUM_SLOT_NID,
+        "l_nid": _BIND_L_NID,
+    },
+    "result": {
+        "decision": "bind:result",
+        "r_nid": _BIND_R_SLOT_NID,
+        "r_lexeme": "lexeme:结果是",
+        "prefix": _DIGIT_TEXT_PREFIX,
+        "gate_nid": _BIND_GATE_NID,
+        "out_nid": _BIND_RESULT_SLOT_NID,
+        "l_nid": _BIND_L_NID,
+    },
+}
 _BIND_DECISION_PREFIX = "bind:"
 _BIND_DECISION_NAME = "bind:result"
-_BIND_DECISIONS = frozenset({_BIND_DECISION_NAME})
-# 内部语块槽：只作整合结构的中间词（「结果是」/数字字），**不单独当回复**——
-# 不进语块竞争（_fired_lexeme_scores 跳过）、不当选 argmax。
+_BIND_DECISIONS = frozenset(
+    str(_t["decision"]) for _t in _BIND_TEMPLATES.values())
+# 内部语块槽：只作整合结构的中间词（模板引导语 + 数字/两位数字字），
+# **不单独当回复**——不进语块竞争（_fired_lexeme_scores 跳过）、不当选 argmax。
 _INTERNAL_LEXEMES = frozenset(
-    {"lexeme:结果是"} | {f"lexeme:{c}" for c in _DIGIT_CHARS})
-# 结构化动作名（位读出槽 + bind + 内部语块槽）：参与竞争分但不进 argmax。
+    {str(_t["r_lexeme"]) for _t in _BIND_TEMPLATES.values()}
+    | {f"lexeme:{_txt}" for _txt, _v in _BIND_WORD_SLOTS.values()})
+# 结构化动作名（位读出槽 + bind 模板输出 + 内部语块槽）：参与竞争分但不进 argmax。
 _STRUCTURAL_DECISIONS = (
     _READOUT_ONLY_DECISIONS | _BIND_DECISIONS | _INTERNAL_LEXEMES)
 # 声明式静态输出槽（动作名 → nid）：由 data/snn_subnets.json 声明创建，
 # 不走动态槽分配（_ensure_dynamic_output_slot），但必须登记进 output_registry
 # 才能被 _decision_for_output / status 识别。
 _STATIC_OUTPUT_SLOTS: Dict[str, int] = {
-    **{f"lexeme:{c}": nid for nid, c in _DIGIT_SLOTS.items()},
-    "lexeme:结果是": _BIND_R_SLOT_NID,
-    _BIND_DECISION_NAME: _BIND_RESULT_SLOT_NID,
+    **{f"lexeme:{_txt}": nid for nid, (_txt, _v) in _BIND_WORD_SLOTS.items()},
+    **{str(_t["r_lexeme"]): int(_t["r_nid"])
+       for _t in _BIND_TEMPLATES.values()},
+    **{str(_t["decision"]): int(_t["out_nid"])
+       for _t in _BIND_TEMPLATES.values()},
 }
+
+
+def _bind_sum_cue(text: str) -> bool:
+    """整合模板 bind:sum 的文字线索（2027-01-02）：一共/总共/合计/加总/求和。"""
+    _t = str(text or "")
+    return any(c in _t for c in _BIND_SUM_CUES)
 
 
 def _bind_result_enabled() -> bool:
@@ -2031,6 +2102,24 @@ class SNNRegion:
                         if _nid not in neurons:
                             neurons.append(_nid)
 
+        # ── 整合模板 R 路文字线索（2027-01-02 §8.21 模板泛化）──
+        # 「一共/总共/合计/加总/求和」→ 线索输入槽（47139）→ R 槽 lexeme:一共
+        # （1.2）→ G_sum（L 0.6 + R 0.6）→ bind:sum。只是语言线索，不是算式
+        # 判定：没有算术帧（L 路不亮）时 G 不亮，只有 R 槽亮（结构化槽，不进
+        # argmax）→ 普通聊天零影响。
+        self._last_bind_cue = []
+        if sig_type in ("text", "chat"):
+            _ctext = str((signal.payload or {}).get("text", "") or "")
+            if _ctext and _bind_sum_cue(_ctext):
+                try:
+                    _cnid = int(_BIND_SUM_CUE_NID)
+                    if (_cnid < len(self.snn.neurons)
+                            and _cnid not in neurons):
+                        neurons.append(_cnid)
+                        self._last_bind_cue = [_cnid]
+                except Exception:
+                    pass
+
         _out = neurons or [10]  # 默认 noise
         # 文字流公开摘要：最近一次编码的输入神经元（供看板可视化）
         self._last_text_neurons = list(_out)
@@ -2690,7 +2779,8 @@ class SNNRegion:
         return frame
 
     def _register_static_output_slots(self) -> int:
-        """登记声明式静态输出槽（整合结构：数字字槽 / 「结果是」/ bind:result）。
+        """登记声明式静态输出槽（整合结构：数字/两位数字字槽 / 模板引导语槽 /
+        bind:<X> 输出槽）。
 
         这些槽由 data/snn_subnets.json 的 neurons 声明创建（固定 nid，不经
         _ensure_dynamic_output_slot 分配），必须登记进 output_registry 才能被
@@ -3379,27 +3469,31 @@ class SNNRegion:
 
     def _attach_bind_reply(self, result: Any, outputs: Dict[int, bool],
                            window_fires: Optional[Dict[int, int]] = None) -> bool:
-        """整合输出（2027-01-01 Phase 1+2）：G 亮 ∧ 数字字槽亮 → 整句 chat_reply。
+        """整合输出（2027-01-01 Phase 1+2；2027-01-02 模板泛化 + 10-15）：
+        某模板 G 亮 ∧ 数字字槽亮 → 整句 chat_reply。
 
-        「结果是 八」= 语言槽（lexeme:结果是）文本 + 数字槽（lexeme:八）文本，
-        由本窗真正放电的槽拼出（不再由外部 f"结果是 {arith}" 格式化）。
+        「结果是 十二」「一共 八」= 该模板的 R 词槽文本（lexeme:结果是 / lexeme:一共）
+        + 数字/两位数字字槽文本，由本窗真正放电的槽拼出（不再由外部格式化）。
+        决策名取账本选中的模板（bind:result / bind:sum）；模板表序见
+        ``_BIND_TEMPLATES``。
         返回 True 表示已产出整合表达（调用方不再走语块竞争）。
         开关关闭（BRAIN_BIND_RESULT=0）或账本无「G 亮 ∧ 有数字」→ False。
         """
         if not _bind_result_enabled():
             return False
         br = getattr(self, "_last_bind_readout", None)
-        if not isinstance(br, dict) or not br.get("gate_fired") or not br.get("digit"):
+        if not isinstance(br, dict) or not br.get("text") or not br.get("digit"):
             return False
         text = br.get("text")
-        if not text:
-            return False
+        _decision = str(br.get("decision") or _BIND_DECISION_NAME)
+        _template = str(br.get("template") or "result")
         if not _is_bit_decision(result.decision):
-            result.decision = _BIND_DECISION_NAME
+            result.decision = _decision
         params = {
             "reply_text": text,
             "lexeme_id": None,
             "bind": True,
+            "bind_template": _template,
             "bind_digit": br.get("digit"),
             "bind_digit_value": br.get("digit_value"),
             "bind_window": br.get("window"),
@@ -5552,27 +5646,35 @@ class SNNRegion:
                 except Exception:
                     pass
 
-        # 整合输出（BRAIN_BIND_RESULT 默认 on，2027-01-01 Phase 1+2）：G 亮 ∧ 数字字槽亮
-        # → 决策写成 bind:result（整句「结果是 八」由表达层按本窗放电槽拼出，
-        # 见 _attach_bind_reply）；原竞争胜者留档供审计。
+        # 整合输出（BRAIN_BIND_RESULT 默认 on；2027-01-01 Phase 1+2，
+        # 2027-01-02 模板泛化 + 10-15）：账本选中某模板（G 亮 ∧ 数字字槽亮）
+        # → 决策写成该模板的 bind:<X>（bind:result / bind:sum），整句
+        # （「结果是 十二」「一共 八」）由表达层按本窗放电槽拼出，见
+        # _attach_bind_reply；原竞争胜者留档供审计。
         if (_bind_result_enabled() and isinstance(_bind_rd, dict)
-                and _bind_rd.get("gate_fired") and _bind_rd.get("digit")):
+                and _bind_rd.get("decision") and _bind_rd.get("text")):
             _decision_slot = {
                 "mode": "bind",
                 "source": "bind_readout",
+                "template": _bind_rd.get("template"),
                 "digit": _bind_rd.get("digit"),
                 "digit_value": _bind_rd.get("digit_value"),
                 "text": _bind_rd.get("text"),
-                "decision": _BIND_DECISION_NAME,
+                "decision": _bind_rd.get("decision"),
                 "overrode": decision,
                 "overrode_neuron": top_nid,
             }
-            decision = _BIND_DECISION_NAME
+            decision = str(_decision_slot["decision"])
             try:
                 st = self._stats
                 st["bind_result_overrides"] = int(
                     st.get("bind_result_overrides", 0) or 0) + 1
                 st["bind_result_last"] = _decision_slot
+                _tov = st.get("bind_template_overrides")
+                if not isinstance(_tov, dict):
+                    _tov = st["bind_template_overrides"] = {}
+                _tname = str(_bind_rd.get("template") or "result")
+                _tov[_tname] = int(_tov.get(_tname, 0) or 0) + 1
             except Exception:
                 pass
 
@@ -9060,19 +9162,35 @@ class SNNRegion:
             return {}
 
     def _record_bind_readout(self, active, window_fires=None) -> dict:
-        """整合结构账本（2027-01-01 Phase 1+2）：G 是否放电 ∧ 哪个数字字槽放电。
+        """整合结构账本（2027-01-01 Phase 1+2；2027-01-02 模板泛化 + 10-15）：
+        哪些模板的 G 放电 ∧ 哪个数字字槽放电。
 
         与 logic_bit_readout 同模式：**只记账**（窗口口径，不读历史
         last_fire_time）；返回值随 ``memory_updates["bind_readout"]`` 交上层。
-        decision 的改写（bind:result）与整句产出只在 ``BRAIN_BIND_RESULT``
+        decision 的改写（bind:<X>）与整句产出只在 ``BRAIN_BIND_RESULT``
         开启（默认 on）时生效（见 ``_bind_result_enabled``）。
 
-        字段：gate_fired（bind:result 槽本窗放电 = G 亮过）、l_fired / r_fired /
-        valid_fired（三路观测）、digit / digit_nid / digit_value（哪个数字字槽
-        放电）、digits_fired（全部放电的数字字槽，正常应恰一个）、text（G 亮 ∧
-        有数字槽 → 「结果是 八」，由「结果是」槽文本 + 数字字拼出）。
+        字段：
+          - templates: 每个模板一份 {decision, gate_nid, gate_fired,
+            gate_fires_in_window, r_nid, r_fired, l_nid, l_fired, prefix, text}
+          - template: 本窗选中的模板名（按 ``_BIND_TEMPLATES`` 表序，第一个
+            「G 亮 ∧ R 亮 ∧ 有数字槽」的）；没有 → None。
+            **R 必须亮**（2027-01-02 线上实测）：G 的 L 路有残膜（L 本窗会二次
+            放电：slot_out + 数字字 各 0.5 → 1.0），纯算术题（无题词）时
+            G_sum 会在 R_sum 没亮的情况下误放（线上 decay 实测 0.85 仍放；
+            离线探针不放 → 运行时差异）。模板身份以 R（语言线索槽
+            lexeme:结果是 / lexeme:一共）为准：R 亮才说明「要说这句引导语」。
+          - decision: 选中模板的决策名（bind:result / bind:sum）；没有 → None
+          - gate_fired: 任一模板 G 亮过；gate_nid / gate_fires_in_window /
+            l_nid / l_fired / r_nid / r_fired = 选中模板的（未选中时取
+            bind:result 的）
+          - valid_fired: bit_valid 观测
+          - digit / digit_nid / digit_value: 本窗放电的数字字槽（0-15，
+            两位数字字如「十二」=12）；digits_fired 为全部放电的字
+            （正常应恰一个；多个取 popcount 最大者）
+          - text: 选中模板「前缀 + 空格 + 数字字」，如「结果是 十二」「一共 八」
         写 ``_stats["bind_readout_windows|gate_windows|digit_windows|digits|
-        values|last"]``；异常吞掉，返回 {}。
+        values|templates|last"]``；异常吞掉，返回 {}。
         """
         try:
             st = self._stats
@@ -9081,7 +9199,8 @@ class SNNRegion:
                            ("bind_readout_digit_windows", 0),
                            ("bind_readout_last", None),
                            ("bind_readout_digits", {}),
-                           ("bind_readout_values", {})):
+                           ("bind_readout_values", {}),
+                           ("bind_readout_templates", {})):
                 st.setdefault(_k, _d)
 
             def _win_fired(_nid):
@@ -9097,39 +9216,66 @@ class SNNRegion:
                     _in = False
                 return _wf, bool(_wf >= 1 or _in)
 
-            _gwf, _gfired = _win_fired(_BIND_RESULT_SLOT_NID)
-            _, _lfired = _win_fired(_BIND_L_NID)
-            _, _rfired = _win_fired(_BIND_R_SLOT_NID)
             _, _vfired = _win_fired(_BIND_VALID_NID)
+            # 数字 / 两位数字字槽：窗口内放电的全部字（正常应恰一个）
             digits: List[str] = []
             digit = None
             digit_nid = None
             _digit_best = -1
-            for _nid, _ch in _DIGIT_SLOTS.items():
+            for _nid, (_txt, _val) in _BIND_WORD_SLOTS.items():
                 _, _df = _win_fired(_nid)
                 if _df:
-                    digits.append(_ch)
+                    digits.append(_txt)
                     # 正常应恰一个数字字槽放电（每位匹配：1→hold 兴奋、0→inh 抑制，
-                    # 且数字槽 decay=0 不靠残留膜补放）。若仍多个（如退化网），取
+                    # 且数字槽 decay=0.01 不靠残留膜补放）。若仍多个（如退化网），取
                     # popcount 最大者（位最全的那个字），避免恒取「零」。
-                    _pc = bin(_DIGIT_CHARS.index(_ch)).count("1")
+                    _pc = bin(int(_val)).count("1")
                     if _pc > _digit_best:
                         _digit_best = _pc
-                        digit, digit_nid = _ch, _nid
-            digit_value = _DIGIT_CHARS.index(digit) if digit else None
-            prefix = _DIGIT_TEXT_PREFIX
-            try:
-                _lx = getattr(self, "lexeme", None)
-                if _lx is not None:
-                    _t = _lx.text_of("lexeme:结果是")
-                    if _t:
-                        prefix = _t
-            except Exception:
-                pass
-            text = f"{prefix} {digit}" if (_gfired and digit) else None
+                        digit, digit_nid = _txt, _nid
+            digit_value = (_BIND_WORD_SLOTS[digit_nid][1]
+                           if digit_nid is not None else None)
+            # 逐模板：G 亮否 / R 亮否 / L 亮否 / 前缀文本
+            templates: Dict[str, Dict[str, Any]] = {}
+            _sel_name = None
+            _sel: Optional[Dict[str, Any]] = None
+            for _name, _tpl in _BIND_TEMPLATES.items():
+                _gwf, _gfired = _win_fired(int(_tpl["out_nid"]))
+                _, _rfired = _win_fired(int(_tpl["r_nid"]))
+                _, _lfired = _win_fired(int(_tpl["l_nid"]))
+                _prefix = str(_tpl["prefix"])
+                try:
+                    _lx = getattr(self, "lexeme", None)
+                    if _lx is not None:
+                        _t = _lx.text_of(str(_tpl["r_lexeme"]))
+                        if _t:
+                            _prefix = _t
+                except Exception:
+                    pass
+                _tinfo = {
+                    "decision": str(_tpl["decision"]),
+                    "gate_nid": int(_tpl["out_nid"]),
+                    "gate_fired": bool(_gfired),
+                    "gate_fires_in_window": _gwf,
+                    "r_nid": int(_tpl["r_nid"]),
+                    "r_fired": bool(_rfired),
+                    "l_nid": int(_tpl["l_nid"]),
+                    "l_fired": bool(_lfired),
+                    "prefix": _prefix,
+                    "text": (f"{_prefix} {digit}"
+                             if (_gfired and _rfired and digit) else None),
+                }
+                templates[_name] = _tinfo
+                # 选中条件：G 亮 ∧ R 亮 ∧ 有数字槽（R 必亮——G 的 L 路残膜会让
+                # 纯算术题的 G_sum 误放，见 docstring；模板身份以 R 为准）。
+                if _sel_name is None and _gfired and _rfired and digit:
+                    _sel_name, _sel = _name, _tinfo
+            _base = templates.get("result") or next(iter(templates.values()))
+            _ref = _sel or _base
+            _any_gate = any(bool(_t["gate_fired"]) for _t in templates.values())
             st["bind_readout_windows"] = int(
                 st.get("bind_readout_windows", 0) or 0) + 1
-            if _gfired:
+            if _any_gate:
                 st["bind_readout_gate_windows"] = int(
                     st.get("bind_readout_gate_windows", 0) or 0) + 1
             if digit:
@@ -9138,30 +9284,38 @@ class SNNRegion:
                 _dc = st["bind_readout_digits"]
                 if not isinstance(_dc, dict):
                     _dc = st["bind_readout_digits"] = {}
-                for _ch in digits:
-                    _dc[_ch] = int(_dc.get(_ch, 0) or 0) + 1
+                for _txt in digits:
+                    _dc[_txt] = int(_dc.get(_txt, 0) or 0) + 1
                 _vc = st["bind_readout_values"]
                 if not isinstance(_vc, dict):
                     _vc = st["bind_readout_values"] = {}
                 _vk = str(digit_value)
                 _vc[_vk] = int(_vc.get(_vk, 0) or 0) + 1
+            if _sel_name:
+                _tc = st["bind_readout_templates"]
+                if not isinstance(_tc, dict):
+                    _tc = st["bind_readout_templates"] = {}
+                _tc[_sel_name] = int(_tc.get(_sel_name, 0) or 0) + 1
             info = {
                 "window": int(st["bind_readout_windows"]),
                 "enabled": bool(_bind_result_enabled()),
-                "gate_nid": _BIND_RESULT_SLOT_NID,
-                "gate_fired": bool(_gfired),
-                "gate_fires_in_window": _gwf,
-                "l_nid": _BIND_L_NID,
-                "l_fired": bool(_lfired),
-                "r_nid": _BIND_R_SLOT_NID,
-                "r_fired": bool(_rfired),
+                "template": _sel_name,
+                "decision": (_sel["decision"] if _sel else None),
+                "gate_nid": _ref["gate_nid"],
+                "gate_fired": bool(_any_gate),
+                "gate_fires_in_window": _ref["gate_fires_in_window"],
+                "l_nid": _ref["l_nid"],
+                "l_fired": _ref["l_fired"],
+                "r_nid": _ref["r_nid"],
+                "r_fired": _ref["r_fired"],
                 "valid_nid": _BIND_VALID_NID,
                 "valid_fired": bool(_vfired),
                 "digit": digit,
                 "digit_nid": digit_nid,
                 "digit_value": digit_value,
                 "digits_fired": digits,
-                "text": text,
+                "text": (_sel["text"] if _sel else None),
+                "templates": templates,
             }
             st["bind_readout_last"] = info
             self._last_bind_readout = info
@@ -9638,8 +9792,9 @@ class SNNRegion:
                 "overrides": int(self._stats.get("bit_decision_overrides", 0) or 0),
                 "last": self._stats.get("bit_decision_last"),
             },
-            # 整合结构（2027-01-01 Phase 1+2）：开关 / 窗数 / G 亮窗数 / 数字槽
-            # 亮窗数 / 各数字字计数 / 最近一窗账本（与 memory_updates["bind_readout"] 同源）。
+            # 整合结构（2027-01-01 Phase 1+2；2027-01-02 模板泛化 + 10-15）：
+            # 开关 / 窗数 / G 亮窗数 / 数字槽亮窗数 / 各字计数 / 模板命中窗数 /
+            # 模板改写计数 / 最近一窗账本（与 memory_updates["bind_readout"] 同源）。
             "bind_readout": {
                 "enabled": bool(_bind_result_enabled()),
                 "windows": int(self._stats.get("bind_readout_windows", 0) or 0),
@@ -9649,9 +9804,13 @@ class SNNRegion:
                            (self._stats.get("bind_readout_digits") or {}).items()},
                 "values": {str(_k): int(_v or 0) for _k, _v in
                            (self._stats.get("bind_readout_values") or {}).items()},
+                "templates": {str(_k): int(_v or 0) for _k, _v in
+                              (self._stats.get("bind_readout_templates") or {}).items()},
                 "last": self._stats.get("bind_readout_last"),
                 "replies": int(self._stats.get("bind_replies", 0) or 0),
                 "overrides": int(self._stats.get("bind_result_overrides", 0) or 0),
+                "template_overrides": {str(_k): int(_v or 0) for _k, _v in
+                                       (self._stats.get("bind_template_overrides") or {}).items()},
                 "last_override": self._stats.get("bind_result_last"),
             },
             # 子网声明式配置（2026-12-31）：文件路径 / 是否找到 / 已应用子网 / 错误

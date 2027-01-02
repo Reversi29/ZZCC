@@ -1325,8 +1325,8 @@ async def snn_reply(
                               else None)
                 if _bit_match is False:
                     _log.warning(
-                        "chat bind: snn_bits=%s 与数字字槽 %s 不一致",
-                        _bit_val, _bind_dv)
+                        "chat bind(%s): snn_bits=%s 与数字字槽 %s 不一致",
+                        _bind_params.get("bind_template"), _bit_val, _bind_dv)
             else:
                 reply_text = f"结果是 {_arith_reply}"
                 # SNN 位读出交叉校验：规则层结果低四位（bit3..bit0）应与 SNN 读出 value 一致。
@@ -1464,5 +1464,8 @@ async def snn_reply(
         # SNN 位读出（§8.15）：value/bits 进响应体；bits_match 仅算术题有值
         "snn_bits": _bit_rd,
         "bits_match": _bit_match,
+        # 网内整合模板（§8.21）：bind:result / bind:sum；非整合整句 → None
+        "bind_template": ((_bind_params or {}).get("bind_template")
+                          if cognition is not None else None),
         "timestamp": int(time.time() * 1000),
     }}

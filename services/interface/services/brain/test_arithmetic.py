@@ -26,6 +26,11 @@ from services.brain.arithmetic import is_arithmetic, normalize_expr, solve
     ("4与5之和", "9"),
     ("3跟4相加", "7"),
     ("4和5加起来是多少", "9"),
+    # §8.21（2027-01-02）：数-和/与-数 + 加法线索词（一共/总共/合计）→ 加法
+    ("3和5一共是多少", "8"),
+    ("2和3总共多少", "5"),
+    ("4与4合计多少", "8"),
+    ("2和3的和是多少", "5"),
 ])
 def test_conjunction_is_addition(text, expected):
     ok, result = solve(text)
@@ -66,6 +71,9 @@ def test_caret_not_xor():
     "第3个问题",
     "明天几点",
     "你好",
+    # §8.21：线索词「一共」+ 只有一个数字 / 「和」两侧不是数字 → 不是算术题
+    "我和同事一共 3 人",
+    "3和5哪个大",
 ])
 def test_non_arithmetic_not_detected(text):
     assert not is_arithmetic(text), f"{text!r} 不是算术题，却被判为算术"
@@ -75,6 +83,7 @@ def test_non_arithmetic_not_detected(text):
     "1+1", "3加5等于几", "10-3", "6乘7", "100减25",
     "10除以2", "2的平方根", "2^8", "15%4", "3大于2吗",
     "4和5加起来等于几",
+    "3和5一共是多少", "2和3总共多少", "4与4合计多少",
 ])
 def test_real_arithmetic_detected(text):
     assert is_arithmetic(text), f"{text!r} 是算术题，却未被识别"

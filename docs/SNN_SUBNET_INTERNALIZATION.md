@@ -1906,9 +1906,13 @@ _snn_bits_match(bits_value, result_text) -> True/False/None
 2. **数字字槽只覆盖 0-9**：10-15（6+6=12、9+6=15）G 亮但无数字槽 → `digit=None`
    → decision 保持 `chat` → `snn_reply` 回落规则层 `结果是 {arith}`。要覆盖 10-15
    需两位数字组合（Phase 3）。
+   **（2027-01-02 已由 §8.21 覆盖）**：Phase 3 加了 6 个两位整词槽 `十…十五`
+   （47130-47135），10-15 走 `bind:result` + 网内整句「结果是 十五」。
 3. **默认 on（2027-01-02 灰度转正）**：不设 `BRAIN_BIND_RESULT` 即开启（G 亮 ∧ 数字槽 →
    `bind:result` + 网内整句）；显式 `BRAIN_BIND_RESULT=0` 可回到 §8.19 行为（`chat` +
    规则层 `结果是 {arith}`）。只覆盖 0-9；非算术句不触发（扩样本 30/30，见 §8.20.11）。
+   **（2027-01-02 已由 §8.21 扩展）**：覆盖 0-15；模板从 1 个泛化到 2 个
+   （`bind:result` / `bind:sum`「一共 八」），线上 26/26。
 
 ### 8.20.8 单测与回归
 
@@ -2053,3 +2057,229 @@ _snn_bits_match(bits_value, result_text) -> True/False/None
 
 - **回退开关**：`.env` 写 `BRAIN_BIND_RESULT=0` 重建容器即回到 §8.19 行为
   （`chat` + 规则层 `结果是 {arith}`；单测 off 两例覆盖）。
+
+---
+
+## §8.21 Phase 3（两位数字字槽 10-15）+ 泛化 `bind:<X>` 模板（2027-01-02）
+
+**背景**：§8.20 转正后还剩两条（§8.20.7 诚实边界 2/3）：① 数字字槽只覆盖 0-9，
+10-15 的算术题 G 亮但无字可读 → 回落规则层阿拉伯数字；② 绑定门只有 `bind:result`
+一个模板（引导语只有「结果是」），非算术场景（汇总/合计类结论）用不上。本节两项
+一起落地：
+
+- **Phase 3**：新增 6 个两位整词槽 `十…十五`（值 10-15），走与 0-9 完全同一条
+  「位模式（hold 兴奋 / inh 抑制）→ 阈值」公式，网内能说出「结果是 十五」；
+- **模板泛化**：`_BIND_TEMPLATES` 模板表（表序 = 优先级），新增第二个模板
+  `bind:sum`（R = `lexeme:一共`，由文字线索输入槽驱动）→ 输出「一共 八」。
+
+### 8.21.1 节点布局（`id_zones.bind.templates` = (47130, 47140)，10 个静态节点，子网 `bind_templates`）
+
+| 区块 | nid | 说明 |
+| --- | --- | --- |
+| 两位数字字槽 | 47130 十 / 47131 十一 / 47132 十二 / 47133 十三 / 47134 十四 / 47135 十五（output，decay 0.01） | 动作名 `lexeme:十…十五`，覆盖 10-15 |
+| `bind:sum` 链 | 47136 `lexeme:一共`（output，R 槽）/ 47137 `G_sum`（exc，thr 1.0，**decay 0.85**）/ 47138 `bind:sum`（output）/ 47139 线索输入槽（input，thr 0.5） | L 46210 0.6 + R 47136 0.6 → G_sum → 输出槽 |
+
+**两位数字字槽阈值**（与 0-9 同公式 `2.5 × (popcount(v) − 0.6)`，4 位二进制读出的
+10-15 不能按十进制「十位/个位」拆回位模式——11=1011 的低三位是 3 而不是 1，没有 4 位
+BCD——所以用 6 个整词槽各配自己的位模式）：
+
+| 字 | 值 | 4 位模式 | popcount | 阈值 | 位=1（hold 2.5/step2） | 位=0（inh 10.0/step1） |
+| --- | --- | --- | --- | --- | --- | --- |
+| 十 | 10 | 1010 | 2 | 3.5 | H1 46184 / H3 45270 | inh0 46205 / inh2 46207 |
+| 十一 | 11 | 1011 | 3 | 6.0 | H0 46190 / H1 46184 / H3 45270 | inh2 46207 |
+| 十二 | 12 | 1100 | 2 | 3.5 | H2 45271 / H3 45270 | inh0 46205 / inh1 46206 |
+| 十三 | 13 | 1101 | 3 | 6.0 | H0 46190 / H2 45271 / H3 45270 | inh1 46206 |
+| 十四 | 14 | 1110 | 3 | 6.0 | H1 46184 / H2 45271 / H3 45270 | inh0 46205 |
+| 十五 | 15 | 1111 | 4 | 8.5 | H0 46190 / H1 46184 / H2 45271 / H3 45270 | （无） |
+
+- 每个字 4 条入边（popcount 条 hold + (4−popcount) 条 inh，权重/步长与 0-9 相同）
+  + 1 条出边 `字 → bind_l 46210 0.5/step1`（让 L 知道「有数字字读出」）。
+- `bind:sum` 4 条边：`47139 → 47136 1.2/step1`、`47136 → 47137 0.6/step1`、
+  `46210 → 47137 0.6/step1`、`47137 → 47138 1.2/step1`。
+- 合计 +10 神经元 / +34 边（两位字 30 条 + sum 4 条）。
+
+### 8.21.2 模板表 `_BIND_TEMPLATES`（表序 = 优先级）与 `G_sum` 的 decay
+
+| 模板 | decision | R 槽（语言侧「要说这句引导语」） | R 输入 | G | 输出槽 | 前缀 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `sum` | `bind:sum` | 47136 `lexeme:一共` | 47139 线索输入槽 1.2（`_encode_signal` 在 text/chat 帧文本命中线索词时注入） | 47137（thr 1.0，**decay 0.85**） | 47138 | 一共 |
+| `result` | `bind:result` | 46211 `lexeme:结果是` | 算术中继 45153/45154/45461/45510 各 1.2 | 46212（thr 1.0，decay 1.0） | 46213 | 结果是 |
+
+- 两模板共享 `bind_l`（46210）与 16 个数字字槽（0-15）；**选哪个看 R 谁亮**
+  （「要说哪句引导语」）。L 的输入扩为：`bit_valid 1.2 ∨ 4 位槽_out 0.5 ∨ 16 数字字槽 0.5
+  ∨ 数学中继 45154/45461/45510 0.5`（中继/槽单路亚阈，必须有真读出）。
+- **`G_sum` decay 0.85（不是 1.0）**：`sum` 模板的 L（46210）在算术帧里先亮、R（47136）
+  要等线索输入槽 47139 的下一拍才亮；decay 1.0 时 L 的残膜 0.6 + R 0.6 仍可过阈（方向对，
+  但纯算术题里 G_sum 会**在 R 从未亮**的情况下被 L 的二次放电顶起来）。0.85 的取舍：
+  L 先亮、R 晚一步时 `0.6 + 0.6×0.85 = 1.11 ≥ 1.0` 仍可过阈；而 L 在 step6 的二次放电
+  （位槽 out + 数字字各 0.5 → 1.0）留下的残膜 `0.6×0.85⁵ + 0.6 < 1.0` 不过阈。
+  （离线探针上 decay 0.85 已能让纯算术题不再点亮 G_sum；**线上运行时仍会亮**，见 8.21.5
+  诚实边界 4 → 由「R 必亮」规则兜底。）
+- **`_encode_signal` 线索注入**：`sig_type in ("text","chat")` 且 payload 文本
+  `_bind_sum_cue(text)`（含 `一共/总共/合计/加总/求和` 任一）→ 向 input_neurons 追加 47139
+  并记 `self._last_bind_cue`；非线索句不注入（零变化）。
+
+### 8.21.3 模板选中规则（`_record_bind_readout`，R 必亮）
+
+- 逐模板账本 `templates[name] = {decision, gate_nid(=out_nid), gate_fired,
+  gate_fires_in_window, r_nid, r_fired, l_nid, l_fired, prefix, text}`；
+  `text = f"{前缀} {数字字}"` 仅当 **该模板 G 亮 ∧ R 亮 ∧ 有数字字**。
+- 选中条件：按表序第一个 **G 亮 ∧ R 亮 ∧ 有数字字** 的模板；无 → `template=None`、
+  `decision=None`、`text=None`。
+- **R 必亮（2027-01-02 线上实测后加）**：线上纯算术题（无题词）出现
+  `sum.gate_fired=True, r_fired=False` → 若只看 G，会被 `bind:sum` 选中输出
+  「一共 八」（首轮线上 14/26 题模板名错、整句错）。根因是 G_sum 在 L 二次放电残膜下
+  误放（离线探针 + decay 0.85 不复现，运行时差异未定位）。模板身份以 R 槽
+  （`lexeme:结果是` / `lexeme:一共`）为准：R 亮才说明「要说这句引导语」。
+- 顶层字段：`template / decision / text` 取选中模板；`gate_fired` = 任一模板 G 亮；
+  `gate_nid / gate_fires_in_window / l_nid / l_fired / r_nid / r_fired` 取选中模板
+  （未选中取 `result`）；`digit / digit_nid / digit_value / digits_fired` 覆盖 0-15。
+- `_stats["bind_readout_templates"]` 记各模板选中次数；`status()["bind_readout"]`
+  新增 `templates`、`template_overrides`、`last.templates`。
+
+### 8.21.4 代码改动
+
+- **`services/brain/snn_region.py`**：常量区新增 `_BIND_TEEN_TEXTS/_BIND_TEEN_BASE_NID/
+  _BIND_TEEN_SLOTS/_BIND_WORD_SLOTS`（nid→(文本,值) 0-15）、`_BIND_SUM_R_NID/
+  _BIND_SUM_GATE_NID/_BIND_SUM_SLOT_NID/_BIND_SUM_CUE_NID/_BIND_SUM_CUES`、
+  `_BIND_TEMPLATES`（sum 在前、result 在后）、`_BIND_DECISIONS`（派生）、
+  `_INTERNAL_LEXEMES`（模板 R 语块 + 16 数字字 = 18 条）、`_STATIC_OUTPUT_SLOTS`
+  （16 数字字 + 2 R 语块 + 2 bind 输出 = 20 条）、`_bind_sum_cue()`；
+  `_encode_signal` 线索注入（47139）；`_record_bind_readout` 重写（逐模板账本 +
+  R 必亮选中）；`_decode_output` bind 块改判 `decision ∧ text`，
+  `decision_slot` 增 `template/decision`；`_attach_bind_reply` 读账本
+  `decision/template/text`，params 增 `bind_template`；`status()` 增
+  `templates/template_overrides`。
+- **`services/brain/id_zones.py`**：`ZONES["bind.templates"]=(47130,47140)`；
+  `SUBNET_ZONES` 加 `bind.templates`；`_ALLOWED_OVERLAP` 加
+  `(bind.templates, concept.relay)`、`(bind.templates, output.region)`；ZONES 28→**29**。
+- **`services/brain/lexeme.py`**：`_STRUCTURAL_SEEDS` 扩到 **18** 条（`lexeme:结果是`、
+  `lexeme:一共`、`lexeme:零…十五`）→ `seed_structural_lexemes()` 返回 18。
+- **`services/brain/arithmetic.py`**：「和字句」算加法——`is_arithmetic` 与
+  `solve_compare` 都加规则「数字 + 和/与/跟/同 + 数字 + 加法线索词
+  （相加|加起来|的和|之和|一共|总共|合计|求和|加总）」→ 视为加法；
+  `solve_compare` 对这类句提前 `return None`（否则「是多少」的「是」被当比较词 →
+  「等于不成立」）；`normalize_expr` 原已有线索词替换「和/与」→「+」。
+- **`services/brain/cognitive_coder.py`**：`_text_to_concepts` 同口径 `_m_sum_cue`
+  → 补 `arithmetic=0.85`、`math_add=0.85`（要求「和」两侧都是数字，不误伤
+  「我和同事一共 3 人」；「3和5哪个大」无线索词不算）。
+- **`routers/chat.py`**：响应体增 `bind_template`；`chat bind(...)` 不一致告警带模板名。
+- **`_bit_triggers` / `_is_bit_decision` / `_penalty_target` 未改**（`_BIND_DECISIONS`
+  已是集合，`bind:sum` 自动纳入表达层不归一成 `chat`、教师判错不惩罚读出链）。
+
+### 8.21.5 线上 data 声明（gitignored，容器挂载）
+
+`data/snn_subnets.json`：neurons 46→56、edges 103→137、subnets 7 条（新增
+`bind_templates` 10 节点 47130-47139，`47137 decay=0.85`）、latch `allow_out_to`
+加 47130-47135（两位字槽走同一 hold 门）；`data/neuro_registry.json`：
+`output_actions` 110 条（+`lexeme:十…十五`、`lexeme:一共`、`bind:sum`）。备份
+`*.bak_bind_tpl_20270102_124214`；`snn_network.bin` 已移走备份（`.bin` 缓存优先，
+改 JSON 需停容器→移 `.bin`→启容器重建）。
+
+**上线**：`docker compose build nebula-interface && docker compose up -d --no-deps
+nebula-interface` → `applied=['clock','readout','latch','logic_bit','logic_bit2',
+'bind_readout','bind_templates']`、`errors=[]`、`neurons_created=[]`（节点已在存档）、
+`topology_diff.ok=true`（`neurons_missing/neuron_mismatch/edges_missing/edge_mismatch/
+edges_undeclared` 全空）。
+
+### 8.21.6 本地探针实测（`/tmp/local_bind_tpl_probe.py`，读线上快照，payload 带 `_concept_vector`）
+
+22 题 **22/22**（`ALL_OK True`）：0-9 与 10-15 共 14 题 `bind:result`（含 9加6/6加6/
+7加8/8加7/10加0…10加4），`3和5一共是多少 / 3加5一共是多少 / 2和3总共多少 / 4加4合计多少`
+4 题 `bind:sum`（一共 八 / 八 / 五 / 八），`9加7`（16>15 溢出）、`你好`、`谢谢`、`报销 300 元`
+4 题 `chat` 不触发；账本 `templates {result:14, sum:4}`。
+
+> 探针口径坑：payload 必须带 `"_concept_vector": _text_to_concepts(q)`（模拟 v2 真实
+> 路径），否则 `_encode_signal` 注入数学感知槽、数学中继/概念路径与真实不一致，位读出
+> 大面积 `bits=0`（§8.20.9 同一原因）。
+
+### 8.21.7 线上实调（`/tmp/live_bind_tpl.py`，26 题，`/snn/reply` 真调，结果 `/tmp/bind_tpl_live_table.json`）
+
+**26/26 符合预期**（`mismatch: 0 / 26`）：
+
+| 组 | 问句 | decision | conf | bits | body | bind_template | event_id |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| A | 3加5等于几 | bind:result | 0.783 | 8 | 结果是 八 | result | `$4efecc9a-df5c-4158-95e2-d11dbcf49499` |
+| A | 1加1等于几 | bind:result | 0.79 | 2 | 结果是 二 | result | `$845bdd60-bfaf-457f-aa2a-063b35726d5a` |
+| A | 0加0等于几 | bind:result | 0.792 | 0 | 结果是 零 | result | `$71c733fd-501a-420e-b444-e87571b67820` |
+| A | 2乘4等于几 | bind:result | 0.8 | 8 | 结果是 八 | result | `$01b3cca5-f1fd-4686-8348-526b4259e33e` |
+| A | 3减1等于几 | bind:result | 0.8 | 2 | 结果是 二 | result | `$a7e17219-1b72-40fa-81e3-12567ebd5177` |
+| A | 4加2等于几 | bind:result | 0.783 | 6 | 结果是 六 | result | `$09bbae1c-5d1a-46ce-bcbb-1f1f54365bb5` |
+| B | 9加6等于几 | bind:result | 0.782 | 15 | 结果是 十五 | result | `$9b987984-a996-49f0-83a8-46f7ef7c5217` |
+| B | 6加6等于几 | bind:result | 0.783 | 12 | 结果是 十二 | result | `$b687e8d1-0c9b-4538-b68d-64e65447dbc1` |
+| B | 7加8等于几 | bind:result | 0.783 | 15 | 结果是 十五 | result | `$7dda5e1a-fbd3-4cf3-822c-88d66babd38f` |
+| B | 8加7等于几 | bind:result | 0.783 | 15 | 结果是 十五 | result | `$e5e34008-3225-48f6-aef0-b67b0cd74266` |
+| B | 10加0等于几 | bind:result | 0.783 | 10 | 结果是 十 | result | `$3b0a9187-5f4b-4292-b348-23376ee34fda` |
+| B | 10加1等于几 | bind:result | 0.783 | 11 | 结果是 十一 | result | `$e5ef0a4e-f544-4194-a8bc-27344c72f41b` |
+| B | 10加2等于几 | bind:result | 0.783 | 12 | 结果是 十二 | result | `$38a2f2b7-d937-4c13-a53a-278c95e670e5` |
+| B | 10加3等于几 | bind:result | 0.783 | 13 | 结果是 十三 | result | `$4e1880bb-cf6f-4a06-8ba4-608d703202e1` |
+| B | 10加4等于几 | bind:result | 0.783 | 14 | 结果是 十四 | result | `$f99949ab-ee34-4f5e-b627-42c23a636f03` |
+| C | 3和5一共是多少 | bind:sum | 0.78 | 8 | 一共 八 | sum | `$d3873c9d-be5b-4a3b-8edb-b22f044bac4d` |
+| C | 3加5一共是多少 | bind:sum | 0.78 | 8 | 一共 八 | sum | `$dade43d1-2b53-4c35-9543-d45a878230c8` |
+| C | 2和3总共多少 | bind:sum | 0.783 | 5 | 一共 五 | sum | `$6ccaf72d-49d9-4ed9-9f3c-ed93500eeef7` |
+| C | 4加4合计多少 | bind:sum | 0.781 | 8 | 一共 八 | sum | `$8b27e518-56c1-4bc2-9863-bc4662c6e09a` |
+| D | 9加7等于几 | chat | 0.777 | 0 | 结果是 16 | null | `$d74da5f9-6935-4506-a95b-70db19092288` |
+| D | 我和同事一共 3 人 | chat | 0.8 | 0 | 抱歉 | null | `$f1bec648-c96d-490a-9fd4-9a4209620bcd` |
+| D | 这个月一共花了 300 元 | chat | 0.8 | 0 | 我回来了 | null | `$6d7d5699-e58a-4b42-96c5-a31927da0227` |
+| D | 会议室 3 楼 5 号 | chat | 0.8 | 0 | 会议安排如下 | null | `$2fb96d13-4e36-4fe8-bb66-5ec60c7f824f` |
+| D | 你好 | chat | 0.8 | 0 | 你好 | null | `$1c5aadc5-a1e1-4bc7-883e-12637a0d42cc` |
+| D | 谢谢 | chat | 0.8 | 0 | 不客气 | null | `$decba310-e23d-4c52-8a60-be5007b763a9` |
+| D | 报销 | chat | 0.8 | 0 | 同意 | null | `$7e46da8f-cfec-4f56-a1dc-b9b103b6c50f` |
+
+- A/B 组 15 题全部 `bind:result` + 网内整句（中文数字 0-15），`bits_match=true`；
+  C 组 4 题 `bind:sum`「一共 X」；D 组 7 题无一被 bind 覆盖（`9加7` 溢出回落规则层
+  阿拉伯数字「结果是 16」，线索词业务句/闲聊 `chat`）。
+- 账本 `status.bind_readout`：`templates/template_overrides` 随实调增长；
+  `last.templates` 逐模板 `{decision, gate_nid(=out_nid), gate_fired, gate_fires_in_window,
+  r_nid, r_fired, l_nid, l_fired, prefix, text}`；`last.template=null, text=null`
+  （最后一题「报销」无线索）。
+- 首轮线上（R 必亮规则之前）暴露的问题与修复：14/26 题模板名/整句错（纯算术题被
+  `bind:sum` 选中「一共 八」），逐帧定位为 step6 L 二次放电 → step7 G_sum 误放
+  （`sum.gate_fired=True, r_fired=False`；`/snn/neuron?nid=47137` fire_count=21，
+  权重核对无误）→ 加「R 必亮」选中规则后复跑 **26/26**。
+
+### 8.21.8 单测与回归
+
+- `test_bind_readout.py` **40 passed**：新增 `test_bind_templates_table_and_word_slots`
+  （表序 sum→result、`_BIND_DECISIONS`、`_BIND_WORD_SLOTS` 0-15、`_INTERNAL_LEXEMES` 18、
+  `_STATIC_OUTPUT_SLOTS` 20）、`test_ledger_teen_word_slot`（十二 → digit_value 12）、
+  `test_ledger_sum_template_selected_and_priority`（两模板 G 同亮时取表序 sum；
+  仅 result 亮取 result）、`test_ledger_gate_without_r_not_selected`（G_sum 亮但 R 未亮 →
+  不选中）、`test_decode_output_on_writes_bind_sum_decision`、
+  `test_attach_bind_reply_sum_template`（params 带 `bind_template="sum"`）、
+  `test_bind_templates_zone_declared`、`test_encode_signal_injects_sum_cue_slot`
+  （线索词注入 47139 / 非线索不注入）、`test_sum_cue_concept_tagged_arithmetic`；
+  `test_live_config_declares_bind_readout` 补 teen 阈值/边/`47137 decay==0.85`/
+  `bind_templates` 子网/latch `allow_out_to` 断言；账本用例补齐 R 放电。
+- `test_arithmetic.py`：`test_conjunction_is_addition` 扩「3和5一共是多少 / 2和3总共多少 /
+  4与4合计多少 / 2和3的和是多少」；`test_non_arithmetic_not_detected` 扩「我和同事一共 3 人 /
+  3和5哪个大」；`test_real_arithmetic_detected` 扩三条和字句。
+- `test_id_alloc.py`：`ZONES:29`（HEAD 28 + `bind.templates`）。
+- **回归 13 文件 393 passed / 1 skipped**：`test_bind_readout` + `test_logic_bit_readout` +
+  `test_bit_triggers` + `test_development_subnet_guard` + `test_snn_latch` +
+  `test_snn_subnet_config` + `test_subnet_topology_diff` + `test_math_concept_gate` +
+  `test_cultivate_chain` + `test_chat_snn_bits` + `test_arithmetic` + `test_id_alloc` +
+  `test_chitchat_subconcepts`。
+
+### 8.21.9 诚实边界
+
+1. **读出仍只到 15**：4 位位读出 0≤v≤15，`bit_valid` 对 >15 不触发 → `9加7=16` 不 bind
+   （回落规则层「结果是 16」）。要 16-99 需加读出位 + 更多整词槽，不在本节。
+2. **两位字是整词槽，不是 BCD**：`十…十五` 各是一个独立 output 槽（配自己的位模式），
+   不是「十位字 + 个位字」组合；11=1011 无法拆成十位 1/个位 1。加 16-99 的成本是
+   每值一个槽 + 5 条边，按需再议。
+3. **SNN 仍不算数值**：位值仍由 `arithmetic.solve` 求值注入；网内做的是「位 → 字（0-15）
+   → 模板引导语 → 整句」的译码与整合。`bind:sum` 的线索词是闭集（5 个），「一共」等由
+   `_encode_signal` 注入 input 槽；线索词业务句（我和同事一共 3 人）不构成算式 → 数学侧
+   不触发位/valid → L 不亮 → 不出 bind。
+4. **线上 `G_sum` 误放的运行时差异未定位**：离线探针（含 decay 0.85 与 vectorized/view 模式）
+   不复现，线上容器（vectorized+view）纯算术题仍见 `sum.gate_fired=True, r_fired=False`
+   （L 二次放电残膜顶起）。已由「R 必亮」选中规则兜底（模板身份以 R 槽为准）；G 误放本身
+   留在网内（不影响输出，账本 `last.templates.sum.gate_fired` 可见），后续若定位可再收紧。
+5. **模板只有两个**：`bind:result`、`bind:sum`。新增模板 = data 声明一条
+   「线索输入槽 → R 语块 → G → 输出槽」链 + `_BIND_TEMPLATES` 加一项 + 注册表加动作名
+   + `_STATIC_OUTPUT_SLOTS` 自动派生，选择逻辑不用改（表序即优先级）。
+6. **开关**：`BRAIN_BIND_RESULT=0` 一次关全部 bind 模板（含 sum）→ 回到 §8.19 行为
+   （`chat` + 规则层）；拓扑仍在网内运行、账本照记。
+7. **长句偶发 coordinator `snn timeout`** 与 bind 无关（§8.20.11 已对照实验），本表 26 题
+   无超时。

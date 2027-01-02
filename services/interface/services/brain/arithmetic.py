@@ -104,6 +104,12 @@ def is_arithmetic(text: str) -> bool:
                          ">", "<", "=", "大于", "小于", "等于", "超过", "低于",
                          "相加", "加起来", "之和", "的和", "求和")
            if op in t]
+    # 「3和5一共是多少」「4与4合计多少」（2027-01-02 §8.21）：数-和/与/跟/同-数
+    # + 加法线索词 → 加法（与 normalize_expr 的线索词规则同一口径）。要求「和」
+    # 两侧都是数字，避免把「我和同事一共 3 人」这类业务句判成算术题。
+    if (not ops and re.search(r"\d\s*(?:和|与|跟|同)\s*\d", t)
+            and re.search(r"相加|加起来|的和|之和|一共|总共|合计|求和|加总", t)):
+        ops.append("和")
     return bool(nums) and bool(ops)
 
 
@@ -116,6 +122,11 @@ def solve_compare(text: str) -> Optional[Tuple[str, bool]]:
     t = (text or "").lower()
     # 含算术运算符 → 不是纯比较题（如「3加5等于几」的「加」是算术）
     if re.search(r"加|减|乘|除|平方根|开方|sqrt|根号|[+*/%^]", t):
+        return None
+    # 「3和5一共是多少」（2027-01-02 §8.21）：数-和/与/跟/同-数 + 加法线索词
+    # → 是加法题不是比较题（否则「是多少」的「是」会被当比较词 → 等于不成立）。
+    if (re.search(r"\d\s*(?:和|与|跟|同)\s*\d", t)
+            and re.search(r"相加|加起来|的和|之和|一共|总共|合计|求和|加总", t)):
         return None
     # 中文比较词 → 标准符号
     cmp_op = None

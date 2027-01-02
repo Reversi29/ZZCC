@@ -1198,10 +1198,18 @@ def _text_to_concepts(text: str) -> Dict[str, float]:
     _m_nums = _re.findall(r"\d+(?:\.\d+)?", t)
     _m_ops = [op for op in ("+", "-", "*", "/", "×", "÷", "加", "减", "乘", "除",
                            "乘以", "除以", "等于", "平方根", "开方", "大于", "小于") if op in t]
+    # 「3和5一共是多少」「2和3总共多少」（2027-01-02 §8.21）：数-和/与/跟/同-数
+    # + 加法线索词 → 加法（与 arithmetic.is_arithmetic 同一口径；要求「和」两侧
+    # 都是数字，不误伤「我和同事一共 3 人」这类业务句）。
+    _m_sum_cue = bool(
+        not _m_ops and _re.search(r"\d\s*(?:和|与|跟|同)\s*\d", t)
+        and _re.search(r"相加|加起来|的和|之和|一共|总共|合计|求和|加总", t))
+    if _m_sum_cue:
+        _m_ops = ["加"]
     if _m_nums and _m_ops:
         concepts["arithmetic"] = max(concepts.get("arithmetic", 0.0), 0.85)
         # 算子子类型（概念名，供 SNN 子类型区分）
-        if any(op in t for op in ("+", "加", "加上")):
+        if _m_sum_cue or any(op in t for op in ("+", "加", "加上")):
             concepts["math_add"] = 0.85
         if any(op in t for op in ("-", "减", "减去")):
             concepts["math_sub"] = 0.85
